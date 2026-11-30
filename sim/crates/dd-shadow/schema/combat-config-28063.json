@@ -1,0 +1,325 @@
+{
+  "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+  "healing": [
+    {
+      "index": 0,
+      "name": "hero_skill",
+      "critical_chance_bits": 1039516303,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 0
+    },
+    {
+      "index": 1,
+      "name": "hero_skill_multi_target",
+      "critical_chance_bits": 1028443341,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 0
+    },
+    {
+      "index": 2,
+      "name": "monster_skill",
+      "critical_chance_bits": 1028443341,
+      "critical_multiplier_bits": [
+        1069547520
+      ],
+      "flag_0x60": 0
+    },
+    {
+      "index": 3,
+      "name": "monster_skill_multi_target",
+      "critical_chance_bits": 1028443341,
+      "critical_multiplier_bits": [
+        1069547520
+      ],
+      "flag_0x60": 0
+    },
+    {
+      "index": 4,
+      "name": "camp_skill",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 1
+    },
+    {
+      "index": 5,
+      "name": "camp_skill_multi_target",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 1
+    },
+    {
+      "index": 6,
+      "name": "effect",
+      "critical_chance_bits": 1039516303,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 1
+    },
+    {
+      "index": 7,
+      "name": "act_out",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [],
+      "flag_0x60": 0
+    },
+    {
+      "index": 8,
+      "name": "curio",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [],
+      "flag_0x60": 0
+    },
+    {
+      "index": 9,
+      "name": "eat",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [],
+      "flag_0x60": 0
+    },
+    {
+      "index": 10,
+      "name": "companion",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [],
+      "flag_0x60": 0
+    },
+    {
+      "index": 11,
+      "name": "debug",
+      "critical_chance_bits": 0,
+      "critical_multiplier_bits": [],
+      "flag_0x60": 0
+    },
+    {
+      "index": 12,
+      "name": "dot",
+      "critical_chance_bits": 1031127695,
+      "critical_multiplier_bits": [
+        1073741824
+      ],
+      "flag_0x60": 1
+    }
+  ],
+  "history": {
+    "consecutive_monster_dodges": [
+      {
+        "threshold": 3,
+        "amount_bits": 3184315597,
+        "amount": -0.10000000149011612
+      },
+      {
+        "threshold": 4,
+        "amount_bits": 3189348762,
+        "amount": -0.15000000596046448
+      },
+      {
+        "threshold": 5,
+        "amount_bits": 3192704205,
+        "amount": -0.20000000298023224
+      }
+    ],
+    "consecutive_monster_crits": [
+      {
+        "threshold": 2,
+        "amount_bits": 3175926989,
+        "amount": -0.05000000074505806
+      },
+      {
+        "threshold": 3,
+        "amount_bits": 3184315597,
+        "amount": -0.10000000149011612
+      },
+      {
+        "threshold": 4,
+        "amount_bits": 3189348762,
+        "amount": -0.15000000596046448
+      },
+      {
+        "threshold": 5,
+        "amount_bits": 3192704205,
+        "amount": -0.20000000298023224
+      }
+    ]
+  },
+  "resistance": [
+    {
+      "index": 0,
+      "name": "stun",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 1,
+      "name": "move",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 2,
+      "name": "poison",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 3,
+      "name": "bleed",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 4,
+      "name": "disease",
+      "minimum_bits": 0,
+      "maximum_bits": 1064514355,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1064514355,
+      "per_resolve_bits": 0,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 5,
+      "name": "debuff",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 6,
+      "name": "death_blow",
+      "minimum_bits": 0,
+      "maximum_bits": 1063172178,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1064514355,
+      "per_resolve_bits": 0,
+      "resolve_bonus_bits": []
+    },
+    {
+      "index": 7,
+      "name": "trap",
+      "minimum_bits": 0,
+      "maximum_bits": 1084227584,
+      "override_minimum_bits": 0,
+      "override_maximum_bits": 1084227584,
+      "per_resolve_bits": 1036831949,
+      "resolve_bonus_bits": []
+    }
+  ],
+  "riposte_gate": {
+    "riposte_on_hit_chance": [
+      0,
+      2139095039
+    ],
+    "riposte_on_miss_chance": [
+      0,
+      2139095039
+    ]
+  },
+  "riposte_duration_critical_multiplier": false,
+  "deathblow_policy": {
+    "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+    "force_hero_deathblow": false,
+    "force_flag_rva": "0x2a35f20",
+    "force_initializer_sha256": "418e236b3ff303d722ac54e061c522bc007d668bb0493fe791d90bea93632c47",
+    "force_initializer_write": {
+      "rva": "0x3bb170",
+      "bytes": "893da9ad6702",
+      "target": "0x2a35f1f",
+      "size": 4,
+      "value": 0,
+      "text": "mov dword ptr [rip + 0x267ada9], edi"
+    },
+    "ignore_deathsdoor_default": false,
+    "skill_default_write": {
+      "rva": "0x4b3363",
+      "bytes": "48c78738040000ffff7f7f",
+      "value": 0
+    },
+    "skill_constructor_sha256": "c6f03bd3c38313ffd6a81082425c1df858413d5c1aa9b87f6ec9c17446749a8f",
+    "unmodified_deathblow_chance_bits": 0,
+    "stat_cache_reset_write": {
+      "rva": "0x4657d1",
+      "bytes": "488981b80c0000",
+      "value": 0
+    }
+  },
+  "deathdoor_entry_policy": {
+    "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+    "enter_effects_default_len": 0,
+    "enter_effect_round_cooldown_default": 0,
+    "actor_class_constructor_sha256": "ae66c80782058622690aba913b64d4a3a04984dff95ed8c52e65f50358964c8e",
+    "default_writes": [
+      {
+        "rva": "0x470aa7",
+        "bytes": "4c896848",
+        "offset": "0x2a8",
+        "size": 8,
+        "value": 0
+      },
+      {
+        "rva": "0x470aab",
+        "bytes": "4c896850",
+        "offset": "0x2b0",
+        "size": 8,
+        "value": 0
+      },
+      {
+        "rva": "0x470ab3",
+        "bytes": "44896860",
+        "offset": "0x2c0",
+        "size": 4,
+        "value": 0
+      }
+    ],
+    "stress_source_flags": {
+      "effect": 16843009,
+      "monster_crit": 16843009,
+      "deaths_door": 16843009
+    },
+    "stress_source_writes": {
+      "effect": {
+        "rva": "0xab7f1",
+        "bytes": "c7051114a00201010101",
+        "value": 16843009
+      },
+      "monster_crit": {
+        "rva": "0xab891",
+        "bytes": "c7050114a00201010101",
+        "value": 16843009
+      },
+      "deaths_door": {
+        "rva": "0xabb61",
+        "bytes": "c705b913a00201010101",
+        "value": 16843009
+      }
+    },
+    "stress_initializer_sha256": "24903e9c6e38af130ac50c49af2568b6dd60a12b8eb19da70cd5656a994896b4"
+  }
+}

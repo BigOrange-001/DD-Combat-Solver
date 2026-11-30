@@ -1,0 +1,61 @@
+{
+  "version": "steward-objectives-020-v1",
+  "training_level": 6,
+  "training_rule": "User confirmed: only an actual expedition return crossing from below level six to six counts; shard_hungry mercenaries excluded; achievement remains after death or dismissal. Recruitment at six and town-only XP never count.",
+  "kill_rule": "Native final-death receipts, settled once at actual raid return. A boss goal's original target count must be met within that raid history; shared Flesh parts are one goal. Transformation is not death. Persistent histories are consumed by new suffix only for statistics, while goal matching uses the authenticated whole encounter history.",
+  "extra_families": {
+    "collector": "all",
+    "fanatic": "all",
+    "thing": "all",
+    "shambler": "all",
+    "crocodile": "all",
+    "com_crocodile": "all",
+    "crow": "all",
+    "miller": "C",
+    "galaxy": "D",
+    "statue_head": "C",
+    "templar_melee": "D",
+    "templar_ranged": "D",
+    "cell_white": "D"
+  },
+  "components": [
+    "body_average",
+    "body_bloated",
+    "body_emaciated",
+    "brigand_fuseman",
+    "bulrush",
+    "cattail",
+    "cauldron_empty",
+    "cauldron_full",
+    "com_bulrush",
+    "com_cattail",
+    "curtain",
+    "drowned_anchor",
+    "drowned_anchored",
+    "nest",
+    "pew_large",
+    "pew_medium",
+    "pew_small",
+    "pyre_empty",
+    "pyre_full",
+    "shambler_tentacle",
+    "statue_hand",
+    "statue_shield",
+    "swine_piglet"
+  ],
+  "unreachable": {
+    "miller_A": "No enabled farm contract selects a tier-one boss wave; first contract has only ordinary intro waves.",
+    "statue_head_A": "Enabled courtyard repeat kill_statue source selects the C goal; fixed named statue formations also select C.",
+    "statue_head_B": "No enabled courtyard campaign goal or fixed named statue formation selects B."
+  },
+  "precursors": {
+    "spire_D": "Sleeper encounter predecessor; count actual terminal galaxy_D death, not spire destruction."
+  },
+  "major_content": "All enabled DD, courtyard and farm plot entries plus the source courtyard bloodcrate and guardian repeats. Disabled tests excluded. Boss kills and mission completion are separate requirements.",
+  "scope": "Full Steward success requires the complete ROADMAP package set. Disabled packages have no corresponding objectives or reads and are explicitly marked as configured-subset evaluation, never full Steward success.",
+  "calibration": "Classification is an explicit project objective interpretation, not original achievement or executable equivalence. Future unclassified enabled boss families error. No policy access to source definitions, hidden encounters or RNG.",
+  "conditional_packages": {
+    "crow_D": "color_of_madness",
+    "shambler_E": "color_of_madness"
+  }
+}

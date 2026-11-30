@@ -1,0 +1,19 @@
+[package]
+name = "dd-shadow"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[features]
+# Diagnostic timings only; absent from the ordinary decision build.
+timing-profile = []
+long-combat-benchmark = []
+
+[dependencies]
+dd-data = { path = "../dd-data" }
+dd-rng-exact = { path = "../dd-rng-exact" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+rayon = "1.11"
+mimalloc = "0.1.52"

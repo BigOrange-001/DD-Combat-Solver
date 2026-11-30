@@ -529,3 +529,48 @@ pub(crate) fn forced_supply_eligible(state: &BattleState, game: &GameData, id: &
         .ok_or_else(|| format!("无法预测: missing native tracked supply state for {id}"))?;
     Ok(Some(!active))
 }
+
+pub(crate) fn apply_forced_supply(state: &mut BattleState, game: &GameData, id: &str, slot: usize) -> Result<(), String> {
+    forced_supply(id).ok_or("无法预测: forced supply callback")?.apply_at(state, game, Some(slot))
+}
+
+pub(crate) fn is_combat_supply(item_type: &str, id: &str) -> bool {
+    forced_supply(id).is_some_and(|supply| supply.item_type() == item_type)
+}
+
+pub(super) fn forced_supply(id: &str) -> Option<Supply> {
+    match id {
+        "bandage" => Some(Supply::Bandage),
+        "antivenom" => Some(Supply::Antivenom),
+        "laudanum" => Some(Supply::Laudanum),
+        "medicinal_herbs" => Some(Supply::MedicinalHerbs),
+        "holy_water" => Some(Supply::HolyWater),
+        "dog_treats" => Some(Supply::DogTreats),
+        "torch" => Some(Supply::Torch),
+        "spice" => Some(Supply::ShardDust),
+        "snake_scale" => Some(Supply::SnakeScale),
+        "the_blood" => Some(Supply::TheBlood),
+        "the_cure" => Some(Supply::TheCure),
+        _ => None,
+    }
+}
+
+pub(super) fn checkpoint_active_supplies(state: &BattleState, hero: &Actor) -> Option<[bool; 4]> {
+    state.input_context.tracked_supply_buffs.get(&hero.key)?;
+    let group = state.properties.subtree(&hero.document, &format!("{}/buff_group", hero.actor_path)).ok()?;
+    let rows = group.children().ok()?;
+    Some([
+        Supply::HolyWater.tracked_active(state, hero, rows)?,
+        Supply::DogTreats.tracked_active(state, hero, rows)?,
+        Supply::Torch.tracked_active(state, hero, rows)?,
+        Supply::TheBlood.tracked_active(state, hero, rows)?,
+    ])
+}
+
+
+pub(super) fn dangerous(route: &Route) -> bool {
+    route.harm() != (0, 0, 0, 0, 0) || route.summary.heroes.iter().any(|hero| {
+        hero.stress >= 85 || hero.view["hp_max"].as_f64().is_some_and(|max|
+            max > 0.0 && f64::from(hero.hp_tenths) <= max * 10.0 / 3.0)
+    })
+}

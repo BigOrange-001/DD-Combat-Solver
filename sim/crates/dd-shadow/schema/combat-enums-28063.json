@@ -1,0 +1,771 @@
+{
+  "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+  "enums": {
+    "stat_type": {
+      "initializer_rva": "0x72490",
+      "initializer_sha256": "ee595e1a42a70e8bbc140b10201a29bbc138d401cebf3b4ab033ab26a2ce06f2",
+      "registration_table_rva": "0x2a7fbe0",
+      "entry_bytes": 88,
+      "values": [
+        {
+          "name": "status",
+          "string_rva": "0xe58114",
+          "registration_rva": "0x724ab"
+        },
+        {
+          "name": "tag",
+          "string_rva": "0xe56108",
+          "registration_rva": "0x72517"
+        },
+        {
+          "name": "combat_stat_add",
+          "string_rva": "0xe60290",
+          "registration_rva": "0x72587"
+        },
+        {
+          "name": "combat_stat_multiply",
+          "string_rva": "0xe60278",
+          "registration_rva": "0x725fb"
+        },
+        {
+          "name": "hp_dot_poison",
+          "string_rva": "0xe60268",
+          "registration_rva": "0x7266b"
+        },
+        {
+          "name": "hp_dot_bleed",
+          "string_rva": "0xe60258",
+          "registration_rva": "0x726d7"
+        },
+        {
+          "name": "hp_heal_amount",
+          "string_rva": "0xe60248",
+          "registration_rva": "0x72747"
+        },
+        {
+          "name": "hp_heal_percent",
+          "string_rva": "0xe60238",
+          "registration_rva": "0x727bb"
+        },
+        {
+          "name": "hp_heal_received_percent",
+          "string_rva": "0xe60218",
+          "registration_rva": "0x7282b"
+        },
+        {
+          "name": "stress_dmg_percent",
+          "string_rva": "0xe603f8",
+          "registration_rva": "0x7289b"
+        },
+        {
+          "name": "stress_heal_percent",
+          "string_rva": "0xe603e0",
+          "registration_rva": "0x7290b"
+        },
+        {
+          "name": "resistance",
+          "string_rva": "0xe457d0",
+          "registration_rva": "0x7297b"
+        },
+        {
+          "name": "poison_chance",
+          "string_rva": "0xe603d0",
+          "registration_rva": "0x729eb"
+        },
+        {
+          "name": "bleed_chance",
+          "string_rva": "0xe603c0",
+          "registration_rva": "0x72a59"
+        },
+        {
+          "name": "stun_chance",
+          "string_rva": "0xe603b0",
+          "registration_rva": "0x72ac9"
+        },
+        {
+          "name": "move_chance",
+          "string_rva": "0xe603a0",
+          "registration_rva": "0x72b39"
+        },
+        {
+          "name": "debuff_chance",
+          "string_rva": "0xe60390",
+          "registration_rva": "0x72ba9"
+        },
+        {
+          "name": "resolve_check_percent",
+          "string_rva": "0xe60378",
+          "registration_rva": "0x72c19"
+        },
+        {
+          "name": "resolve_xp_bonus_percent",
+          "string_rva": "0xe60358",
+          "registration_rva": "0x72c89"
+        },
+        {
+          "name": "scouting_chance",
+          "string_rva": "0xe60348",
+          "registration_rva": "0x72cf9"
+        },
+        {
+          "name": "remove_negative_quirk_chance",
+          "string_rva": "0xe60328",
+          "registration_rva": "0x72d69"
+        },
+        {
+          "name": "food_consumption_percent",
+          "string_rva": "0xe60308",
+          "registration_rva": "0x72dd9"
+        },
+        {
+          "name": "starving_damage_percent",
+          "string_rva": "0xe602f0",
+          "registration_rva": "0x72e49"
+        },
+        {
+          "name": "upgrade_discount",
+          "string_rva": "0xe602d8",
+          "registration_rva": "0x72eb9"
+        },
+        {
+          "name": "party_surprise_chance",
+          "string_rva": "0xe602c0",
+          "registration_rva": "0x72f2a"
+        },
+        {
+          "name": "monsters_surprise_chance",
+          "string_rva": "0xe602a0",
+          "registration_rva": "0x72fa9"
+        },
+        {
+          "name": "riposte",
+          "string_rva": "0xe60570",
+          "registration_rva": "0x73019"
+        },
+        {
+          "name": "guarded",
+          "string_rva": "0xe60568",
+          "registration_rva": "0x73085"
+        },
+        {
+          "name": "damage_received_percent",
+          "string_rva": "0xe60550",
+          "registration_rva": "0x730f5"
+        },
+        {
+          "name": "stress_heal_received_percent",
+          "string_rva": "0xe60530",
+          "registration_rva": "0x73169"
+        },
+        {
+          "name": "stress_dmg_received_percent",
+          "string_rva": "0xe60510",
+          "registration_rva": "0x731db"
+        },
+        {
+          "name": "vampire",
+          "string_rva": "0xe15e70",
+          "registration_rva": "0x7324b"
+        },
+        {
+          "name": "activity_side_effect_chance",
+          "string_rva": "0xe604f0",
+          "registration_rva": "0x732c7"
+        },
+        {
+          "name": "disable_combat_skill_attribute",
+          "string_rva": "0xe604d0",
+          "registration_rva": "0x7333b"
+        },
+        {
+          "name": "stress_dot",
+          "string_rva": "0xe604c0",
+          "registration_rva": "0x733ab"
+        },
+        {
+          "name": "shuffle_dot",
+          "string_rva": "0xe604b0",
+          "registration_rva": "0x73417"
+        },
+        {
+          "name": "hp_dot_heal",
+          "string_rva": "0xe604a0",
+          "registration_rva": "0x73487"
+        },
+        {
+          "name": "torchlight_burn_percent",
+          "string_rva": "0xe60488",
+          "registration_rva": "0x734f7"
+        },
+        {
+          "name": "quirk_evolution_death_immune",
+          "string_rva": "0xe60468",
+          "registration_rva": "0x73569"
+        },
+        {
+          "name": "vampire_evolution_duration",
+          "string_rva": "0xe60448",
+          "registration_rva": "0x735d7"
+        },
+        {
+          "name": "ambush_chance",
+          "string_rva": "0xe60438",
+          "registration_rva": "0x73649"
+        },
+        {
+          "name": "tag_blocked",
+          "string_rva": "0xe60428",
+          "registration_rva": "0x736b9"
+        },
+        {
+          "name": "ignore_protection",
+          "string_rva": "0xe60410",
+          "registration_rva": "0x73725"
+        },
+        {
+          "name": "stealth",
+          "string_rva": "0xe59cf0",
+          "registration_rva": "0x73799"
+        },
+        {
+          "name": "guard_blocked",
+          "string_rva": "0xe60740",
+          "registration_rva": "0x73808"
+        },
+        {
+          "name": "crit_received_chance",
+          "string_rva": "0xe60728",
+          "registration_rva": "0x73875"
+        },
+        {
+          "name": "damage_reflect_percent",
+          "string_rva": "0xe60710",
+          "registration_rva": "0x738e9"
+        },
+        {
+          "name": "shard_reward_percent",
+          "string_rva": "0xe606f8",
+          "registration_rva": "0x73959"
+        },
+        {
+          "name": "shard_consume_percent",
+          "string_rva": "0xe606e0",
+          "registration_rva": "0x739c9"
+        },
+        {
+          "name": "cure_poison_chance",
+          "string_rva": "0xe606c8",
+          "registration_rva": "0x73a39"
+        },
+        {
+          "name": "cure_bleed_chance",
+          "string_rva": "0xe606b0",
+          "registration_rva": "0x73aa9"
+        },
+        {
+          "name": "cure_poison_received_chance",
+          "string_rva": "0xe60690",
+          "registration_rva": "0x73b19"
+        },
+        {
+          "name": "cure_bleed_received_chance",
+          "string_rva": "0xe60670",
+          "registration_rva": "0x73b89"
+        },
+        {
+          "name": "hp_dot_poison_amount_percent",
+          "string_rva": "0xe60650",
+          "registration_rva": "0x73bf9"
+        },
+        {
+          "name": "hp_dot_poison_amount_received_percent",
+          "string_rva": "0xe60628",
+          "registration_rva": "0x73c69"
+        },
+        {
+          "name": "hp_dot_poison_duration_percent",
+          "string_rva": "0xe60608",
+          "registration_rva": "0x73cd9"
+        },
+        {
+          "name": "hp_dot_poison_duration_received_percent",
+          "string_rva": "0xe605e0",
+          "registration_rva": "0x73d49"
+        },
+        {
+          "name": "hp_dot_bleed_amount_percent",
+          "string_rva": "0xe605c0",
+          "registration_rva": "0x73db9"
+        },
+        {
+          "name": "hp_dot_bleed_amount_received_percent",
+          "string_rva": "0xe60598",
+          "registration_rva": "0x73e29"
+        },
+        {
+          "name": "hp_dot_bleed_duration_percent",
+          "string_rva": "0xe60578",
+          "registration_rva": "0x73e99"
+        },
+        {
+          "name": "hp_dot_bleed_duration_received_percent",
+          "string_rva": "0xe60948",
+          "registration_rva": "0x73f09"
+        },
+        {
+          "name": "stress_dot_amount_percent",
+          "string_rva": "0xe60928",
+          "registration_rva": "0x73f79"
+        },
+        {
+          "name": "stress_dot_amount_received_percent",
+          "string_rva": "0xe60900",
+          "registration_rva": "0x73fe9"
+        },
+        {
+          "name": "stress_dot_duration_percent",
+          "string_rva": "0xe608e0",
+          "registration_rva": "0x74059"
+        },
+        {
+          "name": "stress_dot_duration_received_percent",
+          "string_rva": "0xe608b8",
+          "registration_rva": "0x740c9"
+        },
+        {
+          "name": "shuffle_dot_duration_percent",
+          "string_rva": "0xe60898",
+          "registration_rva": "0x74139"
+        },
+        {
+          "name": "shuffle_dot_duration_received_percent",
+          "string_rva": "0xe60870",
+          "registration_rva": "0x741a9"
+        },
+        {
+          "name": "hp_heal_dot_amount_percent",
+          "string_rva": "0xe60850",
+          "registration_rva": "0x74219"
+        },
+        {
+          "name": "hp_heal_dot_amount_received_percent",
+          "string_rva": "0xe60828",
+          "registration_rva": "0x74289"
+        },
+        {
+          "name": "hp_heal_dot_duration_percent",
+          "string_rva": "0xe60808",
+          "registration_rva": "0x742f9"
+        },
+        {
+          "name": "hp_heal_dot_duration_received_percent",
+          "string_rva": "0xe607e0",
+          "registration_rva": "0x74369"
+        },
+        {
+          "name": "torch_decrease_percent",
+          "string_rva": "0xe607c8",
+          "registration_rva": "0x743d9"
+        },
+        {
+          "name": "torch_increase_percent",
+          "string_rva": "0xe607b0",
+          "registration_rva": "0x74449"
+        },
+        {
+          "name": "ignore_stealth",
+          "string_rva": "0xe607a0",
+          "registration_rva": "0x744b9"
+        },
+        {
+          "name": "transfer_buff_from_attacker_chance",
+          "string_rva": "0xe60778",
+          "registration_rva": "0x74525"
+        },
+        {
+          "name": "transfer_debuff_from_attacker_chance",
+          "string_rva": "0xe60750",
+          "registration_rva": "0x74599"
+        },
+        {
+          "name": "random_target_friendly_chance",
+          "string_rva": "0xe60b10",
+          "registration_rva": "0x74609"
+        },
+        {
+          "name": "random_target_attack_chance",
+          "string_rva": "0xe60af0",
+          "registration_rva": "0x74679"
+        },
+        {
+          "name": "guard_duration_percent",
+          "string_rva": "0xe60ad8",
+          "registration_rva": "0x746e9"
+        },
+        {
+          "name": "guard_duration_received_percent",
+          "string_rva": "0xe60ab8",
+          "registration_rva": "0x74759"
+        },
+        {
+          "name": "stress_on_miss",
+          "string_rva": "0xe60aa8",
+          "registration_rva": "0x747c9"
+        },
+        {
+          "name": "stress_from_idle_in_town",
+          "string_rva": "0xe60a88",
+          "registration_rva": "0x74839"
+        },
+        {
+          "name": "quirk_tag_evolution_duration",
+          "string_rva": "0xe60a68",
+          "registration_rva": "0x748a9"
+        },
+        {
+          "name": "deathblow_chance",
+          "string_rva": "0xe60a50",
+          "registration_rva": "0x7491b"
+        },
+        {
+          "name": "heartattack_stress_heal_percent",
+          "string_rva": "0xe60a30",
+          "registration_rva": "0x74989"
+        },
+        {
+          "name": "riposte_duration_percent",
+          "string_rva": "0xe60a10",
+          "registration_rva": "0x749f9"
+        },
+        {
+          "name": "buff_duration_percent",
+          "string_rva": "0xe609f8",
+          "registration_rva": "0x74a69"
+        },
+        {
+          "name": "ignore_guard",
+          "string_rva": "0xe609e8",
+          "registration_rva": "0x74ad9"
+        },
+        {
+          "name": "hp_dot_burn",
+          "string_rva": "0xe609d8",
+          "registration_rva": "0x74b45"
+        },
+        {
+          "name": "hp_dot_burn_amount_percent",
+          "string_rva": "0xe609b8",
+          "registration_rva": "0x74bb7"
+        },
+        {
+          "name": "hp_dot_burn_amount_received_percent",
+          "string_rva": "0xe60990",
+          "registration_rva": "0x74c29"
+        },
+        {
+          "name": "wildfire_apply_adjacent_targets",
+          "string_rva": "0xe60970",
+          "registration_rva": "0x74c99"
+        },
+        {
+          "name": "hp_dot_burn_decay_percent",
+          "string_rva": "0xe60c68",
+          "registration_rva": "0x74d05"
+        },
+        {
+          "name": "cure_burn_chance",
+          "string_rva": "0xe60c50",
+          "registration_rva": "0x74d78"
+        },
+        {
+          "name": "cure_burn_received_chance",
+          "string_rva": "0xe60c30",
+          "registration_rva": "0x74de9"
+        }
+      ]
+    },
+    "rule_type": {
+      "initializer_rva": "0x75ca0",
+      "initializer_sha256": "bebfc0d1d95a46c034cd704a3be9b13c96fbfef4de5864769f5d450f117c2e48",
+      "registration_table_rva": "0x2a81c90",
+      "entry_bytes": 44,
+      "values": [
+        {
+          "name": "always",
+          "string_rva": "0xe58d78",
+          "registration_rva": "0x75cbb"
+        },
+        {
+          "name": "monsterSize",
+          "string_rva": "0xe61000",
+          "registration_rva": "0x75d12"
+        },
+        {
+          "name": "lightbelow",
+          "string_rva": "0xe60ff0",
+          "registration_rva": "0x75d68"
+        },
+        {
+          "name": "lightabove",
+          "string_rva": "0xe60fe0",
+          "registration_rva": "0x75dc7"
+        },
+        {
+          "name": "hpbelow",
+          "string_rva": "0xe60fd8",
+          "registration_rva": "0x75e27"
+        },
+        {
+          "name": "hpabove",
+          "string_rva": "0xe60fd0",
+          "registration_rva": "0x75e87"
+        },
+        {
+          "name": "stress_below",
+          "string_rva": "0xe60fc0",
+          "registration_rva": "0x75ee7"
+        },
+        {
+          "name": "stress_above",
+          "string_rva": "0xe60fb0",
+          "registration_rva": "0x75f47"
+        },
+        {
+          "name": "afflicted",
+          "string_rva": "0xe15f48",
+          "registration_rva": "0x75fa7"
+        },
+        {
+          "name": "virtued",
+          "string_rva": "0xe15f78",
+          "registration_rva": "0x76001"
+        },
+        {
+          "name": "meleeonly",
+          "string_rva": "0xe60fa0",
+          "registration_rva": "0x76051"
+        },
+        {
+          "name": "rangedonly",
+          "string_rva": "0xe60f90",
+          "registration_rva": "0x760a1"
+        },
+        {
+          "name": "firstroundonly",
+          "string_rva": "0xe60f80",
+          "registration_rva": "0x760f1"
+        },
+        {
+          "name": "actorStatus",
+          "string_rva": "0xe60f70",
+          "registration_rva": "0x76141"
+        },
+        {
+          "name": "monsterType",
+          "string_rva": "0xe60f60",
+          "registration_rva": "0x76193"
+        },
+        {
+          "name": "at_deaths_door",
+          "string_rva": "0xe60f50",
+          "registration_rva": "0x761f3"
+        },
+        {
+          "name": "in_rank",
+          "string_rva": "0xe60f48",
+          "registration_rva": "0x76251"
+        },
+        {
+          "name": "target_in_rank",
+          "string_rva": "0xe60f38",
+          "registration_rva": "0x762a7"
+        },
+        {
+          "name": "has_buff",
+          "string_rva": "0xe60f28",
+          "registration_rva": "0x76307"
+        },
+        {
+          "name": "in_camp",
+          "string_rva": "0xe61118",
+          "registration_rva": "0x76363"
+        },
+        {
+          "name": "in_dungeon",
+          "string_rva": "0xe61108",
+          "registration_rva": "0x763c1"
+        },
+        {
+          "name": "in_room",
+          "string_rva": "0xe61100",
+          "registration_rva": "0x76417"
+        },
+        {
+          "name": "in_corridor",
+          "string_rva": "0xe610f0",
+          "registration_rva": "0x76471"
+        },
+        {
+          "name": "walking_backwards",
+          "string_rva": "0xe610d8",
+          "registration_rva": "0x764c1"
+        },
+        {
+          "name": "in_activity",
+          "string_rva": "0xe591e8",
+          "registration_rva": "0x76511"
+        },
+        {
+          "name": "riposte",
+          "string_rva": "0xe60570",
+          "registration_rva": "0x76563"
+        },
+        {
+          "name": "skill",
+          "string_rva": "0xe610d0",
+          "registration_rva": "0x765c1"
+        },
+        {
+          "name": "in_mode",
+          "string_rva": "0xe610c8",
+          "registration_rva": "0x76613"
+        },
+        {
+          "name": "actor_base_class",
+          "string_rva": "0xe610b0",
+          "registration_rva": "0x76673"
+        },
+        {
+          "name": "is_vampire",
+          "string_rva": "0xe610a0",
+          "registration_rva": "0x766d3"
+        },
+        {
+          "name": "target_is_vampire",
+          "string_rva": "0xe61088",
+          "registration_rva": "0x76731"
+        },
+        {
+          "name": "has_quirk",
+          "string_rva": "0xe61078",
+          "registration_rva": "0x76781"
+        },
+        {
+          "name": "monster_type_count_min",
+          "string_rva": "0xe61060",
+          "registration_rva": "0x767d3"
+        },
+        {
+          "name": "is_guarded",
+          "string_rva": "0xe5dd38",
+          "registration_rva": "0x76837"
+        },
+        {
+          "name": "target_is_guarded",
+          "string_rva": "0xe61048",
+          "registration_rva": "0x76891"
+        },
+        {
+          "name": "is_stealthed",
+          "string_rva": "0xe61038",
+          "registration_rva": "0x768e1"
+        },
+        {
+          "name": "target_is_stealthed",
+          "string_rva": "0xe61020",
+          "registration_rva": "0x76931"
+        },
+        {
+          "name": "has_item_id",
+          "string_rva": "0xe61010",
+          "registration_rva": "0x76981"
+        },
+        {
+          "name": "has_item_type",
+          "string_rva": "0xe61260",
+          "registration_rva": "0x769d3"
+        },
+        {
+          "name": "is_guarding",
+          "string_rva": "0xe5dd48",
+          "registration_rva": "0x76a33"
+        },
+        {
+          "name": "target_is_guarding",
+          "string_rva": "0xe61248",
+          "registration_rva": "0x76a91"
+        },
+        {
+          "name": "torch_setting",
+          "string_rva": "0xe582a0",
+          "registration_rva": "0x76ae1"
+        },
+        {
+          "name": "is_actor_status",
+          "string_rva": "0xe61238",
+          "registration_rva": "0x76b43"
+        },
+        {
+          "name": "target_hpbelow",
+          "string_rva": "0xe61228",
+          "registration_rva": "0x76ba3"
+        },
+        {
+          "name": "target_hpabove",
+          "string_rva": "0xe61218",
+          "registration_rva": "0x76c07"
+        },
+        {
+          "name": "attacking_monster_type",
+          "string_rva": "0xe61200",
+          "registration_rva": "0x76c67"
+        },
+        {
+          "name": "no_trinkets",
+          "string_rva": "0xe611f0",
+          "registration_rva": "0x76cc3"
+        },
+        {
+          "name": "activated_first",
+          "string_rva": "0xe611e0",
+          "registration_rva": "0x76d21"
+        },
+        {
+          "name": "activated_last",
+          "string_rva": "0xe611d0",
+          "registration_rva": "0x76d71"
+        },
+        {
+          "name": "ondeathsdoorenter",
+          "string_rva": "0xe611b8",
+          "registration_rva": "0x76dc1"
+        },
+        {
+          "name": "negative_quirk_above",
+          "string_rva": "0xe611a0",
+          "registration_rva": "0x76e17"
+        },
+        {
+          "name": "quest_uses_remaining_above",
+          "string_rva": "0xe61180",
+          "registration_rva": "0x76e77"
+        },
+        {
+          "name": "target_is_burning",
+          "string_rva": "0xe61168",
+          "registration_rva": "0x76ed7"
+        },
+        {
+          "name": "any_is_burning",
+          "string_rva": "0xe61158",
+          "registration_rva": "0x76f31"
+        },
+        {
+          "name": "is_target_corpse",
+          "string_rva": "0xe61140",
+          "registration_rva": "0x76f81"
+        }
+      ]
+    }
+  }
+}

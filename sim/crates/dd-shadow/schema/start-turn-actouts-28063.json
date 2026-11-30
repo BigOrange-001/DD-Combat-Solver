@@ -1,0 +1,84 @@
+{
+  "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+  "initializer_rva": "0x6a2f0",
+  "initializer_sha256": "efa034fd784fd8efbedd35bd5c91145e3df3d8d3740c197ba3f30462f158a88f",
+  "table_rva": "0x2a78050",
+  "stride": 80,
+  "values": [
+    {
+      "name": "nothing",
+      "string_rva": "0xe19460",
+      "registration_rva": "0x6a307"
+    },
+    {
+      "name": "bark_stress",
+      "string_rva": "0xe5ce00",
+      "registration_rva": "0x6a368"
+    },
+    {
+      "name": "change_pos",
+      "string_rva": "0xe5cdf0",
+      "registration_rva": "0x6a3c8"
+    },
+    {
+      "name": "ignore_command",
+      "string_rva": "0xe5cde0",
+      "registration_rva": "0x6a428"
+    },
+    {
+      "name": "random_command",
+      "string_rva": "0xe5cdd0",
+      "registration_rva": "0x6a488"
+    },
+    {
+      "name": "retreat_from_combat",
+      "string_rva": "0xe5cdb8",
+      "registration_rva": "0x6a4e8"
+    },
+    {
+      "name": "attack_friendly",
+      "string_rva": "0xe5cda8",
+      "registration_rva": "0x6a548"
+    },
+    {
+      "name": "attack_self",
+      "string_rva": "0xe5cd98",
+      "registration_rva": "0x6a5a8"
+    },
+    {
+      "name": "mark_self",
+      "string_rva": "0xe5cd88",
+      "registration_rva": "0x6a608"
+    },
+    {
+      "name": "stress_heal_self",
+      "string_rva": "0xe5cd70",
+      "registration_rva": "0x6a668"
+    },
+    {
+      "name": "stress_heal_party",
+      "string_rva": "0xe5cd58",
+      "registration_rva": "0x6a6c8"
+    },
+    {
+      "name": "buff_random_party_member",
+      "string_rva": "0xe5cd38",
+      "registration_rva": "0x6a728"
+    },
+    {
+      "name": "buff_party",
+      "string_rva": "0xe5cfa8",
+      "registration_rva": "0x6a788"
+    },
+    {
+      "name": "heal_self",
+      "string_rva": "0xe5cf98",
+      "registration_rva": "0x6a7e8"
+    },
+    {
+      "name": "consume_item",
+      "string_rva": "0xe5cf88",
+      "registration_rva": "0x6a848"
+    }
+  ]
+}

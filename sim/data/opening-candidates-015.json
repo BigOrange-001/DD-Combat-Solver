@@ -1,0 +1,40 @@
+{
+  "version": "opening-candidates-015-v1",
+  "source": "https://darkestdungeon.wiki.gg/wiki/Light_meter; https://darkestdungeon.wiki.gg/wiki/Hunger; https://darkestdungeon.wiki.gg/wiki/Old_Road; https://darkestdungeon.wiki.gg/wiki/Retreating; community-only fullness hypothesis",
+  "light_new": {
+    "base": 6,
+    "radiant": 6,
+    "new_game_plus": 7,
+    "bloodmoon": 7
+  },
+  "light_seen": 1,
+  "hunger_stress": 20,
+  "torch_amount": 25,
+  "town_boundary": "heal_hp_clear_temporary_keep_identity_stress_quirks_v1",
+  "old_road_named_mashes": {
+    "0": "tutorial_1",
+    "1": "tutorial_2"
+  },
+  "recruit_generation": "source_count_uniform_skills_weighted_compatible_quirks_v1",
+  "old_road_death_replacement": "enabled_class_deck_v1",
+  "manual_food_limit": 4,
+  "abandon_stress": 20,
+  "abandon_resolve_check": false,
+  "none_loot_empty_count": "explicit_inactive_none_v1",
+  "semantics": {
+    "old_road_missing_flags": "scouting_surprise_stall_retreat_disabled_v1",
+    "field_ticks": "one_dot_tick_each_tile_no_combat_start_triggers_v1",
+    "corridor_return": "battle_hunger_trap_independent_in_source_order_v1",
+    "hunger_buffer": "source_room_buffer_decrement_on_corridor_entry_rearm_hunger_when_zero_v1",
+    "conditional_encounters": "canonical_first_passing_override_saved_once_limits_per_entry_v1",
+    "can_be_ambush": "camping_ambush_only_opening_has_no_camp_v1",
+    "retreat": "same_formation_full_enemy_reset_no_loot_v1",
+    "backstep": "explicit_backward_action_toward_previous_room_forward_turn_available_v1",
+    "party_stack_bonus": "fixed_for_provisioned_party_until_return_including_dead_heroes_v1",
+    "fractional_field_values": "nearest_integer_nonnegative_consumption_ceil_v1",
+    "quest_quirks": "retain_existing_no_campaign_random_gain_v1",
+    "non_inventory_collectibles": "trinkets_and_journal_single_slot_v1",
+    "exploration_buffs": "distinct_pre_encounter_effects_applied_before_initiative_not_previous_battle_carry_v1",
+    "abandonment_inventory": "original_keep_rates_quantity_floor_per_item_total_v1"
+  }
+}

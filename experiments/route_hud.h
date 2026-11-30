@@ -1,0 +1,241 @@
+// Shared by the development and Steam-only render shims.
+namespace route_hud {
+using SwapFn = void(*)(void*);
+SwapFn original = nullptr;
+// The page lays out at 760x560 CSS pixels and is captured at 1.5x, so the panel reads larger in game.
+constexpr int Width = 1140, Height = 840, Events = 128, Margin = 12;
+struct PointerEvent { LONG serial; int kind, x, y, delta; };
+struct Frame { LONG sequence; int width, height; RECT panel, grip; DWORD tick; };
+struct NativeAction {
+    LONG state;
+    DWORD reserved;
+    ULONGLONG expires, root, actor, target, skill, selected;
+    DWORD pid, kind, phase, round, cursor, battleSeed, rulesSeed, torch, slot, side;
+};
+struct Feed {
+    Frame frame;
+    LONG eventSequence;
+    PointerEvent events[Events];
+    unsigned char rgba[Width * Height * 4];
+    LONG renderedSequence;
+    NativeAction action;
+};
+static_assert(sizeof(Frame) == 48 && offsetof(Feed, rgba) == 2612);
+static_assert(offsetof(Feed, action) == 3833016 && sizeof(NativeAction) == 96);
+void DispatchNativeAction();
+Feed* shared = nullptr;
+HANDLE mapping = nullptr;
+Frame displayed{};
+HWND window = nullptr;
+WNDPROC gameProcedure = nullptr;
+HDC drawable = nullptr;
+HGLRC gameContext = nullptr, hudContext = nullptr;
+GLuint texture = 0;
+float scale = 1;
+POINT preferred{Margin, Margin}, position{Margin, Margin}, dragOffset{};
+constexpr wchar_t LayoutKey[] = L"Software\\DDCombatSolver\\SteamHUD";
+constexpr wchar_t OriginValue[] = L"ClientOrigin";
+enum class Capture { None, Page, Panel };
+Capture capture = Capture::None;
+bool shown = true, toggleHeld = false, hadHover = false;
+bool reported = false;
+unsigned char staging[Width * Height * 4];
+
+bool Configure(const wchar_t* tag) {
+    const auto handle = OpenFileMappingW(FILE_MAP_WRITE, FALSE, tag);
+    if (!handle) return false;
+    shared = static_cast<Feed*>(MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(Feed)));
+    if (shared) {
+        mapping = handle;
+        POINT saved{};
+        DWORD bytes = sizeof(saved);
+        if (RegGetValueW(HKEY_CURRENT_USER, LayoutKey, OriginValue, RRF_RT_REG_BINARY,
+                         nullptr, &saved, &bytes) == ERROR_SUCCESS && bytes == sizeof(saved) &&
+            saved.x >= 0 && saved.y >= 0 && saved.x <= 32767 && saved.y <= 32767) {
+            preferred = saved;
+        }
+    } else CloseHandle(handle);
+    return shared != nullptr;
+}
+
+bool Enabled() {
+    return shared && shown && displayed.sequence && GetTickCount() - shared->frame.tick < 2500 &&
+        !InterlockedCompareExchange(&denied, 0, 0);
+}
+
+void Post(int kind, POINT point, int delta = 0) {
+    const auto next = shared->eventSequence + 1;
+    auto& event = shared->events[static_cast<unsigned>(next) % Events];
+    event = {next, kind, point.x, point.y, delta};
+    InterlockedExchange(&shared->eventSequence, next);
+}
+
+POINT BoundOrigin(POINT desired, const RECT& client, const RECT& panel, float factor) {
+    const auto right = static_cast<LONG>(static_cast<float>(panel.right) * factor + 0.999f);
+    const auto bottom = static_cast<LONG>(static_cast<float>(panel.bottom) * factor + 0.999f);
+    return {max(0L, min(desired.x, client.right - right)), max(0L, min(desired.y, client.bottom - bottom))};
+}
+
+POINT PagePoint(POINT client) {
+    return {static_cast<LONG>(static_cast<float>(client.x - position.x) / scale),
+            static_cast<LONG>(static_cast<float>(client.y - position.y) / scale)};
+}
+
+void ReleasePointer(HWND hwnd, POINT point) {
+    const auto previous = capture;
+    capture = Capture::None;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    if (previous == Capture::Page) Post(2, point);
+    if (previous == Capture::Panel) {
+        RegSetKeyValueW(HKEY_CURRENT_USER, LayoutKey, OriginValue, REG_BINARY,
+                       &preferred, sizeof(preferred));
+    }
+}
+
+LRESULT CALLBACK Input(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (capture != Capture::None && (!Enabled() || message == WM_CAPTURECHANGED ||
+        message == WM_CANCELMODE || message == WM_KILLFOCUS)) {
+        ReleasePointer(hwnd, {-1, -1});
+    }
+    if (Enabled() && message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+        POINT mouse{};
+        if (capture == Capture::Panel || (capture == Capture::None && GetCursorPos(&mouse) &&
+            ScreenToClient(hwnd, &mouse) && PtInRect(&displayed.grip, PagePoint(mouse)))) {
+            SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+            return TRUE;
+        }
+    }
+    if (Enabled() && (message == WM_MOUSEMOVE || message == WM_LBUTTONDOWN ||
+                      message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP || message == WM_MOUSEWHEEL)) {
+        POINT mouse{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        if (message == WM_MOUSEWHEEL) ScreenToClient(hwnd, &mouse);
+        const auto pt = PagePoint(mouse);
+        if (capture == Capture::Panel) {
+            if (message == WM_MOUSEMOVE || message == WM_LBUTTONUP) {
+                RECT client{};
+                if (GetClientRect(hwnd, &client)) {
+                    preferred = BoundOrigin({mouse.x - dragOffset.x, mouse.y - dragOffset.y},
+                                            client, displayed.panel, scale);
+                }
+            }
+            if (message == WM_LBUTTONUP) ReleasePointer(hwnd, pt);
+            return 0;
+        }
+        const bool inside = PtInRect(&displayed.panel, pt) != FALSE;
+        if (message == WM_MOUSEMOVE) {
+            if (inside || capture == Capture::Page || hadHover) Post(0, pt);
+            hadHover = inside;
+        } else if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && inside) {
+            if (PtInRect(&displayed.grip, pt)) {
+                capture = Capture::Panel;
+                dragOffset = {mouse.x - position.x, mouse.y - position.y};
+            } else {
+                capture = Capture::Page;
+                Post(1, pt);
+            }
+            SetCapture(hwnd);
+            return 0;
+        } else if (message == WM_LBUTTONUP && capture == Capture::Page) {
+            ReleasePointer(hwnd, pt);
+            return 0;
+        } else if (message == WM_MOUSEWHEEL && inside) {
+            Post(3, pt, -static_cast<short>(HIWORD(wParam)));
+            return 0;
+        }
+    }
+    return CallWindowProcW(gameProcedure, hwnd, message, wParam, lParam);
+}
+
+bool CopyFrame(Frame& frame) {
+    const auto sequence = InterlockedCompareExchange(&shared->frame.sequence, 0, 0);
+    if (sequence <= 0 || (sequence & 1) || sequence == displayed.sequence) return false;
+    memcpy(&frame, &shared->frame, sizeof(frame));
+    if (frame.width != Width || frame.height != Height) return false;
+    memcpy(staging, shared->rgba, sizeof(staging));
+    return sequence == InterlockedCompareExchange(&shared->frame.sequence, 0, 0);
+}
+
+void Draw() {
+    if (!shared || InterlockedCompareExchange(&denied, 0, 0)) return;
+    const HDC dc = wglGetCurrentDC();
+    const HGLRC context = wglGetCurrentContext();
+    if (!dc || !context) return;
+    const HWND hwnd = WindowFromDC(dc);
+    RECT client{};
+    if (!hwnd || !GetClientRect(hwnd, &client) || client.right < 80 || client.bottom < 80) return;
+    if (GetForegroundWindow() == hwnd) {
+        const bool pressed = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (pressed && !toggleHeld) {
+            shown = !shown;
+            if (!shown && capture != Capture::None) ReleasePointer(hwnd, {-1, -1});
+        }
+        toggleHeld = pressed;
+    } else toggleHeld = false;
+    if (!shown || GetTickCount() - shared->frame.tick >= 2500) return;
+    scale = min(1.0f, min(static_cast<float>(client.right - 2 * Margin) / Width,
+                         static_cast<float>(client.bottom - 2 * Margin) / Height));
+    if (dc != drawable || context != gameContext) {
+        if (hudContext) wglDeleteContext(hudContext);
+        hudContext = wglCreateContext(dc);
+        drawable = dc;
+        gameContext = context;
+        texture = 0;
+        displayed = {};
+    }
+    Frame frame{};
+    const bool fresh = CopyFrame(frame);
+    if (!fresh && !Enabled()) return;
+    if (!hudContext || !wglMakeCurrent(dc, hudContext)) return;
+    if (fresh) {
+        if (!texture) glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, Width, Height, 0, GL_RGBA, GL_UNSIGNED_BYTE, staging);
+        if (glGetError() == GL_NO_ERROR) displayed = frame;
+    }
+    if (Enabled()) {
+        position = BoundOrigin(preferred, client, displayed.panel, scale);
+        const auto left = static_cast<GLfloat>(position.x), top = static_cast<GLfloat>(position.y);
+        const GLfloat right = left + Width * scale, bottom = top + Height * scale;
+        glDrawBuffer(GL_BACK);
+        glViewport(0, 0, client.right, client.bottom);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(0, client.right, client.bottom, 0, -1, 1);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_TEXTURE_2D);
+        glBegin(GL_QUADS);
+        glTexCoord2i(0, 0); glVertex2f(left, top);
+        glTexCoord2i(1, 0); glVertex2f(right, top);
+        glTexCoord2i(1, 1); glVertex2f(right, bottom);
+        glTexCoord2i(0, 1); glVertex2f(left, bottom);
+        glEnd();
+        glFlush();
+        if (fresh && glGetError() == GL_NO_ERROR) {
+            InterlockedExchange(&shared->renderedSequence, displayed.sequence);
+            if (!reported) {
+                Log("route HUD: web panel texture rendered in OpenGL game frame");
+                reported = true;
+            }
+        }
+    }
+    if (!wglMakeCurrent(dc, context)) {
+        Deny("route HUD could not restore the game GL context");
+        return;
+    }
+    if (!window && Enabled()) {
+        gameProcedure = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Input)));
+        if (gameProcedure) window = hwnd;
+    }
+}
+
+void Swap(void* windowArgument) {
+    Draw();
+    original(windowArgument);
+    DispatchNativeAction();
+}
+} // namespace route_hud

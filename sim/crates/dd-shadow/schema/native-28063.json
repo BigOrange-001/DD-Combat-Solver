@@ -1,0 +1,1933 @@
+{
+  "schema": 1,
+  "build": "28063 (runtime global verified; DSON revision corroborates low 16 bits)",
+  "exe_sha256": "90c6d3c14c3f8984276c56e283d555ff61d7e95cc5da37bfdbab06ec86280b05",
+  "method": "original serializer literal name + explicit writer virtual slot; fixed build only",
+  "scalar_fields": [
+    {
+      "name": "use_default_progression_goals",
+      "field_site": "0045a27d",
+      "source_function": "0x459fc0",
+      "scope": "document",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "0045a287"
+    },
+    {
+      "name": "resolve_xp",
+      "field_site": "00459398",
+      "source_function": "0x459350",
+      "scope": "threshold_reward",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004593a2"
+    },
+    {
+      "name": "resolve_xp_per_wave_kill",
+      "field_site": "004593af",
+      "source_function": "0x459350",
+      "scope": "threshold_reward",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "004593b9"
+    },
+    {
+      "name": "max_times_dungeon_xp_awarded",
+      "field_site": "00459799",
+      "source_function": "0x459350",
+      "scope": "threshold_reward",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004597a3"
+    },
+    {
+      "name": "chance_of_loot",
+      "field_site": "0045956e",
+      "source_function": "0x459350",
+      "scope": "threshold_trinket_reward",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00459578"
+    },
+    {
+      "name": "chance",
+      "field_site": "00459640",
+      "source_function": "0x459350",
+      "scope": "threshold_trinket_reward",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "0045964a"
+    },
+    {
+      "name": "rarity",
+      "field_site": "0045965f",
+      "source_function": "0x459350",
+      "scope": "threshold_trinket_reward",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00459669"
+    },
+    {
+      "name": "modifier",
+      "field_site": "0045a3ac",
+      "source_function": "0x459fc0",
+      "scope": "raid_quest",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "0045a3b6"
+    },
+    {
+      "name": "name",
+      "field_site": "0051369b",
+      "source_function": "0x513580",
+      "scope": "wave_background_group",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005136a5"
+    },
+    {
+      "name": "backgrounds",
+      "field_site": "005136b3",
+      "source_function": "0x513580",
+      "scope": "wave_background_group",
+      "writer_slot": "0x40",
+      "kind": "strings",
+      "call_site": "005136bd"
+    },
+    {
+      "name": "background_table_entries",
+      "field_site": "005136cb",
+      "source_function": "0x513580",
+      "scope": "wave_background_group",
+      "writer_slot": "0x40",
+      "kind": "strings",
+      "call_site": "005136d5"
+    },
+    {
+      "name": "is_daze_deferred",
+      "source_function": "28385:0x5ac440",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "28385:005acb3b/005acc86"
+    },
+    {
+      "name": "combat_start_additional_effects_applied",
+      "source_function": "28385:0x5ac440",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "28385:005ac52b"
+    },
+    {
+      "name": "dazed",
+      "source_function": "28385:0x47dc20",
+      "scope": "actor",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "28385:0047dcbc"
+    },
+    {
+      "name": "type",
+      "field_site": "004306fc",
+      "source_function": "0x430560",
+      "scope": "loot_result",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "00430706"
+    },
+    {
+      "name": "before_turn_save",
+      "field_site": "005902f2",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005902fc"
+    },
+    {
+      "name": "monster_actor_guid_offset",
+      "field_site": "0059030c",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590316"
+    },
+    {
+      "name": "seed",
+      "field_site": "00590336",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "0059033d"
+    },
+    {
+      "name": "round_stall_count",
+      "field_site": "0059034d",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "00590357"
+    },
+    {
+      "name": "previous_stall_accelerated",
+      "field_site": "00590367",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00590371"
+    },
+    {
+      "name": "is_hero",
+      "field_site": "005903ce",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005903dc"
+    },
+    {
+      "name": "roster_guid",
+      "field_site": "00590415",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0059041f"
+    },
+    {
+      "name": "battle_guid",
+      "field_site": "0059042f",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590439"
+    },
+    {
+      "name": "monster_class",
+      "field_site": "00590447",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00590455"
+    },
+    {
+      "name": "can_spawn_loot",
+      "field_site": "00590468",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "0059047c"
+    },
+    {
+      "name": "previous_monster_class",
+      "field_site": "005904b3",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005904ba"
+    },
+    {
+      "name": "rank_bitmask",
+      "field_site": "0059057f",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0059058c"
+    },
+    {
+      "name": "burn_stacks",
+      "field_site": "00590595",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005905a7"
+    },
+    {
+      "name": "rounds_remaining",
+      "field_site": "005905b4",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005905be"
+    },
+    {
+      "name": "source_actor_guid",
+      "field_site": "005905cb",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005905d5"
+    },
+    {
+      "name": "source_class_id",
+      "field_site": "005905e2",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005905ec"
+    },
+    {
+      "name": "targets_heroes",
+      "field_site": "005905f9",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00590603"
+    },
+    {
+      "name": "round",
+      "field_site": "00590651",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0059065b"
+    },
+    {
+      "name": "party_surprised",
+      "field_site": "00590670",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "0059067e"
+    },
+    {
+      "name": "monsters_surprised",
+      "field_site": "00590693",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005906a1"
+    },
+    {
+      "name": "retreatattempts",
+      "field_site": "005906b1",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005906bb"
+    },
+    {
+      "name": "current_hero_consecutive_miss_acc_buff",
+      "field_site": "005906cb",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "005906d5"
+    },
+    {
+      "name": "count",
+      "field_site": "00590719",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590723"
+    },
+    {
+      "name": "count",
+      "field_site": "005907cc",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005907d6"
+    },
+    {
+      "name": "consecutive_monster_dodges",
+      "field_site": "0059084d",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590857"
+    },
+    {
+      "name": "consecutive_monster_crits",
+      "field_site": "00590867",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590871"
+    },
+    {
+      "name": "roster_guid",
+      "field_site": "005908ff",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590909"
+    },
+    {
+      "name": "initiative",
+      "field_site": "0059091d",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00590924"
+    },
+    {
+      "name": "is_bonus",
+      "field_site": "00590938",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00590942"
+    },
+    {
+      "name": "combat_skill_id_override",
+      "field_site": "00590956",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0059095d"
+    },
+    {
+      "name": "battle_guid",
+      "field_site": "00590a2a",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590a34"
+    },
+    {
+      "name": "initiative",
+      "field_site": "00590a48",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00590a4f"
+    },
+    {
+      "name": "is_bonus",
+      "field_site": "00590a63",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00590a6d"
+    },
+    {
+      "name": "combat_skill_id_override",
+      "field_site": "00590a81",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590a88"
+    },
+    {
+      "name": "currentturn",
+      "field_site": "00590aef",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590af9"
+    },
+    {
+      "name": "flashback_class_id",
+      "field_site": "00590b09",
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00590b13"
+    },
+    {
+      "name": "heroClass",
+      "field_site": "005b52d9",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "005b52e3"
+    },
+    {
+      "name": "resolveXp",
+      "field_site": "005b52f0",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b52fa"
+    },
+    {
+      "name": "m_Stress",
+      "field_site": "005b530a",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "005b5314"
+    },
+    {
+      "name": "is_death_heart_attack_completed",
+      "field_site": "005b5324",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b532e"
+    },
+    {
+      "name": "visited_deaths_door",
+      "field_site": "005b533e",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b5348"
+    },
+    {
+      "name": "deaths_door_enter_effect_round_cooldown",
+      "field_site": "005b5358",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b5362"
+    },
+    {
+      "name": "has_had_heart_attack",
+      "field_site": "005b5372",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b537c"
+    },
+    {
+      "name": "backer_hero",
+      "field_site": "005b538c",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b5396"
+    },
+    {
+      "name": "steps_taken",
+      "field_site": "005b53a6",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b53b0"
+    },
+    {
+      "name": "enemies_killed",
+      "field_site": "005b53c0",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b53ca"
+    },
+    {
+      "name": "weapon_rank",
+      "field_site": "005b53da",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005b53e4"
+    },
+    {
+      "name": "armour_rank",
+      "field_site": "005b53f4",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005b53fe"
+    },
+    {
+      "name": "dd_test_survived",
+      "field_site": "005b540e",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b5418"
+    },
+    {
+      "name": "affliction_type_id",
+      "field_site": "005b54b0",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005b54ba"
+    },
+    {
+      "name": "affliction_severity",
+      "field_site": "005b54d8",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005b54e2"
+    },
+    {
+      "name": "virtue_type_id",
+      "field_site": "005b5582",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005b558c"
+    },
+    {
+      "name": "provisions_consumed",
+      "field_site": "005b5599",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b55a3"
+    },
+    {
+      "name": "is_new",
+      "field_site": "005b55e3",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b55ed"
+    },
+    {
+      "name": "is_locked",
+      "field_site": "005b55fa",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b5604"
+    },
+    {
+      "name": "trinketId",
+      "field_site": "005b5611",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b561b"
+    },
+    {
+      "name": "mission_count",
+      "field_site": "005b5628",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b5632"
+    },
+    {
+      "name": "replaces_quirk",
+      "field_site": "005b563f",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b5649"
+    },
+    {
+      "name": "replaces_quirk_viewed",
+      "field_site": "005b5656",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b5660"
+    },
+    {
+      "name": "evolution_duration_remaining",
+      "field_site": "005b566d",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005b5677"
+    },
+    {
+      "name": "has_item_Tracking",
+      "field_site": "005b5844",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b584e"
+    },
+    {
+      "name": "buff_group_guids",
+      "field_site": "005b58a3",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x38",
+      "kind": "words",
+      "call_site": "005b58ad"
+    },
+    {
+      "name": "number_of_successful_darkest_dungeon_quests",
+      "field_site": "005b5922",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b592c"
+    },
+    {
+      "name": "is_from_town_event",
+      "field_site": "005b593c",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005b5946"
+    },
+    {
+      "name": "item_type",
+      "field_site": "005b5a16",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "005b5a20"
+    },
+    {
+      "name": "item_id",
+      "field_site": "005b5a37",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "005b5a41"
+    },
+    {
+      "name": "count",
+      "field_site": "005b5a51",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005b5a5b"
+    },
+    {
+      "name": "dungeon_history",
+      "field_site": "005b5aaf",
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "writer_slot": "0x28",
+      "kind": "words",
+      "call_site": "005b5ab9"
+    },
+    {
+      "name": "name",
+      "field_site": "00467757",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00467761"
+    },
+    {
+      "name": "current_hp",
+      "field_site": "0046776e",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00467778"
+    },
+    {
+      "name": "stunned",
+      "field_site": "00467788",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00467792"
+    },
+    {
+      "name": "combat_ready",
+      "field_site": "0046779f",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "004677a9"
+    },
+    {
+      "name": "damage_source_data",
+      "field_site": "004677b9",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004677c3"
+    },
+    {
+      "name": "damage_source_type",
+      "field_site": "004677d9",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004677e6"
+    },
+    {
+      "name": "damage_type",
+      "field_site": "004677fc",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467809"
+    },
+    {
+      "name": "colour_variation",
+      "field_site": "00467819",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "00467823"
+    },
+    {
+      "name": "enemy_rank_targets",
+      "field_site": "00467833",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0046783d"
+    },
+    {
+      "name": "friendly_rank_targets",
+      "field_site": "0046784d",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467857"
+    },
+    {
+      "name": "performing_turn",
+      "field_site": "00467867",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467871"
+    },
+    {
+      "name": "controlling_actor_guid",
+      "field_site": "00467881",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0046788b"
+    },
+    {
+      "name": "controlling_duration",
+      "field_site": "0046789b",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004678a5"
+    },
+    {
+      "name": "current_mode_id",
+      "field_site": "004678b5",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004678bf"
+    },
+    {
+      "name": "rounds_in_ranks",
+      "field_site": "004678cf",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004678d9"
+    },
+    {
+      "name": "check_round_ranks",
+      "field_site": "004678e9",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004678f3"
+    },
+    {
+      "name": "health_damage_blocks",
+      "field_site": "00467903",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0046790d"
+    },
+    {
+      "name": "buff_group_next_guid",
+      "field_site": "0046791d",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467927"
+    },
+    {
+      "name": "entry_id",
+      "field_site": "00467a19",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467a2e"
+    },
+    {
+      "name": "source_actor_class_id",
+      "field_site": "00467a42",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467a49"
+    },
+    {
+      "name": "source_is_hero",
+      "field_site": "00467a5d",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00467a64"
+    },
+    {
+      "name": "duration",
+      "field_site": "00467a78",
+      "source_function": "0x467710",
+      "scope": "actor",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00467a7f"
+    },
+    {
+      "name": "stat_type",
+      "field_site": "00493112",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0049311c"
+    },
+    {
+      "name": "stat_sub_type",
+      "field_site": "00493129",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00493133"
+    },
+    {
+      "name": "amount",
+      "field_site": "0049313d",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00493147"
+    },
+    {
+      "name": "duration",
+      "field_site": "00493154",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "0049315e"
+    },
+    {
+      "name": "duration_type",
+      "field_site": "00493182",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x68",
+      "kind": "string",
+      "call_site": "00493192"
+    },
+    {
+      "name": "source",
+      "field_site": "004931a1",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004931ae"
+    },
+    {
+      "name": "sourcedata_number",
+      "field_site": "004931bb",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004931c5"
+    },
+    {
+      "name": "rule",
+      "field_site": "004931d7",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004931e4"
+    },
+    {
+      "name": "is_false_rule",
+      "field_site": "004931f1",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "004931fb"
+    },
+    {
+      "name": "id",
+      "field_site": "00493208",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00493212"
+    },
+    {
+      "name": "target",
+      "field_site": "00493224",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00493231"
+    },
+    {
+      "name": "remove_if_not_active",
+      "field_site": "00493241",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "0049324b"
+    },
+    {
+      "name": "remove_on_battle_complete",
+      "field_site": "0049325b",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "00493265"
+    },
+    {
+      "name": "ruledata_number",
+      "field_site": "00493275",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "0049327f"
+    },
+    {
+      "name": "ruledata_string",
+      "field_site": "0049328f",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00493299"
+    },
+    {
+      "name": "fx",
+      "field_site": "004932a6",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "004932b0"
+    },
+    {
+      "name": "is_clear_debuff_valid",
+      "field_site": "004932bd",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "004932c7"
+    },
+    {
+      "name": "has_description",
+      "field_site": "004932d7",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "004932e1"
+    },
+    {
+      "name": "source_guid",
+      "field_site": "004932f1",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "004932fb"
+    },
+    {
+      "name": "source_class_id",
+      "field_site": "0049330b",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00493315"
+    },
+    {
+      "name": "damageSourceType",
+      "field_site": "0049332a",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00493337"
+    },
+    {
+      "name": "guarded_guid",
+      "field_site": "00493347",
+      "source_function": "0x4930e0",
+      "scope": "buff",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00493351"
+    },
+    {
+      "name": "did_remove_hero_from_party",
+      "field_site": "005e2503",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005e250d"
+    },
+    {
+      "name": "prisoner_hero_roster_guid",
+      "field_site": "005e251d",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e2527"
+    },
+    {
+      "name": "was_prisoner_overstressed_when_captured",
+      "field_site": "005e2537",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005e2541"
+    },
+    {
+      "name": "round_counter",
+      "field_site": "005e2581",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e258b"
+    },
+    {
+      "name": "monster_class_check_counter",
+      "field_site": "005e25b4",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e25be"
+    },
+    {
+      "name": "monster_class_id",
+      "field_site": "005e25e7",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e25f1"
+    },
+    {
+      "name": "previous_monster_class_hp",
+      "field_site": "005e2617",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "005e2621"
+    },
+    {
+      "name": "anim_name",
+      "field_site": "005e264a",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005e2654"
+    },
+    {
+      "name": "round_duration",
+      "field_site": "005e2661",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e266b"
+    },
+    {
+      "name": "skill_cooldown_keys",
+      "field_site": "005e273e",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x38",
+      "kind": "words",
+      "call_site": "005e2748"
+    },
+    {
+      "name": "skill_cooldown_values",
+      "field_site": "005e2753",
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "writer_slot": "0x38",
+      "kind": "words",
+      "call_site": "005e275d"
+    },
+    {
+      "name": "version",
+      "field_site": "0028fc5e",
+      "source_function": "0x28fbc0",
+      "scope": "document",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0028fc68"
+    },
+    {
+      "name": "IsMovingLeft()",
+      "field_site": "005e8025",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005e802f"
+    },
+    {
+      "name": "retreat_room",
+      "field_site": "005e803c",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x60",
+      "kind": "bytes4",
+      "call_site": "005e8046"
+    },
+    {
+      "name": "heroes",
+      "field_site": "005e8134",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x38",
+      "kind": "words",
+      "call_site": "005e813e"
+    },
+    {
+      "name": "start_heroes_size",
+      "field_site": "005e8148",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005e8152"
+    },
+    {
+      "name": "hunger_room_buffer",
+      "field_site": "005e81a2",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005e81ac"
+    },
+    {
+      "name": "count",
+      "field_site": "005e8213",
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005e821d"
+    },
+    {
+      "name": "id",
+      "field_site": "005c1086",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005c1090"
+    },
+    {
+      "name": "type",
+      "field_site": "005c109a",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005c10a4"
+    },
+    {
+      "name": "amount",
+      "field_site": "005c10aa",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005c10b7"
+    },
+    {
+      "name": "unlocked",
+      "field_site": "005c111b",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005c112a"
+    },
+    {
+      "name": "triggers_remaining",
+      "field_site": "005c1140",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005c114a"
+    },
+    {
+      "name": "quest_uses_remaining",
+      "field_site": "005c1160",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x90",
+      "kind": "i32",
+      "call_site": "005c116a"
+    },
+    {
+      "name": "used_during_quest",
+      "field_site": "005c117a",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005c1184"
+    },
+    {
+      "name": "added_buffs",
+      "field_site": "005c1194",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x38",
+      "kind": "words",
+      "call_site": "005c119e"
+    },
+    {
+      "name": "hero_name",
+      "field_site": "005c11ab",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005c11b5"
+    },
+    {
+      "name": "previous_trinket_id",
+      "field_site": "005c11c2",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "005c11cc"
+    },
+    {
+      "name": "did_transform",
+      "field_site": "005c11d9",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x80",
+      "kind": "bool",
+      "call_site": "005c11e3"
+    },
+    {
+      "name": "trinkets_gained_count",
+      "field_site": "005c11f3",
+      "source_function": "0x5c1060",
+      "scope": "item",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "005c11fd"
+    },
+    {
+      "name": "num_achievements",
+      "field_site": "0048a171",
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0048a186"
+    },
+    {
+      "name": "achievement",
+      "field_site": "0048a1a2",
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "0048a1b7"
+    },
+    {
+      "name": "num_prestiges",
+      "field_site": "0048a204",
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0048a219"
+    },
+    {
+      "name": "prestige",
+      "field_site": "0048a23e",
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0048a24f"
+    },
+    {
+      "name": "value",
+      "field_site": "0060230c",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "00602316"
+    },
+    {
+      "name": "time_stamp",
+      "field_site": "00602323",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x88",
+      "kind": "f32",
+      "call_site": "0060232d"
+    },
+    {
+      "name": "count",
+      "field_site": "00602342",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "00602368"
+    },
+    {
+      "name": "type",
+      "field_site": "006023be",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "006023cb"
+    },
+    {
+      "name": "data_type",
+      "field_site": "006023e6",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "006023f3"
+    },
+    {
+      "name": "data",
+      "field_site": "0060248b",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "00602495",
+      "statistic_data_type": 0
+    },
+    {
+      "name": "data",
+      "field_site": "006024b3",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x70",
+      "kind": "string",
+      "call_site": "006024df",
+      "statistic_data_type": 1
+    },
+    {
+      "name": "data",
+      "field_site": "006024fd",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x78",
+      "kind": "byte",
+      "call_site": "0060250a",
+      "statistic_data_type": 2
+    },
+    {
+      "name": "data",
+      "field_site": "00602529",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x58",
+      "kind": "bits64",
+      "call_site": "00602536",
+      "statistic_data_type": 3
+    },
+    {
+      "name": "data",
+      "field_site": "00602554",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0xa0",
+      "kind": "byte",
+      "call_site": "00602561",
+      "statistic_data_type": 4
+    },
+    {
+      "name": "data",
+      "field_site": "00602581",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x98",
+      "kind": "u32",
+      "call_site": "0060258e",
+      "statistic_data_type": 5
+    },
+    {
+      "name": "data",
+      "field_site": "006025ab",
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "writer_slot": "0x60",
+      "kind": "bytes4",
+      "call_site": "006025b8",
+      "statistic_data_type": 6
+    }
+  ],
+  "unpaired": [
+    {
+      "name": "battle",
+      "field_site": "005902c9",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "005902d3 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "enemies",
+      "field_site": "0059037a",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "00590384 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "data",
+      "field_site": "005903e5",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "005903ef call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "controlled_burn_entries",
+      "field_site": "0059051a",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "00590524 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "consecutive_hero_stun_counts",
+      "field_site": "005906de",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "005906e8 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "consecutive_monster_stun_counts",
+      "field_site": "00590792",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "0059079c call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "initiative",
+      "field_site": "0059087e",
+      "distance": 4,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "0059088e call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "heroes",
+      "field_site": "00590894",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "0059089e call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "monsters",
+      "field_site": "005909b7",
+      "distance": 2,
+      "source_function": "0x5902a0",
+      "scope": "battle",
+      "unpaired_call": "005909c1 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "quirks",
+      "field_site": "005b55ac",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b55b6 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "skills",
+      "field_site": "005b569f",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b56a9 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "selected_combat_skills",
+      "field_site": "005b56af",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b56b9 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "selected_camping_skills",
+      "field_site": "005b5739",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b5743 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "trinkets",
+      "field_site": "005b57f1",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b57fb call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "item_tracking",
+      "field_site": "005b5861",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b586b call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "supply",
+      "field_site": "005b5871",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b587b call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "sequential_supply_use_counts",
+      "field_site": "005b5978",
+      "distance": 2,
+      "source_function": "0x5b5290",
+      "scope": "hero",
+      "unpaired_call": "005b5982 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "actor",
+      "field_site": "00467736",
+      "distance": 5,
+      "source_function": "0x467710",
+      "scope": "actor",
+      "unpaired_call": "0046774d call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "buff_group",
+      "field_site": "00467930",
+      "distance": 2,
+      "source_function": "0x467710",
+      "scope": "actor",
+      "unpaired_call": "0046793a call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "actor_dot",
+      "field_site": "004679a5",
+      "distance": 2,
+      "source_function": "0x467710",
+      "scope": "actor",
+      "unpaired_call": "004679af call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "battle_limited_combat_skill_uses",
+      "field_site": "00467aec",
+      "distance": 2,
+      "source_function": "0x467710",
+      "scope": "actor",
+      "unpaired_call": "00467af6 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "%d",
+      "field_site": "00467b14",
+      "distance": 4,
+      "source_function": "0x467710",
+      "scope": "actor",
+      "unpaired_call": "00467b2a call     0x140363e80"
+    },
+    {
+      "name": "captor_full",
+      "field_site": "005e24ec",
+      "distance": 2,
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "unpaired_call": "005e24f6 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "shape_shifter",
+      "field_site": "005e256a",
+      "distance": 2,
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "unpaired_call": "005e2574 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "death_class",
+      "field_site": "005e25d0",
+      "distance": 2,
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "unpaired_call": "005e25da call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "custom_idle_animation",
+      "field_site": "005e2633",
+      "distance": 2,
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "unpaired_call": "005e263d call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "monster_brain",
+      "field_site": "005e267d",
+      "distance": 2,
+      "source_function": "0x5e24b0",
+      "scope": "monster",
+      "unpaired_call": "005e2687 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "data",
+      "field_site": "0028fe28",
+      "distance": 2,
+      "source_function": "0x28fbc0",
+      "scope": "document",
+      "unpaired_call": "0028fe32 call     0x140b7c142"
+    },
+    {
+      "name": "C:\\Users\\jan.mesarc\\source\\repos\\DD1\\source_code\\engine\\meta\\cross\\serialize_json.cpp",
+      "field_site": "0028fee8",
+      "distance": 2,
+      "source_function": "0x28fbc0",
+      "scope": "document",
+      "unpaired_call": "0028fef6 call     0x140231ce0"
+    },
+    {
+      "name": "party",
+      "field_site": "005e8004",
+      "distance": 2,
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "unpaired_call": "005e800e call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "inventory",
+      "field_site": "005e815b",
+      "distance": 2,
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "unpaired_call": "005e8165 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "stat_database",
+      "field_site": "005e81c9",
+      "distance": 2,
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "unpaired_call": "005e81d3 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "entries",
+      "field_site": "005e8226",
+      "distance": 2,
+      "source_function": "0x5e7fd0",
+      "scope": "party",
+      "unpaired_call": "005e8230 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "C:\\Users\\jan.mesarc\\source\\repos\\DD1\\source_code\\game\\state.raid\\inventory.cpp",
+      "field_site": "005c337a",
+      "distance": 2,
+      "source_function": "0x5c32d0",
+      "scope": "inventory",
+      "unpaired_call": "005c3388 call     0x140231ce0"
+    },
+    {
+      "name": "items",
+      "field_site": "005c33a4",
+      "distance": 2,
+      "source_function": "0x5c32d0",
+      "scope": "inventory",
+      "unpaired_call": "005c33ae call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "locking_condition",
+      "field_site": "0048a130",
+      "distance": 2,
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "unpaired_call": "0048a13c call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "achievements",
+      "field_site": "0048a157",
+      "distance": 2,
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "unpaired_call": "0048a161 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "prestige",
+      "field_site": "0048a1eb",
+      "distance": 2,
+      "source_function": "0x48a0f0",
+      "scope": "locking_condition",
+      "unpaired_call": "0048a1f5 call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "parameters",
+      "field_site": "00602371",
+      "distance": 2,
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "unpaired_call": "0060237b call     qword ptr [rax + 0x18]"
+    },
+    {
+      "name": "C:\\Users\\jan.mesarc\\source\\repos\\DD1\\source_code\\game\\stats\\stat_parameter.cpp",
+      "field_site": "006025da",
+      "distance": 4,
+      "source_function": "0x6022f0",
+      "scope": "statistic",
+      "unpaired_call": "006025f3 call     0x140231ce0"
+    }
+  ],
+  "statistic_categories": [
+    "UNDEFINED",
+    "ROOM_VISITED",
+    "BATTLE_COMPLETED",
+    "HALLWAY_STEP_COMPLETED",
+    "MONSTER_DEFEATED",
+    "MONSTER_ENCOUNTERED",
+    "AMBUSHED",
+    "CURIO_INVESTIGATED",
+    "TRAIT_APPLIED",
+    "DEATHS_DOOR_APPLIED"
+  ],
+  "dynamic_fields": [
+    {
+      "scope": "threshold_dungeon_xp",
+      "kind": "u32",
+      "source_function": "0x459350",
+      "call_site": "0045972a",
+      "writer_slot": "0x98"
+    },
+    {
+      "scope": "hero_combat_skill",
+      "kind": "i32",
+      "source_function": "0x5b5290",
+      "call_site": "005b5709",
+      "writer_slot": "0x90"
+    },
+    {
+      "scope": "hero_camping_skill",
+      "kind": "i32",
+      "source_function": "0x5b5290",
+      "call_site": "005b57b8",
+      "writer_slot": "0x90"
+    },
+    {
+      "scope": "actor_skill_count",
+      "kind": "u32",
+      "source_function": "0x467710",
+      "call_site": "00467b3e",
+      "writer_slot": "0x98"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+/work/
+/target/
+/sim/target/
+__pycache__/
+*.pyc
+*.pdb
+*.dll
+*.exe
+*.zip

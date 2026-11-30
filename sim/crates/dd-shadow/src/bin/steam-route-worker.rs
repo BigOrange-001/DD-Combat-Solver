@@ -1,0 +1,131 @@
+//! Run Steam decision import and route search outside the game process.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use dd_shadow::{
+    route_search::{SearchProgress, Session, Settings},
+    steam_battle::{Importer, SAVE_BEHIND_FARM_TRANSFORMATION, SAVE_IN_PROGRESS},
+};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+    path::PathBuf,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    pid: u32,
+    sequence: u32,
+    snapshot: PathBuf,
+    profile: PathBuf,
+    settings: Settings,
+    previous_published: Option<String>,
+    #[serde(default)]
+    expected_checkpoints: Vec<String>,
+    #[serde(default)]
+    verify_only: bool,
+    #[serde(default)]
+    playback_interval: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prewarm {
+    prewarm_profile: PathBuf,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(args.next().ok_or("usage: steam-route-worker GAME_DIR")?);
+    if args.next().is_some() {
+        return Err("usage: steam-route-worker GAME_DIR".into());
+    }
+    let model = format!("{:x}", Sha256::digest(fs::read(std::env::current_exe()?)?));
+    let mut importer = Importer::new(root);
+    let mut routes = Session::default();
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let request = line?;
+        if let Ok(hint) = serde_json::from_str::<Prewarm>(&request) {
+            // One-way hint. The authoritative request always rechecks the current profile.
+            let _ = importer.prewarm(&hint.prewarm_profile);
+            continue;
+        }
+        let result = (|| -> Result<_, String> {
+            let decision: Decision =
+                serde_json::from_str(&request).map_err(|error| error.to_string())?;
+            let cancel = decision.snapshot.join("cancel-route");
+            let read = |file: &str| {
+                fs::read(decision.snapshot.join(file)).map_err(|error| error.to_string())
+            };
+            let capture = match importer.load(
+                decision.pid,
+                decision.sequence,
+                &decision.profile,
+                &read("decision.i2")?,
+                &read("decision.h2")?,
+                &read("decision.json")?,
+            ) {
+                Ok(capture) => capture,
+                Err(reason) if decision.verify_only && reason == SAVE_IN_PROGRESS => {
+                    return Ok(json!({"status":"snapshot_retry", "sequence":decision.sequence}));
+                }
+                Err(reason) if decision.verify_only && reason == SAVE_BEHIND_FARM_TRANSFORMATION => {
+                    return Ok(json!({"status":"snapshot_retry", "sequence":decision.sequence, "reason":reason}));
+                }
+                Err(reason) => return Err(reason),
+            };
+            if !cancel.exists() && !decision.expected_checkpoints.is_empty()
+                && let Some(checkpoint) = routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
+                    &decision.settings, &model, decision.previous_published.as_deref())?
+            {
+                return Ok(json!({"status":"snapshot_checkpoint", "sequence":decision.sequence,
+                    "checkpoint":checkpoint}));
+            }
+            if decision.verify_only {
+                let mut reason = "当前行动点与所选路线的核对点不同".to_owned();
+                if !cancel.exists() && let Some(interval) = &decision.playback_interval {
+                    match Session::replay_playback_interval(&capture, interval, &decision.settings) {
+                        Ok(proof) => return Ok(json!({"status":"snapshot_checkpoint",
+                            "sequence":decision.sequence, "checkpoint":proof})),
+                        Err(error) => reason = error,
+                    }
+                }
+                return Ok(json!({"status":"snapshot_checkpoint_miss", "sequence":decision.sequence,
+                    "reason":reason, "actual":Session::playback_checkpoint(&capture)}));
+            }
+            let (identity, plan) = routes.solve_with_progress(
+                &capture,
+                decision.settings,
+                &model,
+                decision.previous_published.as_deref(),
+                None,
+                None,
+                None,
+                || cancel.exists(),
+                |event| {
+                    let progress = match event {
+                        SearchProgress::LootSearch =>
+                            json!({"status":"snapshot_loot_search", "sequence":decision.sequence}),
+                        SearchProgress::FarmFirstRoute(plan) =>
+                            json!({"status":"snapshot_farm_first_route", "sequence":decision.sequence, "plan":plan}),
+                    };
+                    writeln!(stdout, "{progress}").and_then(|()| stdout.flush())
+                        .map_err(|error| error.to_string())
+                },
+            )?;
+            Ok(
+                json!({"status":"snapshot_route","sequence":decision.sequence,"identity":identity,"plan":plan}),
+            )
+        })();
+        let response =
+            result.unwrap_or_else(|reason| json!({"status":"unavailable","reason":reason}));
+        writeln!(stdout, "{response}")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}

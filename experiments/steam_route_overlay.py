@@ -1,0 +1,990 @@
+"""Show whole-battle routes for a Steam single-player campaign."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import ctypes as C
+from ctypes import wintypes as W
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from queue import SimpleQueue
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
+import winreg
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import storage_budget
+from route_overlay012 import RouteServer, ROOT, SHARED, load_settings, read_settings
+from route_hud_web import GameHud, RENDERER_WRITE_BUDGET, has_game_mapping
+from run_bootstrap import no_redirect
+from steam_combat_speed import CombatSpeed
+from steam_route_auto import Playback, PlaybackReadError
+from steam_farm_settlement import FarmSettlement
+from steam_live_snapshot import (
+    ENGINE_BUILD, IMAGE_SHA256, ROOT_RVA, SELECT_SKILL_PHASE, SELECT_TARGET_PHASE, STEAM_BUILD,
+    K, SoloMemory, captured_skill_use_count, read_decision, read_hero_turn,
+    route_search_snapshot_key, running_darkest_images,
+)
+from steam_save_observer import copy_in_memory, read_saved_fields, select_folder, steam_install
+
+WORK = ROOT / "work/task012"
+TMP = ROOT / "work/tmp"
+SETTINGS = WORK / "steam-route-settings.json"
+WEBVIEW_DATA = WORK / "steam-webview"
+OVERLAY = WORK / "steam-overlay/DDRouteOverlay.exe"
+LOCAL_WORKER = WORK / "steam-overlay/steam-route-worker.exe"
+WORKER = LOCAL_WORKER if LOCAL_WORKER.is_file() else SHARED / "rust-target/release/steam-route-worker.exe"
+HUD_DLL = WORK / "steam-hud/dbghelp.dll"
+DECISION_SETTLE = .45
+PLAYBACK_SETTLE = .05
+PLAYBACK_POLL = .02
+BOUNDARY_GRACE = .65
+
+
+class WorkerExited(RuntimeError):
+    pass
+
+
+def record_worker_exit(worker, scratch, request, observation, elapsed, storage_error):
+    path = WORK / "steam-overlay/last-worker-exit.json"
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with (scratch / "worker.stderr").open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192))
+            stderr = stream.read(8192).decode("utf-8", errors="replace")
+        code = worker.returncode
+        evidence = {
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "worker_pid": worker.pid,
+            "game_pid": request["pid"],
+            "sequence": request["sequence"],
+            "exit_code": code,
+            "exit_code_hex": f"0x{code & 0xffffffff:08X}" if code is not None else None,
+            "elapsed_seconds": round(elapsed, 3),
+            "cancel_requested": (scratch / "cancel-route").exists(),
+            "storage_error": storage_error,
+            "stderr_tail": stderr,
+            "runtime_sha256": observation.get("runtime_sha256"),
+            "history_sha256": observation.get("history_sha256"),
+            "settings": request["settings"],
+        }
+        no_redirect(path)
+        no_redirect(temporary)
+        try:
+            temporary.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, storage_budget.StorageLimitError) as error:
+        print(f"无法保存求解退出日志：{error}", file=sys.stderr, flush=True)
+
+
+FAILURE_LIMIT = 32
+FAILURE_BYTES = 8192
+
+
+def record_route_failure(path, kind, **details):
+    """Keep a short, persistent history without copying battle snapshots."""
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        no_redirect(path)
+        no_redirect(temporary)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        previous = path.read_bytes().splitlines()[-(FAILURE_LIMIT - 1):] if path.exists() else []
+        event = {"utc": datetime.now(timezone.utc).isoformat(), "kind": kind, **details}
+        encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > FAILURE_BYTES:
+            event = {
+                "utc": event["utc"], "kind": kind, "truncated": True,
+                "reason": str(details.get("reason", ""))[:1024],
+                "sequence": details.get("sequence"),
+            }
+            encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload = b"\n".join([*previous, encoded]) + b"\n"
+        storage_budget.batch(len(payload))
+        try:
+            temporary.write_bytes(payload)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, ValueError, storage_budget.StorageLimitError) as error:
+        print(f"无法保存战斗求解失败日志：{error}", file=sys.stderr, flush=True)
+
+
+def record_plan_failure(path, pid, sequence, sample, result):
+    reasons = list(dict.fromkeys(
+        stop["reason"] for route in result.get("routes", ()) if (stop := route.get("stop"))
+    ))
+    loot_reasons = list(dict.fromkeys(
+        route["loot_reason"] for route in result.get("routes", ())
+        if route.get("coverage") == "complete" and route.get("loot_reason")
+    ))
+    if reason := result.get("solve", {}).get("loot_ranking_error"):
+        loot_reasons.append(reason)
+    status = result["status"]
+    check = result.get("check", {})
+    unknown = result.get("unknown_actions", ())
+    difference = check.get("field") is not None or check.get("last") == "mismatch"
+    capped = "round_limit" in result.get("solve", {})
+    if not reasons and not loot_reasons and not unknown and not difference and (
+            capped or status not in ("unavailable", "partial")):
+        return
+    battle = result.get("battle", {})
+    report = dict(pid=pid, sequence=sequence, status=status, reason=result.get("status_reason"),
+        turn={key: battle[key] for key in ("round", "cursor", "actor_guid") if key in battle},
+        runtime_sha256=sample[2].get("runtime_sha256"), history_sha256=sample[2].get("history_sha256"),
+        route_stops=reasons, loot_reasons=loot_reasons, unknown_actions=unknown,
+        solve={key: result["solve"][key] for key in ("seconds", "timelines", "reused")
+               if key in result.get("solve", {})},
+        check=check if difference else None,
+    )
+    record_route_failure(path, "plan", **report)
+    return report
+
+
+def record_playback_capture(path, witnessed, pid, sequence, playback, phase, turn, error):
+    reason = str(error)
+    signature = (playback.stage, phase, reason)
+    if signature not in witnessed and len(witnessed) < 8:
+        witnessed.add(signature)
+        record_route_failure(path, "playback_capture", pid=pid, sequence=sequence,
+            reason=reason, phase=phase, stage=playback.stage, step=playback.index + 1, turn=turn)
+
+
+def playback_profile(profile):
+    if profile is None:
+        return {}
+    names = ("game", "raid", "roster", "map", "upgrades", "town")
+    paths = [profile / f"persist.{name}.json" for name in names]
+    try:
+        present = [path for path in paths if path.is_file()]
+        identities = [(p.stat().st_mtime_ns, p.stat().st_size) for p in present]
+        result = {p.name: copy_in_memory(p) for p in present}
+        if identities == [(p.stat().st_mtime_ns, p.stat().st_size) for p in present]:
+            return result
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def record_playback_sample(path, before, after, profile, report, settings, rotate_to=None, before_profile=None):
+    files = {}
+    for label, sample in (("before", before), ("after", after)):
+        if sample is None:
+            continue
+        runtime, history, observation = sample
+        files[f"{label}/decision.i2"] = runtime
+        files[f"{label}/decision.h2"] = history
+        files[f"{label}/decision.json"] = json.dumps(observation, ensure_ascii=False).encode("utf-8")
+    for label, saved in (("before", before_profile or {}), ("after", playback_profile(profile))):
+        files.update((f"{label}/profile/{name}", payload) for name, payload in saved.items())
+    files["mismatch.json"] = json.dumps({**report, "settings": settings}, ensure_ascii=False).encode("utf-8")
+    storage_budget.batch(sum(map(len, files.values())) + 4096)
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    no_redirect(path)
+    no_redirect(temporary)
+    try:
+        with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
+            for name, payload in files.items():
+                archive.writestr(name, payload)
+        if rotate_to is not None and path.exists():
+            no_redirect(rotate_to)
+            os.replace(path, rotate_to)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def output(value):
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+
+
+def active_profiles():
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+        steam = Path(winreg.QueryValueEx(key, "SteamPath")[0])
+    root = "base_root/"
+    for game in (steam / "userdata").glob("*/262060/remote/profile_*/persist.game.json"):
+        try:
+            if read_saved_fields(copy_in_memory(game), {root + "inraid": "bool"}).get(root + "inraid") is not True:
+                continue
+        except (OSError, ValueError, struct.error):
+            continue
+        yield game.parent
+
+
+def find_profile(sample):
+    _, _, observation = sample
+    quest_id = observation["quest_id"]
+    heroes = {actor["guid"] for actor in observation["actors"] if actor["native_hero"]}
+    heroes.update(actor["guid"] for actor in observation["detached_heroes"])
+    matches = []
+    battle_path = "base_root/inbattle"
+    quest_path = "base_root/raid_instance/id"
+    party_path = "base_root/party/heroes"
+    # The disk save can lag behind live RNG draws at the same decision point.
+    for profile in active_profiles():
+        try:
+            raid = copy_in_memory(profile / "persist.raid.json")
+            fields = read_saved_fields(raid, {battle_path: "bool", quest_path: "string", party_path: "u32s"})
+        except (OSError, ValueError, struct.error):
+            continue
+        saved_heroes = fields.get(party_path)
+        # Fallen heroes may still be present in the last written party.
+        if (fields.get(battle_path) is True and quest_id and fields.get(quest_path) == quest_id
+                and heroes and isinstance(saved_heroes, list)
+                and all(type(guid) is int for guid in saved_heroes) and heroes.issubset(saved_heroes)):
+            matches.append(profile)
+    if len(matches) != 1:
+        raise ValueError("无法自动对应当前战役存档。可用 --profile-dir 指定正在玩的存档槽。")
+    return matches[0]
+
+
+def run_worker(worker, scratch, sample, memory, sequence, profile, settings, previous_published,
+               expected_checkpoints=(), verify_only=False, playback_interval=None, loot_started=None,
+               farm_first_route=None):
+    runtime, history, observation = sample
+    (scratch / "decision.i2").write_bytes(runtime)
+    (scratch / "decision.h2").write_bytes(history)
+    (scratch / "decision.json").write_text(json.dumps(observation, ensure_ascii=False), encoding="utf-8")
+    request = dict(pid=memory.pid, sequence=sequence, snapshot=str(scratch),
+                   profile=str(profile), settings=settings, previous_published=previous_published)
+    if expected_checkpoints:
+        request["expected_checkpoints"] = expected_checkpoints
+    if verify_only:
+        request["verify_only"] = True
+        request["playback_interval"] = playback_interval
+    started = time.monotonic()
+    try:
+        worker.stdin.write(json.dumps(request) + "\n")
+        worker.stdin.flush()
+        while result := worker.stdout.readline():
+            reply = json.loads(result)
+            status = reply["status"]
+            if status not in ("snapshot_loot_search", "snapshot_farm_first_route"):
+                break
+            if reply["sequence"] != sequence or verify_only:
+                raise RuntimeError("搜索进度与当前请求不同。")
+            if status == "snapshot_loot_search" and loot_started is not None:
+                loot_started.set()
+            elif status == "snapshot_farm_first_route" and farm_first_route is not None:
+                farm_first_route(reply["plan"])
+    except BrokenPipeError:
+        result = ""
+    if not result:
+        storage_error = None
+        try:
+            try:
+                worker.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                stop(worker)
+        except storage_budget.StorageLimitError as error:
+            storage_error = str(error)
+        record_worker_exit(worker, scratch, request, observation, time.monotonic() - started, storage_error)
+        if storage_error is not None:
+            raise storage_budget.StorageLimitError(storage_error)
+        raise WorkerExited(f"战斗求解进程意外退出（退出码 {worker.returncode}）。")
+    if reply["status"] in ("snapshot_route", "snapshot_checkpoint", "snapshot_checkpoint_miss", "snapshot_retry") and reply["sequence"] != sequence:
+        raise RuntimeError("求解结果与当前请求不同。")
+    return reply
+
+
+def running(memory):
+    code = W.DWORD()
+    return K.GetExitCodeProcess(memory.handle, C.byref(code)) and code.value == 259
+
+
+def battle_boundary(memory):
+    root, = memory.unpack("<Q", memory.base + ROOT_RVA)
+    if not root:
+        return None, 0
+    phase, = memory.unpack("<I", root + 0x4B20)
+    return root, phase
+
+
+def preview_next_turn(visible, turn):
+    if turn is None:
+        return None
+    battle = visible["battle"]
+    current = battle["round"], battle["cursor"]
+    observed = turn["round"], turn["cursor"]
+    if observed < current or (observed == current and turn["actor_guid"] == battle["actor_guid"]):
+        return None
+    return turn
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    process.wait(timeout=5)
+
+
+def close_worker_pipes(worker):
+    with suppress(BrokenPipeError):
+        worker.stdin.close()
+    worker.stdout.close()
+
+
+# Budget only the new, owned worker. Keep RAM and commit available for the
+# game and controller, and leave a separate margin for the worker to finish.
+WORKER_SYSTEM_RESERVE_BYTES = 2 * 1024**3
+WORKER_FINALIZE_RESERVE_BYTES = 1024**3
+
+
+class MemoryStatus(C.Structure):
+    _fields_ = [("length", W.DWORD), ("load", W.DWORD),
+                ("total_physical", C.c_uint64), ("available_physical", C.c_uint64),
+                ("total_commit", C.c_uint64), ("available_commit", C.c_uint64),
+                ("total_virtual", C.c_uint64), ("available_virtual", C.c_uint64),
+                ("available_extended_virtual", C.c_uint64)]
+
+
+def worker_memory_limits():
+    query = K.GlobalMemoryStatusEx
+    query.argtypes = [C.POINTER(MemoryStatus)]
+    query.restype = W.BOOL
+    memory = MemoryStatus(length=C.sizeof(MemoryStatus))
+    if not query(C.byref(memory)):
+        raise C.WinError(C.get_last_error())
+    available = min(memory.available_physical, memory.available_commit)
+    hard = available - WORKER_SYSTEM_RESERVE_BYTES
+    if hard < 512 * 1024**2:
+        raise ValueError("可用内存不足，无法为游戏保留 2 GiB 缓冲。")
+    soft = hard - min(WORKER_FINALIZE_RESERVE_BYTES, hard // 4)
+    return soft, hard
+
+
+def start_worker(game_root, scratch):
+    soft, hard = worker_memory_limits()
+    environment = dict(os.environ, DD_ROUTE_SEARCH_MEMORY_BYTES=str(soft),
+                       DD_ROUTE_SYSTEM_RESERVE_BYTES=str(WORKER_SYSTEM_RESERVE_BYTES))
+    with (scratch / "worker.stderr").open("wb") as stderr:
+        return subprocess.Popen(
+            [str(WORKER), str(game_root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+            text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+            storage_expected_bytes=20_000_000,
+            env=environment, process_memory_limit_bytes=hard,
+        )
+
+
+def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
+    WORK.mkdir(parents=True, exist_ok=True)
+    TMP.mkdir(parents=True, exist_ok=True)
+    no_redirect(WEBVIEW_DATA)
+    saved_settings = load_settings(SETTINGS)
+    failure_log = WORK / "steam-overlay/route-failures.jsonl"
+    settlement = None if probe or verify_window else FarmSettlement(
+        lambda kind, **details: record_route_failure(
+            failure_log.with_name("farm-settlement.jsonl"), kind, **details))
+    with TemporaryDirectory(dir=TMP, prefix="steam-route-") as name:
+        scratch = Path(name)
+        cancel = scratch / "cancel-route"
+        worker = start_worker(game_root, scratch)
+        server = overlay = None
+        executor = ThreadPoolExecutor(max_workers=1)
+        wake = Event()
+        combat_speed = CombatSpeed(memory) if hud else None
+        try:
+            if not probe:
+                server = RouteServer(SETTINGS, game_root=game_root, confirm_display=verify_window,
+                                     request_frame=hud.repaint.set if hud else None,
+                                     wake_controls=wake.set, allow_auto=hud is not None)
+                Thread(target=server.serve_forever, daemon=True).start()
+                if hud:
+                    hud.start(server.url)
+                else:
+                    overlay = subprocess.Popen(
+                        [str(OVERLAY), server.url, str(memory.pid), str(WEBVIEW_DATA)],
+                        storage_expected_bytes=130_000_000, storage_defer_job_cleanup=True,
+                    )
+            pending = None
+            pending_first_plan = None
+            requested_sample = None
+            completed = None
+            verified_playback = None
+            rejected_playback = None
+            plan_witnesses = set()
+            capture_witnesses = set()
+            visible = None
+            visible_sample = None
+            preview_turn = None
+            previous_published = None
+            battle_root = None
+            boundary_missing_since = None
+            candidate = None
+            candidate_since = None
+            retry_decision = None
+            checkpoint_retry_at = 0
+            generation = 0
+            sequence = 0
+            capture_timeout = saved_settings["search_seconds"] + 45
+            deadline = time.monotonic() + capture_timeout
+            profile = explicit_profile
+            profile_root = None
+            warmed = None
+            next_profile_scan = 0
+            reported_hud = False
+            capture_error_since = None
+            last_capture_error = None
+            playback = None
+            start_request = None
+            halted = None
+            while running(memory) and (overlay is None or overlay.poll() is None):
+                wake.clear()
+                now = time.monotonic()
+                command = server.take_control() if server is not None else None
+                if command and command[0] == "start":
+                    start_request = command[1], command[2], battle_root
+                    server.set_auto(True, "正在确认所选路线…")
+                elif command:
+                    if start_request is not None:
+                        start_request = None
+                        server.set_auto(False, "已停止自动执行。")
+                    if playback is not None:
+                        hud.cancel_action()
+                        playback = None
+                        verified_playback = None
+                        rejected_playback = None
+                        combat_speed.restore()
+                        server.set_auto(False, "已停止自动执行。")
+                    if command[0] == "recalculate":
+                        generation += 1
+                        halted = None
+                        completed = visible = previous_published = preview_turn = None
+                        server.publish("computing", "正在从当前局面重新计算。")
+                    elif command[0] == "stop_search":
+                        halted = requested if pending is not None else candidate
+                        if pending is not None:
+                            cancel.touch(exist_ok=True)
+                if hud:
+                    if hud.failure:
+                        raise RuntimeError(f"游戏内界面无法加载：{hud.failure}")
+                    if not reported_hud and hud.rendered():
+                        print("Steam 游戏内面板已绘制。F8 显隐，透明度在面板设置里调节。", flush=True)
+                        reported_hud = True
+                if (probe or verify_window) and now >= deadline:
+                    raise RuntimeError(f"未在 {capture_timeout} 秒内获得当前实机决策的求解结果。")
+                decision = sample = None
+                hero_turn = None
+                root, phase = None, None
+                try:
+                    root, phase = battle_boundary(memory)
+                    if phase:
+                        boundary_missing_since = None
+                    elif boundary_missing_since is None:
+                        boundary_missing_since = now
+                    boundary_lost = not phase and now - boundary_missing_since >= BOUNDARY_GRACE
+                    if (phase and root != battle_root) or (boundary_lost and battle_root is not None):
+                        if battle_root is not None:
+                            generation += 1
+                        if phase and playback is None and server is not None:
+                            server.set_auto(False, None)
+                        battle_root = root if phase else None
+                        halted = None
+                        if server is not None:
+                            server.reset_stall_rule(battle_root is not None)
+                        visible = visible_sample = previous_published = completed = preview_turn = None
+                        plan_witnesses.clear()
+                        capture_witnesses.clear()
+                    if server is not None:
+                        if phase == 0 and server.stall_rule is not None:
+                            server.reset_stall_rule(False)
+                        elif phase and server.stall_rule is None:
+                            server.reset_stall_rule(True)
+                    if phase in (SELECT_SKILL_PHASE, SELECT_TARGET_PHASE):
+                        if playback is not None or visible is not None:
+                            hero_turn = read_hero_turn(memory, root, phase)
+                        if server is not None and visible is not None:
+                            turn = preview_next_turn(visible, hero_turn)
+                            if turn is not None and turn != preview_turn:
+                                preview_turn = turn
+                                server.publish(visible["status"], data=dict(
+                                    visible, battle_progress="checking" if pending is None or requested_playback
+                                    else "loot_search" if pending_loot.is_set() else "planning",
+                                    live_turn=preview_turn,
+                                    search_request=sequence if pending is not None and not requested_playback else None))
+                        if playback is None or start_request is not None or not playback.wait_for_native_action(hero_turn):
+                            needs_pass = playback is None or playback.needs_pass_button()
+                            sample = read_decision(memory, pass_button=needs_pass)
+                            if struct.unpack_from("<Q", sample[0], 40)[0] != battle_root:
+                                raise ValueError("读取期间战斗发生变化。")
+                            if playback is not None or start_request is not None:
+                                selected = sample[2]["selection"]
+                                if selected["phase"] != phase or not sample[2]["selected_hero_ready"]:
+                                    raise ValueError("采集时英雄行动点还未就绪。")
+                                hero_turn = {
+                                    "round": sample[2]["battle"]["round"],
+                                    "cursor": sample[2]["battle"]["cursor"],
+                                    "actor_guid": selected["actor_guid"],
+                                    "selected_skill": selected["selected_skill"],
+                                    "skill_use_count": captured_skill_use_count(sample[1]),
+                                }
+                                if playback is not None and needs_pass:
+                                    button = sample[2]["pass_button"]
+                                    if not button or not button["enabled"] or button["selected_index"] != -1:
+                                        raise ValueError("跳过回合按钮暂未通过采集核对。")
+                            settings = read_settings(server.settings if server else saved_settings)
+                            settings.pop("combat_speed")
+                            default_reinforcements = settings.pop("default_reinforcements")
+                            stall_rule = server.stall_rule if server is not None else None
+                            avoid_reinforcements = (
+                                stall_rule["enabled"] if stall_rule is not None else not default_reinforcements
+                            )
+                            if avoid_reinforcements:
+                                settings["avoid_stall_reinforcements"] = True
+                            if explicit_profile is None and root != profile_root:
+                                profile = find_profile(sample)
+                                profile_root = root
+                            key = route_search_snapshot_key(sample, loot_preview=settings["loot_preview"])
+                            decision = key, settings, generation
+                    elif probe:
+                        raise ValueError("等待单机战役的英雄选择技能或目标。")
+                    elif phase and visible is not None:
+                        server.publish(visible["status"], data=dict(
+                            visible, battle_progress="resolving", live_turn=preview_turn))
+                    elif battle_root is None:
+                        server.publish("idle", "等待单机战役的英雄行动。")
+                    elif phase and pending is None and completed is None:
+                        server.publish("idle", "等待本场战斗的英雄行动。")
+                    capture_error_since = last_capture_error = None
+                except (OSError, ValueError, struct.error) as error:
+                    if probe:
+                        raise ValueError(str(error)) from error
+                    if playback is not None:
+                        record_playback_capture(failure_log, capture_witnesses, memory.pid, sequence,
+                                                playback, phase, hero_turn, error)
+                    if capture_error_since is None:
+                        capture_error_since = now
+                    if now - capture_error_since >= 2:
+                        reason = str(error)
+                        if reason != last_capture_error:
+                            record_route_failure(failure_log, "capture", pid=memory.pid, reason=reason, phase=phase)
+                            last_capture_error = reason
+                        if playback is None:
+                            server.publish("unavailable", reason)
+                if pending is None and worker.poll() is None:
+                    hint = profile if explicit_profile or decision is not None else None
+                    if hint is None and warmed is None and now >= next_profile_scan:
+                        next_profile_scan = now + 2
+                        try:
+                            active = list(active_profiles())
+                            hint = active[0] if len(active) == 1 else None
+                        except OSError:
+                            pass
+                    if hint is not None and hint != warmed:
+                        try:
+                            worker.stdin.write(json.dumps({"prewarm_profile": str(hint)}) + "\n")
+                            worker.stdin.flush()
+                            warmed = hint
+                        except (OSError, ValueError):
+                            pass
+                if decision is not None and decision != candidate:
+                    candidate, candidate_since = decision, now
+                if start_request is not None:
+                    expected, route, requested_root = start_request
+                    try:
+                        if battle_root != requested_root or preview_turn is not None:
+                            raise ValueError("当前行动已更换，请重新选择路线。")
+                        if decision is not None and hero_turn is not None:
+                            if not Playback.same_turn(hero_turn, expected):
+                                raise ValueError("当前行动已更换，请重新选择路线。")
+                            playback = Playback(route, root, decision[1]["search_seconds"],
+                                                decision[1]["supply_policy"],
+                                                profile_snapshot=lambda: playback_profile(profile))
+                            halted = None
+                            start_request = None
+                            server.set_auto(True, playback.progress())
+                    except (KeyError, ValueError) as error:
+                        start_request = None
+                        server.set_auto(False, str(error))
+                expected_checkpoints = playback.expected_checkpoints(hero_turn, phase) if playback else []
+                playback_position = (playback.index, playback.stage) if playback else None
+                decision_age = now - candidate_since if decision is not None else 0
+                settled = decision is not None and decision_age >= DECISION_SETTLE
+                stable = decision is not None and (bool(expected_checkpoints) or settled
+                    or (playback is not None and decision_age >= PLAYBACK_SETTLE))
+                if pending is not None:
+                    superseded = (generation != requested[2]
+                                  or requested_playback is not playback
+                                  or requested_position != playback_position
+                                  or stable and decision != requested)
+                    if superseded and not cancel.exists():
+                        cancel.touch()
+                    if (server is not None and requested_playback is None and not superseded
+                            and decision == requested and halted != decision and not cancel.exists()
+                            and not pending_farm.empty()):
+                        pending_first_plan = pending_farm.get_nowait()
+                        if not pending.done():
+                            visible = pending_first_plan
+                            visible_sample = requested_sample
+                            previous_published = visible["battle"]["decision_id"]
+                            preview_turn = None
+                            server.publish("ready", data=dict(visible, battle_progress="refining",
+                                                             search_request=sequence))
+                    if (server is not None and decision == requested and not cancel.exists()
+                            and pending_loot.is_set() and not loot_progress_shown and not pending.done()):
+                        loot_progress_shown = True
+                        data = dict(visible or {}, battle_progress="loot_search", live_turn=preview_turn,
+                                    search_request=sequence)
+                        server.publish(visible["status"] if visible else "computing", data=data)
+                    if pending_deadline is not None and not pending.done() and now >= pending_deadline:
+                        pending_timeout_reason = f"导入或路线搜索超过 {pending_timeout} 秒。"
+                        cancel.touch(exist_ok=True)
+                        stop(worker)
+                    # A one-frame capture gap must not discard a completed result.
+                    if pending.done() and (decision == requested or superseded or
+                                           (cancel.exists() and not pending_timeout_reason)):
+                        try:
+                            reply = pending.result()
+                            if requested_playback is not None:
+                                if (requested_playback is playback and requested_position == playback_position
+                                        and decision == requested
+                                        and (not cancel.exists() or pending_timeout_reason)):
+                                    if reply["status"] == "snapshot_checkpoint":
+                                        verified_playback = (decision, playback, playback_position, reply["checkpoint"])
+                                        previous_published = reply["checkpoint"]["battle"].get(
+                                            "decision_id", previous_published)
+                                    elif reply["status"] == "snapshot_retry":
+                                        if reply.get("reason") and retry_decision == requested:
+                                            rejected_playback = (decision, playback, playback_position, reply)
+                                        else:
+                                            if reply.get("reason"):
+                                                retry_decision = requested
+                                            checkpoint_retry_at = now + DECISION_SETTLE
+                                    else:
+                                        rejected_playback = (decision, playback, playback_position, reply)
+                                result = None
+                            else:
+                                result = reply.get("plan") or {"status": "unavailable", "status_reason": reply["reason"]}
+                        except WorkerExited as error:
+                            if requested_playback is not None:
+                                if not superseded and decision == requested:
+                                    rejected_playback = (decision, playback, playback_position,
+                                                         {"reason": pending_timeout_reason or str(error)})
+                                result = None
+                            elif (decision == requested and not cancel.exists() and retry_decision != requested
+                                  and pending_first_plan is None):
+                                retry_decision = requested
+                                print(f"{error} 正在为当前决策重试一次。", file=sys.stderr, flush=True)
+                                result = None
+                            else:
+                                result = {"status": "unavailable", "status_reason": str(error)}
+                        except (OSError, ValueError, RuntimeError, KeyError) as error:
+                            if requested_playback is not None:
+                                if not superseded and decision == requested:
+                                    rejected_playback = (decision, playback, playback_position, {"reason": str(error)})
+                                result = None
+                            else:
+                                result = {"status": "unavailable", "status_reason": str(error)}
+                        pending = None
+                    else:
+                        result = None
+                    if (result is not None and decision == requested and decision != halted
+                            and (not cancel.exists() or pending_timeout_reason)):
+                        completed = decision
+                        if pending_timeout_reason:
+                            result = {"status": "unavailable", "status_reason": pending_timeout_reason}
+                        if result["status"] != "ready" and pending_first_plan is not None:
+                            result = pending_first_plan
+                        if probe:
+                            output(result)
+                            return 0 if result["status"] == "ready" else 4
+                        report = record_plan_failure(failure_log, memory.pid, sequence, requested_sample, result)
+                        if report is not None:
+                            reasons = tuple(sorted({r for r in report["unknown_actions"] if r.startswith("无法预测")} | set(report["loot_reasons"])
+                                                   | {r for r in report["route_stops"] if r.startswith("无法预测")}))
+                            field = (report["check"] or {}).get("field")
+                            signature = (report["reason"], reasons, field.split("（", 1)[0] if field else None)
+                            if (any(signature) and signature not in plan_witnesses and len(plan_witnesses) < 8):
+                                try:
+                                    record_playback_sample(failure_log.with_name(f"plan-witness-{sequence % 8}.zip"),
+                                                           visible_sample if field else None,
+                                                           requested_sample, profile, report, decision[1])
+                                    plan_witnesses.add(signature)
+                                except (OSError, ValueError, storage_budget.StorageLimitError) as error:
+                                    print(f"无法保存预测失败快照：{error}", file=sys.stderr, flush=True)
+                        server.publish(result["status"], data=result)
+                        visible = result if result.get("routes") else None
+                        visible_sample = requested_sample if visible is not None else None
+                        preview_turn = None
+                        previous_published = result["battle"]["decision_id"] if visible is not None else None
+                playback_key = (decision, playback, playback_position)
+                checkpoint_plan = (verified_playback[3] if verified_playback is not None
+                                   and verified_playback[:3] == playback_key else None)
+                waiting_for_action = playback is not None and playback.wait_for_native_action(hero_turn)
+                rejection = (rejected_playback[3] if rejected_playback is not None
+                             and rejected_playback[:3] == playback_key else None)
+                verify_only = playback is not None
+                if halted is not None and decision == halted:
+                    if visible is not None:
+                        server.publish(visible["status"], data=dict(
+                            visible, battle_progress=None, live_turn=preview_turn,
+                            search_stopped=visible is not pending_first_plan))
+                    else:
+                        server.publish("idle", "搜索已中止。点「重算」从当前局面重新搜索。",
+                                       data={"search_stopped": True})
+                elif (stable and (verify_only or decision != completed) and checkpoint_plan is None
+                      and rejection is None and not waiting_for_action
+                      and (not verify_only or now >= checkpoint_retry_at)):
+                    if pending is None:
+                        if worker.poll() is not None:
+                            close_worker_pipes(worker)
+                            worker = start_worker(game_root, scratch)
+                            warmed = None
+                        sequence += 1
+                        requested = decision
+                        requested_sample = sample
+                        requested_playback = playback
+                        requested_position = playback_position
+                        if retry_decision != requested:
+                            retry_decision = None
+                        cancel.unlink(missing_ok=True)
+                        pending_loot = Event()
+                        pending_farm = SimpleQueue()
+                        pending_first_plan = None
+                        loot_progress_shown = False
+
+                        def farm_first_route(plan, inbox=pending_farm):
+                            inbox.put(plan)
+                            wake.set()
+
+                        args = (worker, scratch, sample, memory, sequence, profile, decision[1],
+                                previous_published, expected_checkpoints, verify_only,
+                                playback.replay_interval(hero_turn) if verify_only else None,
+                                pending_loot, farm_first_route)
+                        pending = executor.submit(run_worker, *args)
+                        pending.add_done_callback(lambda _: wake.set())
+                        pending_timeout = decision[1]["search_seconds"] + 30
+                        pending_deadline = None if verify_only else time.monotonic() + pending_timeout
+                        pending_timeout_reason = None
+                        if visible is None and server is not None:
+                            server.publish("computing", "正在搜索从当前英雄开始的战斗路线",
+                                           data={"search_request": sequence})
+                        elif visible is not None:
+                            server.publish(visible["status"], data=dict(
+                                visible, battle_progress="checking" if verify_only else "planning",
+                                live_turn=preview_turn, search_request=None if verify_only else sequence))
+                elif not verify_only and decision is not None and decision == completed and visible is not None:
+                    server.publish(visible["status"], data=visible)
+                elif checkpoint_plan is not None and visible is not None:
+                    server.publish(visible["status"], data=dict(
+                        visible, battle_progress=None, live_turn=preview_turn))
+                if combat_speed is not None and playback is None:
+                    combat_speed.restore()
+                finished_route = None
+                if playback is not None:
+                    try:
+                        can_accelerate = (phase and root == playback.root
+                                          and playback.stage != "manual_item" and not playback.manual_boss_target)
+                        combat_speed.update(server.settings["combat_speed"], root if can_accelerate else None)
+                        if rejection is not None and settled:
+                            playback.mismatch = {
+                                "reason": "playback_checkpoint", "expected": expected_checkpoints,
+                                "actual": rejection.get("actual"), "turn": hero_turn,
+                                "detail": rejection.get("reason"),
+                            }
+                            message = f'{rejection.get("reason") or "当前行动点校验未通过"}，自动执行已暂停。'
+                        else:
+                            message = None if phase is None else playback.tick(
+                                memory, hud, root, phase, now, sample if decision else None, checkpoint_plan)
+                    except PlaybackReadError as error:
+                        record_playback_capture(failure_log, capture_witnesses, memory.pid, sequence,
+                                                playback, phase, hero_turn, error)
+                        message = None
+                    except (OSError, ValueError, KeyError, StopIteration, struct.error) as error:
+                        message = str(error) or "自动执行无法确认当前游戏状态。"
+                    if message:
+                        combat_speed.restore()
+                        if message == "已执行路线的最后一步。" and playback.root == root:
+                            finished_route = playback.route
+                        if message not in ("已执行路线的最后一步。", "已停止自动执行。"):
+                            record_route_failure(
+                                failure_log, "playback", pid=memory.pid, sequence=sequence,
+                                reason=message, route=playback.rank, step=playback.index + 1,
+                                phase=phase, action=playback.actions[min(playback.index, len(playback.actions) - 1)][1]["id"],
+                                route_stop=playback.route.get("stop"), check=playback.mismatch,
+                            )
+                        if playback.mismatch is not None:
+                            try:
+                                storage_budget.batch(16_384)
+                                diagnostic = WORK / "steam-overlay/last-auto-mismatch.json"
+                                no_redirect(diagnostic)
+                                report = {"utc": datetime.now(timezone.utc).isoformat(),
+                                          **playback.mismatch}
+                                diagnostic.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+                                record_playback_sample(
+                                    diagnostic.with_suffix(".zip"), playback.last_action_sample,
+                                    sample if decision else None, profile, report,
+                                    decision[1] if decision else None,
+                                    rotate_to=diagnostic.with_name(f"auto-mismatch-{sequence % 4}.zip"),
+                                    before_profile=playback.last_action_profile,
+                                )
+                            except (OSError, ValueError, storage_budget.StorageLimitError) as error:
+                                print(f"无法保存自动执行对拍摘要：{error}", file=sys.stderr, flush=True)
+                        hud.cancel_action()
+                        if rejection is not None:
+                            halted = decision or candidate
+                            if pending is not None and requested_playback is playback:
+                                cancel.touch(exist_ok=True)
+                        playback = None
+                        verified_playback = None
+                        rejected_playback = None
+                        server.set_auto(False, message)
+                    else:
+                        if playback.stage == "manual_item" or playback.manual_boss_target:
+                            combat_speed.restore()
+                        server.set_auto(True, playback.progress(hero_turn))
+                if settlement is not None:
+                    try:
+                        settlement.observe(memory, root, phase, profile, sample, finished_route, visible, now)
+                    except (OSError, ValueError, KeyError, struct.error, storage_budget.StorageLimitError) as error:
+                        settlement.note_error(error, now)
+                if verify_window and completed == decision and decision is not None and pending is None:
+                    with server.lock:
+                        published = server.plan
+                        displayed = server.displayed == published["seq"]
+                    if displayed:
+                        output({"renderer_displayed": True, "status": published["status"],
+                                "recommendation_displayed": bool(published.get("routes"))})
+                        return 0 if published["status"] == "ready" else 4
+                wake.wait(PLAYBACK_POLL if playback is not None else .15)
+            return (overlay.returncode or 0) if overlay else (0 if hud else 4)
+        finally:
+            if combat_speed is not None and running(memory):
+                try:
+                    combat_speed.restore()
+                except (OSError, ValueError) as error:
+                    print(f"无法恢复游戏时间倍率：{error}", file=sys.stderr, flush=True)
+            try:
+                stop(worker)
+            except storage_budget.StorageLimitError as error:
+                print(str(error), file=sys.stderr, flush=True)
+            executor.shutdown()
+            close_worker_pipes(worker)
+            if overlay is not None:
+                stop(overlay)
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+
+
+def matching_games(exe):
+    return [pid for pid, path in running_darkest_images() if Path(path) == exe]
+
+
+def run_hud(exe, folder, profile):
+    with exe.open("rb") as image:
+        if hashlib.file_digest(image, "sha256").hexdigest() != IMAGE_SHA256:
+            raise RuntimeError("当前 Steam 游戏不属于已核对的面板版本。")
+    already_running = matching_games(exe)
+    target = exe.with_name(HUD_DLL.name)
+    no_redirect(target)
+    data = HUD_DLL.read_bytes()
+    if target.exists() and target.read_bytes() != data:
+        raise RuntimeError("游戏已安装另一个 dbghelp.dll，请先保留并处理已有加载器。")
+    if already_running and (len(already_running) != 1 or not target.is_file() or not has_game_mapping()):
+        raise RuntimeError("请正常退出 Steam 游戏，再运行游戏内面板启动器。")
+    WORK.mkdir(parents=True, exist_ok=True)
+    lock = WORK / "steam-hud/session.lock"
+    with lock.open("x"):
+        pass
+    hud = None
+    try:
+        hud = GameHud(WORK, SHARED / "task012/hud-python")
+        if not target.exists():
+            with target.open("xb") as destination:
+                destination.write(data)
+        if not already_running:
+            os.startfile("steam://run/262060")
+            print("正在启动 Steam 版暗黑地牢。", flush=True)
+        deadline = time.monotonic() + 40
+        boot_error = None
+        while time.monotonic() < deadline:
+            matches = matching_games(exe)
+            if len(matches) == 1:
+                try:
+                    memory = SoloMemory(matches[0], exe)
+                except (OSError, ValueError) as error:
+                    boot_error = error
+                else:
+                    try:
+                        (lock.parent / "last-launch.json").write_text(json.dumps({
+                            "steam_build": STEAM_BUILD, "engine_build": ENGINE_BUILD, "exe_sha256": IMAGE_SHA256,
+                            "dll_sha256": hashlib.sha256(data).hexdigest(), "pid": memory.pid,
+                            "dlc": sorted(p.name for p in folder.glob("dlc/*") if p.is_dir()),
+                            "launch": "steam://run/262060", "profile": str(profile) if profile else "auto",
+                        }, ensure_ascii=False), encoding="utf-8")
+                        return run(memory, folder, profile, probe=False, verify_window=False, hud=hud)
+                    finally:
+                        memory.close()
+            time.sleep(.25)
+        if boot_error:
+            raise RuntimeError(f"Steam 游戏初始化检查未通过：{boot_error}")
+        raise RuntimeError("Steam 未启动已登记的 64 位游戏进程。")
+    finally:
+        if hud:
+            hud.close()
+        if not matching_games(exe) and target.is_file() and target.read_bytes() == data:
+            target.unlink()
+        lock.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game-dir", type=Path)
+    parser.add_argument("--profile-dir", type=Path)
+    parser.add_argument("--check", action="store_true", help="检查依赖和兼容的游戏安装，不启动游戏")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--probe", action="store_true", help="求解当前决策并输出 JSON")
+    modes.add_argument("--verify-window", action="store_true", help="取得悬浮窗实显确认后退出")
+    modes.add_argument("--in-game", action="store_true", help="启动 Steam 单机版和游戏内面板")
+    args = parser.parse_args()
+    settings = json.loads((ROOT / "steam-observer.json").read_text(encoding="utf-8-sig"))
+    configured = args.game_dir or settings["game_dir"]
+    folder = Path(configured).resolve(strict=True) if configured else select_folder("选择 Steam 游戏的 DarkestDungeon 目录")
+    exe = steam_install(folder, STEAM_BUILD)
+    assets = (HUD_DLL,) if args.in_game else () if args.probe else (OVERLAY,)
+    for path in (WORKER, *assets):
+        if not path.is_file():
+            raise ValueError(f"缺少已构建的运行文件 {path}")
+    profile = args.profile_dir or settings["profile_dir"]
+    profile = Path(profile).resolve(strict=True) if profile else None
+    if args.check:
+        with exe.open("rb") as image:
+            if hashlib.file_digest(image, "sha256").hexdigest() != IMAGE_SHA256:
+                raise ValueError("当前 Steam 游戏不属于已核对的求解器版本。")
+        if args.in_game:
+            from route_hud_web import EDGE
+            if not EDGE.is_file():
+                raise ValueError("找不到 Microsoft Edge。")
+            __import__("PIL.Image")
+            __import__("websocket")
+        print(f"Steam {STEAM_BUILD} · 引擎 {ENGINE_BUILD} · 游戏版本与运行文件检查通过。")
+        return 0
+    storage_budget.install()
+    storage_budget.batch(RENDERER_WRITE_BUDGET + 50_000_000 if args.in_game else 155_000_000)
+    if args.in_game:
+        return run_hud(exe, folder, profile)
+    matches = matching_games(exe)
+    if len(matches) != 1:
+        raise ValueError("请先打开所选 Steam 游戏。需要找到唯一的正在运行的进程。")
+    memory = SoloMemory(matches[0], exe)
+    try:
+        print(f"Steam {STEAM_BUILD} · 引擎 {ENGINE_BUILD} · {IMAGE_SHA256}", file=sys.stderr, flush=True)
+        return run(memory, folder, profile, probe=args.probe, verify_window=args.verify_window)
+    finally:
+        memory.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, RuntimeError, KeyError, ImportError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

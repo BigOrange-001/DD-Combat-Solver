@@ -1,0 +1,19 @@
+{
+  "version": "map-candidates-014-v1",
+  "extended_generation_records": true,
+  "court_task_aliases": true,
+  "algorithm": "path-growth-budget-v1",
+  "court_key_loot": {
+    "redkey_heirloom_chest": "KEY_1",
+    "yellowkey_heirloom_chest": "KEY_2",
+    "greenkey_heirloom_chest": "KEY_3",
+    "bluekey_heirloom_chest": "KEY_4"
+  },
+  "csv_curio_choices": {
+    "cc_map_countess@36,107": "redkey_heirloom_chest"
+  },
+  "quest_placeholders": [
+    "DD_map2",
+    "DD_map3"
+  ]
+}
