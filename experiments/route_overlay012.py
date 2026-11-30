@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 from route_names_zh import combat_names
 from run_bootstrap import no_redirect
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 

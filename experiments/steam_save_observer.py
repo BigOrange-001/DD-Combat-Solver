@@ -1,6 +1,7 @@
 """Observe a Steam campaign's last disk save. No process-memory or game input."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -34,14 +35,80 @@ def select_folder(title, start=None):
     return Path(picked).resolve(strict=True)
 
 
+def steam_library_roots():
+    import winreg
+
+    steam_roots = []
+    for hive, subkey, value, access in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath", winreg.KEY_READ),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath", winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+    ):
+        try:
+            with winreg.OpenKey(hive, subkey, 0, access) as key:
+                installed = winreg.QueryValueEx(key, value)[0]
+            if installed:
+                steam_roots.append(Path(installed))
+        except OSError:
+            pass
+    for variable in ("ProgramFiles(x86)", "ProgramFiles"):
+        if path := os.environ.get(variable):
+            steam_roots.append(Path(path) / "Steam")
+    roots = dict.fromkeys(path.resolve() for path in steam_roots)
+    libraries = dict.fromkeys(roots)
+    for root in roots:
+        try:
+            vdf = (root / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for raw in re.findall(r'^\s*"(?:path|\d+)"\s+"((?:[^"\\]|\\.)+)"', vdf, re.M | re.I):
+            path = Path(re.sub(r'\\([\\"])', r'\1', raw))
+            if path.is_absolute():
+                libraries[path.resolve()] = None
+    return libraries
+
+
+def manifest_fields(path):
+    manifest = path.read_text(encoding="utf-8-sig")
+    return {name.lower(): value for name, value in re.findall(
+        r'^\s*"(appid|installdir|buildid)"\s+"([^"]+)"', manifest, re.M | re.I
+    )}
+
+
+def find_steam_game(expected_build, expected_hash=None):
+    incompatible = []
+    for library in steam_library_roots():
+        common = (library / "steamapps/common").resolve()
+        try:
+            fields = manifest_fields(library / "steamapps/appmanifest_262060.acf")
+            if fields.get("appid") != "262060" or not fields.get("installdir"):
+                continue
+            folder = (common / fields["installdir"]).resolve()
+            if folder.parent != common:
+                continue
+            exe = steam_install(folder, expected_build)
+            if expected_hash:
+                with exe.open("rb") as image:
+                    if hashlib.file_digest(image, "sha256").hexdigest() != expected_hash:
+                        incompatible.append("游戏可执行文件与已核对的 Steam 版不一致。")
+                        continue
+            return folder
+        except ValueError as error:
+            incompatible.append(str(error))
+        except (OSError, UnicodeError):
+            continue
+    if incompatible:
+        raise ValueError(incompatible[0])
+    return None
+
+
 def steam_install(folder, expected_build):
     exe = (folder / "_windows/win64/Darkest.exe").resolve(strict=True)
     for parent in folder.parents:
         acf = parent / "appmanifest_262060.acf"
         if not acf.is_file() or (parent / "common" / folder.name).resolve() != folder:
             continue
-        manifest = acf.read_text(encoding="utf-8-sig")
-        pairs = dict(re.findall(r'^\s*"(appid|installdir|buildid)"\s+"([^"]+)"', manifest, re.M | re.I))
+        pairs = manifest_fields(acf)
         if pairs.get("appid") != "262060" or (parent / "common" / pairs.get("installdir", "")).resolve() != folder:
             raise ValueError("清单与所选游戏目录不匹配。")
         if pairs.get("buildid") != expected_build:

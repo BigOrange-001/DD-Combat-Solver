@@ -20,7 +20,7 @@ import winreg
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import storage_budget
-from route_overlay012 import RouteServer, ROOT, SHARED, load_settings, read_settings
+from route_overlay012 import ASSETS, RouteServer, ROOT, SHARED, load_settings, read_settings
 from route_hud_web import GameHud, RENDERER_WRITE_BUDGET, has_game_mapping
 from run_bootstrap import no_redirect
 from steam_combat_speed import CombatSpeed
@@ -31,16 +31,19 @@ from steam_live_snapshot import (
     K, SoloMemory, captured_skill_use_count, read_decision, read_hero_turn,
     route_search_snapshot_key, running_darkest_images,
 )
-from steam_save_observer import copy_in_memory, read_saved_fields, select_folder, steam_install
+from steam_save_observer import copy_in_memory, find_steam_game, read_saved_fields, select_folder, steam_install
 
-WORK = ROOT / "work/task012"
-TMP = ROOT / "work/tmp"
+BUNDLED = getattr(sys, "frozen", False)
+DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DD Combat Solver" if BUNDLED else ROOT
+WORK = DATA_ROOT / "work/task012"
+TMP = DATA_ROOT / "work/tmp"
+BINARIES = ROOT / "work/task012" if BUNDLED else WORK
 SETTINGS = WORK / "steam-route-settings.json"
 WEBVIEW_DATA = WORK / "steam-webview"
-OVERLAY = WORK / "steam-overlay/DDRouteOverlay.exe"
-LOCAL_WORKER = WORK / "steam-overlay/steam-route-worker.exe"
+OVERLAY = BINARIES / "steam-overlay/DDRouteOverlay.exe"
+LOCAL_WORKER = BINARIES / "steam-overlay/steam-route-worker.exe"
 WORKER = LOCAL_WORKER if LOCAL_WORKER.is_file() else SHARED / "rust-target/release/steam-route-worker.exe"
-HUD_DLL = WORK / "steam-hud/dbghelp.dll"
+HUD_DLL = BINARIES / "steam-hud/dbghelp.dll"
 DECISION_SETTLE = .45
 PLAYBACK_SETTLE = .05
 PLAYBACK_POLL = .02
@@ -373,7 +376,7 @@ def start_worker(game_root, scratch):
 
 
 def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
-    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / "steam-overlay").mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
     no_redirect(WEBVIEW_DATA)
     saved_settings = load_settings(SETTINGS)
@@ -889,8 +892,8 @@ def run_hud(exe, folder, profile):
         raise RuntimeError("游戏已安装另一个 dbghelp.dll，请先保留并处理已有加载器。")
     if already_running and (len(already_running) != 1 or not target.is_file() or not has_game_mapping()):
         raise RuntimeError("请正常退出 Steam 游戏，再运行游戏内面板启动器。")
-    WORK.mkdir(parents=True, exist_ok=True)
     lock = WORK / "steam-hud/session.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("x"):
         pass
     hud = None
@@ -934,7 +937,7 @@ def run_hud(exe, folder, profile):
         lock.unlink(missing_ok=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game-dir", type=Path)
     parser.add_argument("--profile-dir", type=Path)
@@ -943,13 +946,22 @@ def main():
     modes.add_argument("--probe", action="store_true", help="求解当前决策并输出 JSON")
     modes.add_argument("--verify-window", action="store_true", help="取得悬浮窗实显确认后退出")
     modes.add_argument("--in-game", action="store_true", help="启动 Steam 单机版和游戏内面板")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     settings = json.loads((ROOT / "steam-observer.json").read_text(encoding="utf-8-sig"))
     configured = args.game_dir or settings["game_dir"]
-    folder = Path(configured).resolve(strict=True) if configured else select_folder("选择 Steam 游戏的 DarkestDungeon 目录")
+    if configured:
+        folder = Path(configured).resolve(strict=True)
+    else:
+        folder = find_steam_game(STEAM_BUILD, IMAGE_SHA256)
+        if folder is None:
+            if args.check:
+                raise ValueError("找不到 Steam 库里的《暗黑地牢》。")
+            folder = select_folder("选择 Steam 游戏的 DarkestDungeon 目录")
+        else:
+            print(f"找到 Steam 游戏：{folder}", flush=True)
     exe = steam_install(folder, STEAM_BUILD)
     assets = (HUD_DLL,) if args.in_game else () if args.probe else (OVERLAY,)
-    for path in (WORKER, *assets):
+    for path in (WORKER, ASSETS / "index.html", *assets):
         if not path.is_file():
             raise ValueError(f"缺少已构建的运行文件 {path}")
     profile = args.profile_dir or settings["profile_dir"]
@@ -966,6 +978,9 @@ def main():
             __import__("websocket")
         print(f"Steam {STEAM_BUILD} · 引擎 {ENGINE_BUILD} · 游戏版本与运行文件检查通过。")
         return 0
+    if BUNDLED:
+        storage_budget.ROOT = DATA_ROOT
+        storage_budget.WORK = DATA_ROOT / "work"
     storage_budget.install()
     storage_budget.batch(RENDERER_WRITE_BUDGET + 50_000_000 if args.in_game else 155_000_000)
     if args.in_game:
