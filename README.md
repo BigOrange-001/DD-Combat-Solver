@@ -10,7 +10,7 @@
 
 ## 运行 Release
 
-下载 [最新 Release](https://github.com/BigOrange-001/DD-Combat-Solver/releases/latest) 中的 `DD-Combat-Solver.exe`。先退出游戏，再双击 EXE。程序会找到《暗黑地牢》，通过 Steam 启动游戏并载入求解器。游戏内按 F8 显示或隐藏面板。
+下载 [DD Combat Solver beta](https://github.com/BigOrange-001/DD-Combat-Solver/releases/tag/beta) 中的 `DD-Combat-Solver.exe`。先退出游戏，再双击 EXE。程序会找到《暗黑地牢》，通过 Steam 启动游戏并载入求解器。游戏内按 F8 显示或隐藏面板。
 
 适用 Windows x64、Steam Build `26437048`（引擎 `28385`）。需要 Microsoft Edge。EXE 自带 Python 运行环境。
 
