@@ -1,0 +1,951 @@
+use super::*;
+use rayon::prelude::*;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+const FARM_SEGMENT_STEPS: usize = 20;
+pub(super) const MEMORY_LIMIT_REASON: &str = "达到搜索内存预算";
+
+#[cfg(windows)]
+const DEFAULT_SEARCH_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+pub(super) struct MemoryBudget {
+    reached: AtomicBool,
+    #[cfg(windows)]
+    next_sample_ms: std::sync::atomic::AtomicU64,
+    #[cfg(windows)]
+    search_bytes: usize,
+    #[cfg(windows)]
+    system_reserve_bytes: u64,
+}
+
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        Self {
+            reached: AtomicBool::new(false),
+            #[cfg(windows)]
+            next_sample_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(windows)]
+            search_bytes: std::env::var("DD_ROUTE_SEARCH_MEMORY_BYTES")
+                .ok().and_then(|value| value.parse().ok()).unwrap_or(DEFAULT_SEARCH_MEMORY_BYTES),
+            #[cfg(windows)]
+            system_reserve_bytes: std::env::var("DD_ROUTE_SYSTEM_RESERVE_BYTES")
+                .ok().and_then(|value| value.parse().ok()).unwrap_or(0),
+        }
+    }
+}
+
+impl MemoryBudget {
+    fn reached(&self, _elapsed: Duration) -> bool {
+        #[cfg(windows)]
+        if !self.reached.load(Ordering::Relaxed) {
+            let now = _elapsed.as_millis() as u64;
+            let next = self.next_sample_ms.load(Ordering::Relaxed);
+            if now >= next
+                && self.next_sample_ms.compare_exchange(next, now + 4, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                && (private_memory_bytes() >= self.search_bytes
+                    || self.system_reserve_bytes > 0
+                        && available_system_bytes().is_some_and(|bytes| bytes <= self.system_reserve_bytes))
+            {
+                self.reached.store(true, Ordering::Relaxed);
+            }
+        }
+        self.reached.load(Ordering::Relaxed)
+    }
+
+    fn hit_limit(&self) -> bool {
+        self.reached.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(windows)]
+fn available_system_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_physical: u64,
+        available_physical: u64,
+        total_commit: u64,
+        available_commit: u64,
+        total_virtual: u64,
+        available_virtual: u64,
+        available_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+
+    let mut status = std::mem::MaybeUninit::<MemoryStatus>::zeroed();
+    // GlobalMemoryStatusEx requires the structure size and fills the rest.
+    unsafe {
+        (*status.as_mut_ptr()).length = std::mem::size_of::<MemoryStatus>() as u32;
+        if GlobalMemoryStatusEx(status.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let status = status.assume_init();
+        Some(status.available_physical.min(status.available_commit))
+    }
+}
+
+#[cfg(windows)]
+fn private_memory_bytes() -> usize {
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        size: u32,
+        page_fault_count: u32,
+        counters: [usize; 8],
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(
+            process: isize,
+            counters: *mut ProcessMemoryCountersEx,
+            size: u32,
+        ) -> i32;
+    }
+
+    let size = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let mut counters = ProcessMemoryCountersEx {
+        size, page_fault_count: 0, counters: [0; 8], private_usage: 0,
+    };
+    // The buffer matches PROCESS_MEMORY_COUNTERS_EX and remains live for the call.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0 {
+        counters.private_usage
+    } else {
+        0
+    }
+}
+
+fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+pub(super) enum Expansion {
+    RoundLimit,
+    DepthLimit,
+    TimeLimit,
+    Refused(String),
+    Children {
+        children: Vec<Route>,
+        reasons: Vec<String>,
+        count: usize,
+        timed_out: bool,
+    },
+}
+
+pub(super) struct Search<'a> {
+    pub memory: &'a MemoryBudget,
+    pub game: &'a GameData,
+    pub resolver: &'a Resolver<'a>,
+    pub settings: &'a Settings,
+    pub boss: bool,
+    pub stable_boss_search: bool,
+    pub boss_pressure: bool,
+    pub adaptive_search: bool,
+    pub widening: bool,
+    pub start: Instant,
+    pub budget: Duration,
+    pub scale: Scale,
+}
+
+fn try_pass(safe_move: bool, only_move_or_pass: bool, stalling: bool) -> bool {
+    !safe_move || (only_move_or_pass && !stalling)
+}
+
+enum Outcomes {
+    One(Result<Route, String>),
+    Branched(Vec<Result<Route, String>>, bool),
+    TimedOut,
+}
+
+impl Outcomes {
+    fn consume(self, mut record: impl FnMut(Result<Route, String>)) -> bool {
+        match self {
+            Self::One(result) => {
+                record(result);
+                false
+            }
+            Self::Branched(results, cutoff) => {
+                results.into_iter().for_each(record);
+                cutoff
+            }
+            Self::TimedOut => true,
+        }
+    }
+}
+
+impl Search<'_> {
+    fn time_reason(&self) -> &'static str {
+        if self.memory.hit_limit() {
+            MEMORY_LIMIT_REASON
+        } else if self.widening {
+            "达到自动加宽时间预算"
+        } else if self.scale == Scale::Classic {
+            "达到初轮搜索时间预算"
+        } else {
+            "达到搜索耗时上限"
+        }
+    }
+
+    pub fn timed_out(&self) -> bool {
+        let elapsed = self.start.elapsed();
+        elapsed >= self.budget || self.memory.reached(elapsed)
+    }
+
+    pub fn layer(
+        &self,
+        routes: Vec<Route>,
+        workers: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<(Route, Expansion)>, String> {
+        // The coordinator alone calls the client's cancellation hook. Each job
+        // owns its output slot so scheduling cannot reorder ties or pruning draws.
+        let mut rows: Vec<_> = routes.into_iter().map(|route| (route, None)).collect();
+        if workers > 1
+            && let Some(pool) = pool(workers)
+        {
+            let stopped = AtomicBool::new(false);
+            let (done, wait) = mpsc::sync_channel(1);
+            pool.in_place_scope(|scope| {
+                let rows = &mut rows;
+                let stopped = &stopped;
+                scope.spawn(move |_| {
+                    rows.par_iter_mut().for_each(|(route, result)| {
+                        *result =
+                            self.expand(route, &|| stopped.load(Ordering::Relaxed), Some(stopped));
+                    });
+                    let _ = done.send(());
+                });
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_millis(4))
+                {
+                    if cancelled() {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            if cancelled() {
+                return Err("局面或设置已变化，本次搜索已停止".into());
+            }
+        } else {
+            for (route, result) in &mut rows {
+                *result = self.expand(route, cancelled, None);
+            }
+        }
+        rows.into_iter()
+            .map(|(route, result)| {
+                result
+                    .map(|expansion| (route, expansion))
+                    .ok_or_else(|| "局面或设置已变化，本次搜索已停止".into())
+            })
+            .collect()
+    }
+
+    fn expand(
+        &self,
+        route: &Route,
+        cancelled: &dyn Fn() -> bool,
+        parallel: Option<&AtomicBool>,
+    ) -> Option<Expansion> {
+        if cancelled() {
+            return None;
+        }
+        let phases = 1 + route.state.input_context.monster_death_class_changes;
+        let depth = self.scale.depth(route.tail.is_some()).saturating_mul(phases);
+        if !self.settings.allows_round(route.state.source_runtime.round, route.summary.round) {
+            return Some(Expansion::RoundLimit);
+        }
+        if self.settings.round_limit.is_none() && !self.scale.is_farm() && route.legs.len() >= depth {
+            return Some(Expansion::DepthLimit);
+        }
+        if self.timed_out() {
+            return Some(Expansion::TimeLimit);
+        }
+        let stalling = !self.boss
+            && (route.tail.is_some() || (route.legs.is_empty() && route.summary.enemies == 1));
+        let can_pass = stalling
+            && (!self.scale.is_farm() && self.settings.loot_preview
+                || route.summary.deficit() + route.summary.stress() > 0);
+        let Choices {
+            actions: ops,
+            skipped: mut reasons,
+            matrix,
+        } = match choices(&route.state, self.game, route.legs.is_empty(), can_pass) {
+            Ok(choices) => choices,
+            Err(reason) => return Some(Expansion::Refused(reason)),
+        };
+        // Pass is last in the qualification order and depends on earlier moves.
+        let only_move_or_pass = !ops.iter().any(|choice| matches!(choice, Choice::Skill(..)));
+        let mut ops = ops;
+        let pass = if ops.last() == Some(&Choice::Pass) {
+            ops.pop()
+        } else {
+            None
+        };
+        let attempt = |op: Choice, supplies: &[supplies::Supply]| {
+            let is_move = matches!(op, Choice::Move(_));
+            let cutoff = || self.timed_out() || parallel.is_some_and(|stop| stop.load(Ordering::Relaxed));
+            let follow = |targets: &[ActorKey]| grow_with_monster_targets(route, op.clone(), &matrix,
+                self.game, self.resolver, self.boss, self.settings, only_move_or_pass, supplies, targets);
+            if cutoff() { return (is_move, Outcomes::TimedOut); }
+            let allowed = match follow(&[]) {
+                Ok(route) => return (is_move, Outcomes::One(Ok(route))),
+                Err(GrowError::Refused(reason)) => return (is_move, Outcomes::One(Err(reason))),
+                Err(GrowError::NeedsMonsterTarget(allowed)) => allowed,
+            };
+            let mut plans = allowed.into_iter().rev().map(|target| vec![target]).collect::<Vec<_>>();
+            let mut results = Vec::new();
+            while let Some(targets) = plans.pop() {
+                if cutoff() {
+                    return (is_move, Outcomes::Branched(results, true));
+                }
+                match follow(&targets) {
+                    Ok(route) => results.push(Ok(route)),
+                    Err(GrowError::Refused(reason)) => results.push(Err(reason)),
+                    Err(GrowError::NeedsMonsterTarget(allowed)) => {
+                        plans.extend(allowed.into_iter().rev().map(|target| {
+                            let mut plan = targets.clone();
+                            plan.push(target);
+                            plan
+                        }));
+                    }
+                }
+            }
+            (is_move, Outcomes::Branched(results, false))
+        };
+        let move_is_safe = |child: &Route| {
+            child.stop.is_none()
+                && child.harm() == route.harm()
+                && child.summary.deficit() <= route.summary.deficit() + 120
+                && child.summary.stress() <= route.summary.stress() + 150
+        };
+        let mut children = Vec::new();
+        let mut count = 0;
+        let mut safe_move = false;
+        let mut timed_out = false;
+        let mut record = |(is_move, outcomes): (bool, Outcomes)| {
+            let cutoff = outcomes.consume(|result| {
+                count += 1;
+                match result {
+                    Err(reason) => reasons.push(reason),
+                    Ok(child) => {
+                        safe_move |= is_move && move_is_safe(&child);
+                        children.push(child);
+                    }
+                }
+            });
+            timed_out |= cutoff;
+            !cutoff
+        };
+        if let Some(stopped) = parallel {
+            let outcomes: Vec<_> = ops
+                .par_iter()
+                .with_min_len(2)
+                .map(|op| {
+                    if stopped.load(Ordering::Relaxed) {
+                        (false, Outcomes::TimedOut)
+                    } else {
+                        attempt(op.clone(), &[])
+                    }
+                })
+                .collect();
+            for outcome in outcomes {
+                if !record(outcome) {
+                    break;
+                }
+            }
+        } else {
+            for op in &ops {
+                if cancelled() {
+                    return None;
+                }
+                if !record(attempt(op.clone(), &[])) {
+                    break;
+                }
+            }
+        }
+        if cancelled() {
+            return None;
+        }
+        if !timed_out
+            && try_pass(safe_move, only_move_or_pass, stalling)
+            && let Some(pass) = pass.clone()
+        {
+            let (_, outcomes) = attempt(pass, &[]);
+            timed_out |= outcomes.consume(|result| {
+                count += 1;
+                match result {
+                    Ok(child) => children.push(child),
+                    Err(reason) => reasons.push(reason),
+                }
+            });
+        }
+        let forecast_risk = children.iter().any(|child| child.stop.is_none())
+            && children.iter().filter(|child| child.stop.is_none()).all(supplies::dangerous);
+        if !timed_out && (self.boss || supplies::dangerous(route) || forecast_risk) {
+            use supplies::Supply;
+            let carries_crimson_supply = route.state.party.slots.iter().any(|slot| {
+                slot.item.as_ref().is_some_and(|item| item.item_type == "estate"
+                    && matches!(item.id.as_str(), "the_blood" | "the_cure"))
+            });
+            let vampire = carries_crimson_supply && route.state.current_actor()
+                .is_ok_and(|hero| self.resolver.hero_vampire(&route.state, hero).unwrap_or(false));
+            let available = [Supply::HolyWater, Supply::DogTreats, Supply::Bandage, Supply::Antivenom,
+                             Supply::SnakeScale, Supply::TheBlood, Supply::TheCure]
+                .into_iter()
+                .filter(|supply| vampire || !matches!(supply, Supply::TheBlood | Supply::TheCure))
+                .filter(|supply| supply.available(&route.state, self.game, self.settings))
+                .collect::<Vec<_>>();
+            for bits in 1..(1 << available.len()) {
+                let items = available.iter().enumerate().filter_map(|(index, &supply)|
+                    (bits & (1 << index) != 0).then_some(supply)).collect::<Vec<_>>();
+                let mut safe_move_with_items = false;
+                for choice in ops.iter().chain(&pass) {
+                    if cancelled() { return None; }
+                    if *choice == Choice::Pass
+                        && (!only_move_or_pass || !try_pass(safe_move_with_items, only_move_or_pass, stalling))
+                    {
+                        continue;
+                    }
+                    let (is_move, outcomes) = attempt(choice.clone(), &items);
+                    if outcomes.consume(|result| {
+                        count += 1;
+                        match result {
+                            Ok(child) => {
+                                safe_move_with_items |= is_move && move_is_safe(&child);
+                                children.push(child);
+                            }
+                            Err(reason) => reasons.push(reason),
+                        }
+                    }) {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                if timed_out { break; }
+            }
+        }
+        if timed_out {
+            reasons.insert(0, self.time_reason().into());
+        }
+        Some(Expansion::Children {
+            children,
+            reasons,
+            count,
+            timed_out,
+        })
+    }
+}
+
+pub(super) struct Explored {
+    pub scale: Scale,
+    pub finished: Vec<Route>,
+    pub partial: Vec<Route>,
+    pub boundary: Vec<Route>,
+    pub time_reason: &'static str,
+    pub refusals: BTreeSet<String>,
+    pub attempts: usize,
+    pub merged: usize,
+    pub farm_checkpoints: usize,
+    pub opening_pruned: BTreeSet<Choice>,
+    pub pruned: bool,
+    pub depth_limited: bool,
+    pub timed_out: bool,
+}
+
+fn widening_budget(
+    base: NonZeroU8, elapsed: Duration, budget: Duration, cost: Duration,
+) -> Option<(NonZeroU8, Duration)> {
+    let wider = base.get().saturating_mul(2).min(40);
+    let estimate = cost.mul_f64(f64::from(wider) / f64::from(base.get()));
+    // Keep one observed pass worth of headroom for variability and publication.
+    (wider > base.get() && cost > Duration::ZERO
+        && estimate.saturating_add(cost) <= budget.saturating_sub(elapsed))
+        .then(|| (NonZeroU8::new(wider).unwrap(), elapsed.saturating_add(estimate)))
+}
+
+fn first_choices(routes: &[Route]) -> BTreeSet<Choice> {
+    routes.iter().filter_map(|route| route.legs.first().map(|leg| leg.choice.clone())).collect()
+}
+
+fn diversity_gap(phases: &[Explored]) -> bool {
+    let mut settled = BTreeSet::new();
+    let mut safe = false;
+    for route in phases.iter().flat_map(|phase| &phase.finished) {
+        if route.harm() == (0, 0, 0, 0, 0) {
+            safe = true;
+        }
+        if let Some(first) = route.legs.first() {
+            settled.insert(&first.choice);
+        }
+    }
+    !safe || phases.iter().any(|phase| phase.opening_pruned.iter().any(|choice| !settled.contains(choice)))
+}
+
+impl Search<'_> {
+    pub(super) fn loot_endings(
+        &self,
+        best: &Route,
+        workers: usize,
+        targeted_prefix: Option<usize>,
+        root: impl FnOnce() -> Route,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(Vec<Route>, usize), String> {
+        let targeted_loot = targeted_prefix.is_some();
+        let prefix_len = targeted_prefix.unwrap_or_else(|| best.legs.len().saturating_sub(2).max(1));
+        let max_round = best.summary.round.saturating_add(u32::from(!self.boss));
+        let tail_width = if targeted_loot { 256 } else { 8 };
+        let mut frontier = vec![if prefix_len == 0 {
+            root()
+        } else {
+            let legs = best.legs[..prefix_len].to_vec();
+            let prefix = &legs[prefix_len - 1];
+            let state = Arc::clone(&prefix.after);
+            let (_, lasting, doors, deathblow_checks, afflictions) = prefix.harm;
+            let summary = summary(&state, self.resolver, None)?;
+            let tail = (!self.boss && summary.enemies == 1).then(|| Tail::new(&summary));
+            Route {
+                state,
+                summary,
+                legs,
+                lasting,
+                doors,
+                deathblow_checks,
+                afflictions,
+                ended: false,
+                reused: false,
+                continued_from: None,
+                tail,
+                skipped_finish: None,
+                loot: None,
+                ..best.clone()
+            }
+        }];
+        let mut finished = Vec::new();
+        let mut attempts = 0;
+        let mut depth = 0;
+        while !frontier.is_empty() && !self.timed_out() && (targeted_loot || depth < 3) {
+            depth += 1;
+            let mut next = Vec::new();
+            for (_, expansion) in self.layer(std::mem::take(&mut frontier), workers, cancelled)? {
+                let Expansion::Children { children, count, .. } = expansion else { continue };
+                attempts += count;
+                for child in children {
+                    if child.stop.is_some() || child.harm() != best.harm() || child.summary.round > max_round {
+                        continue;
+                    }
+                    if !child.ended {
+                        next.push(child);
+                    } else if eligible_loot_route(&child) && child.loot != best.loot
+                        && (child.summary.hp() - best.summary.hp()).abs() <= LOOT_HP_TOLERANCE
+                        && (child.summary.stress() - best.summary.stress()).abs() <= LOOT_STRESS_TOLERANCE
+                    {
+                        finished.push(child);
+                    }
+                }
+            }
+            next = crate::route_search::equivalence::merge(next);
+            next.sort_by_cached_key(rank);
+            if targeted_loot {
+                // Loot tables draw from Rules. Keep the best ending prefix
+                // for each seed before filling spare slots with duplicates.
+                let mut seeds = BTreeSet::new();
+                let mut repeated = Vec::new();
+                for child in next {
+                    if frontier.len() == tail_width {
+                        break;
+                    }
+                    if seeds.insert(child.state.rng.state("Rules")?) {
+                        frontier.push(child);
+                    } else if repeated.len() < tail_width {
+                        repeated.push(child);
+                    }
+                }
+                frontier.extend(repeated.into_iter().take(tail_width - frontier.len()));
+            } else {
+                next.truncate(tail_width);
+                frontier = next;
+            }
+        }
+        Ok((finished, attempts))
+    }
+
+    pub(super) fn passes(
+        &self,
+        root: Route,
+        workers: usize,
+        seed: PruningRng,
+        cancelled: &impl Fn() -> bool,
+        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+    ) -> Result<Vec<Explored>, String> {
+        if root.state.input_context.farm_wave.is_some() {
+            let search = Search { scale: Scale::Farm(self.settings.search_width), ..*self };
+            let mut phases = Vec::new();
+            if root.state.input_context.farm_boss_search.is_some() {
+                // Give the direct-boss search an opening pass. Leave the
+                // original pruning policy its own pass and share one deadline
+                // and memory budget across both.
+                let pressure = Search { boss_pressure: true, budget: self.budget / 3, ..search };
+                if !pressure.timed_out() {
+                    phases.push(pressure.explore_with_progress(
+                        vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+                    )?);
+                }
+            }
+            if phases.is_empty() || !search.timed_out() {
+                phases.push(search.explore_with_progress(
+                    vec![root], workers, seed, false, cancelled, first_farm_finish,
+                )?);
+            }
+            return Ok(phases);
+        }
+        if self.settings.round_limit.is_some() {
+            return Ok(vec![self.explore(vec![root], workers, seed, false, cancelled)?]);
+        }
+        // All deadlines use the original start time. Reserve at least three
+        // quarters of the search budget for longer lines and extra openings.
+        let initial = Search {
+            scale: Scale::Classic,
+            budget: self.budget / 4,
+            ..*self
+        };
+        let mut classic = initial.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+        let widen = classic.pruned || classic.timed_out;
+        let boundary = std::mem::take(&mut classic.boundary);
+        let mut phases = vec![classic];
+        let has_safe_ending = |phases: &[Explored]| {
+            phases.iter().any(|phase| phase.finished.iter().any(Route::safe_ending))
+        };
+        let steam = self.adaptive_search && root.state.steam_qualification.is_some();
+        let mut extra_seed = seed;
+        if !boundary.is_empty() && !self.memory.hit_limit() {
+            // Resume the simulated battle and RNG at each cutoff. Give these
+            // proven prefixes priority over exploring a different opening.
+            phases.push(self.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
+        }
+        if widen && !self.memory.hit_limit() {
+            let rerun_started = Instant::now();
+            phases.push(self.explore(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled)?);
+            let elapsed = self.start.elapsed();
+            let observed_cost = rerun_started.elapsed();
+            if steam
+                && let Scale::Extended(base) = self.scale
+                && let Some((width, budget)) = widening_budget(base, elapsed, self.budget, observed_cost)
+                && phases.last().is_some_and(|phase| phase.pruned && !phase.timed_out)
+                && diversity_gap(&phases)
+            {
+                let adaptive = Search { scale: Scale::Extended(width), budget, widening: true, ..*self };
+                phases.push(adaptive.explore(
+                    vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled,
+                )?);
+            }
+        }
+        if self.stable_boss_search {
+            let mut retry_seeds = extra_seed;
+            // An exhausted beam can finish long before the wall-clock
+            // budget. Resample pruned branches before publishing a prefix.
+            for _ in 0..3 {
+                if self.timed_out() || phases.iter().any(|phase| !phase.finished.is_empty())
+                    || !phases.last().is_some_and(|phase| phase.pruned)
+                {
+                    break;
+                }
+                let retry_seed = PruningRng(retry_seeds.next());
+                phases.push(self.explore(vec![root.clone()], workers, retry_seed, false, cancelled)?);
+            }
+        }
+        Ok(phases)
+    }
+
+    fn explore(
+        &self,
+        frontier: Vec<Route>,
+        workers: usize,
+        rng: PruningRng,
+        safe_ending_found: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Explored, String> {
+        self.explore_with_progress(frontier, workers, rng, safe_ending_found, cancelled, &mut |_, _| Ok(()))
+    }
+
+    fn explore_with_progress(
+        &self,
+        mut frontier: Vec<Route>,
+        workers: usize,
+        mut rng: PruningRng,
+        mut safe_ending_found: bool,
+        cancelled: &impl Fn() -> bool,
+        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+    ) -> Result<Explored, String> {
+        let boss = self.boss;
+        let settings = self.settings;
+        let capped = settings.round_limit.is_some();
+        let first_round = frontier.first().map_or(0, |route| route.state.source_runtime.round);
+        let farm = self.scale.is_farm();
+        let farm_boss_start = frontier.first().filter(|route| route.state.input_context.farm_boss_search.is_some())
+            .map(|route| route.summary.battle_loss());
+        let deferred_width = match self.scale {
+            Scale::Classic => 12,
+            Scale::Farm(multiplier) => 20 * usize::from(multiplier.get()),
+            Scale::Extended(_) => 20,
+        };
+        let mut segment_end = FARM_SEGMENT_STEPS;
+        let mut farm_checkpoints = 0;
+        let mut boundary = Vec::new();
+        let mut finished = Vec::new();
+        let mut best_earlier_finish: Option<Route> = None;
+        let mut farm_finish_reported = false;
+        let mut partial = Vec::new();
+        let mut deferred = Vec::new();
+        let mut refusals = BTreeSet::new();
+        let opening_end = frontier.first().map_or(0, |route| route.state.source_runtime.round.saturating_add(2));
+        let steam = self.adaptive_search
+            && frontier.first().is_some_and(|route| route.state.steam_qualification.is_some());
+        let mut attempts = 0;
+        let mut merged = 0;
+        let mut opening_pruned = BTreeSet::new();
+        let mut pruned = false;
+        let mut depth_limited = false;
+        let mut timed_out = false;
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for (route, expansion) in self.layer(frontier, workers, cancelled)? {
+                let (children, reasons) = match expansion {
+                    Expansion::RoundLimit => continue,
+                    Expansion::DepthLimit => {
+                        depth_limited = true;
+                        if self.scale == Scale::Classic {
+                            save_partial(&mut partial, route.clone(), "达到初轮路线深度预算");
+                            boundary.push(route);
+                        } else {
+                            save_partial(&mut partial, route, "达到路线深度预算");
+                        }
+                        continue;
+                    }
+                    Expansion::TimeLimit => {
+                        timed_out = true;
+                        if self.scale == Scale::Classic {
+                            save_partial(&mut partial, route.clone(), self.time_reason());
+                            boundary.push(route);
+                        } else {
+                            save_partial(&mut partial, route, self.time_reason());
+                        }
+                        continue;
+                    }
+                    Expansion::Refused(reason) => {
+                        refusals.insert(reason.clone());
+                        save_partial(&mut partial, route, &reason);
+                        continue;
+                    }
+                    Expansion::Children {
+                        children,
+                        reasons,
+                        count,
+                        timed_out: cut_short,
+                    } => {
+                        attempts += count;
+                        if cut_short {
+                            timed_out = true;
+                            if self.scale == Scale::Classic {
+                                boundary.push(route.clone());
+                            }
+                        }
+                        (children, reasons)
+                    }
+                };
+                for reason in reasons.iter().take(4) {
+                    if refusals.len() < 12 {
+                        refusals.insert(reason.clone());
+                    }
+                }
+                if children.is_empty() {
+                    save_partial(
+                        &mut partial,
+                        route,
+                        reasons
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("没有可确认的行动"),
+                    );
+                    continue;
+                }
+                let safe_finish = children
+                    .iter()
+                    .filter(|r| r.ended && r.stop.is_none() && r.harm() == route.harm()
+                        && r.supply_count() == route.supply_count()
+                        && settings.allows_round(first_round, r.summary.round))
+                    .map(|r| (r.summary.round, r.summary.battle_loss()))
+                    .min_by_key(|&(round, loss)| (loss, round));
+                for mut child in children {
+                    if !settings.allows_round(first_round, child.summary.round) {
+                        continue;
+                    }
+                    if child.ended && child.stop.is_none() {
+                        if farm || capped || child.finish_allowed(settings.loot_preview) {
+                            if farm && !farm_finish_reported {
+                                first_farm_finish(&child, attempts)?;
+                                farm_finish_reported = true;
+                            }
+                            safe_ending_found |= child.safe_ending();
+                            finished.push(child);
+                        }
+                        continue;
+                    }
+                    // Preserve same-round improvements without farming an
+                    // extra Boss round once a safe finish is available.
+                    if boss && safe_finish.is_some_and(|(round, _)| child.summary.round > round) {
+                        continue;
+                    }
+                    if route.tail.is_some() && child.skipped_finish.is_none() {
+                        child.skipped_finish = safe_finish;
+                    }
+                    if let Some(reason) = child.stop.take() {
+                        save_partial(&mut partial, child, &reason);
+                    } else if !capped && (child.doors > route.doors || child.deathblow_checks > route.deathblow_checks
+                        || child.afflictions > route.afflictions) {
+                        if !safe_ending_found {
+                            deferred.push(child);
+                        }
+                    } else {
+                        next.push(child);
+                    }
+                }
+            }
+            if farm_boss_start.is_some() && !settings.farm_segmented_search && safe_ending_found {
+                // Whole-fight search never reopens these riskier prefixes
+                // once it has a safe finish. Release their combat states now.
+                deferred.clear();
+            }
+            if !capped && let Some(baseline) = farm_boss_start
+                && finished.iter().any(|ending| ending.safe_ending()
+                    && crate::farm_wave::boss_search_defeated(&ending.state)
+                    && ending.summary.battle_loss() <= baseline)
+            {
+                break;
+            }
+            if !capped && farm && settings.farm_segmented_search && !self.memory.hit_limit() {
+                finished.sort_by_cached_key(rank);
+                finished.truncate(1);
+                // Within a segment the starting burden is shared, so ordering
+                // endpoints by burden also orders their net battle loss.
+                let checkpoint = next.iter().chain(&deferred)
+                    .filter(|route| route.legs.len() == segment_end)
+                    .min_by_key(|route| rank(route));
+                if let Some(winner) = checkpoint {
+                    if finished.first().is_some_and(|ending| rank(ending) <= rank(winner)) {
+                        break;
+                    }
+                    if let Some(ending) = finished.pop()
+                        && best_earlier_finish.as_ref().is_none_or(|best| rank(&ending) < rank(best))
+                    {
+                        best_earlier_finish = Some(ending);
+                    }
+                    frontier = vec![winner.clone()];
+                    // Only the committed endpoint continues, including its
+                    // original RNG and the already selected actions.
+                    safe_ending_found = false;
+                    partial.clear();
+                    deferred.clear();
+                    segment_end += FARM_SEGMENT_STEPS;
+                    farm_checkpoints += 1;
+                    continue;
+                }
+            }
+            let generated = next.len();
+            let next = if steam { crate::route_search::equivalence::merge(next) } else { next };
+            merged += generated - next.len();
+            let (early, mut tail): (Vec<_>, Vec<_>) =
+                next.into_iter().partition(|r| r.tail.is_none());
+            let depth = early.first().map_or(0, |r| r.legs.len());
+            let width = self.scale.width(depth, !boss && finished.is_empty());
+            let tail_width = self.scale.recovery_width(early.is_empty());
+            if early.len() > width || tail.len() > tail_width {
+                pruned = true;
+            }
+            let opening = steam && early.first().is_some_and(|r| r.summary.round < opening_end);
+            let openings = if opening && early.len() > width {
+                first_choices(&early)
+            } else {
+                BTreeSet::new()
+            };
+            frontier = retain(
+                early, width, (!boss || self.stable_boss_search) && finished.is_empty(),
+                opening, steam, self.boss_pressure, &mut rng,
+            );
+            if !openings.is_empty() {
+                let kept = first_choices(&frontier);
+                opening_pruned.extend(openings.difference(&kept).cloned());
+            }
+            if tail.len() > tail_width {
+                let best_recovery = tail.iter().enumerate().min_by_key(|(_, r)| {
+                    let t = r.tail.as_ref().unwrap();
+                    (
+                        r.harm(),
+                        r.supply_count(),
+                        std::cmp::Reverse(t.improved_rounds),
+                        !t.improves(r.summary.stress(), r.summary.deficit()),
+                        r.summary.health(),
+                    )
+                });
+                if let Some((i, _)) = best_recovery {
+                    frontier.push(tail.swap_remove(i));
+                }
+                frontier.extend(retain(tail, tail_width - 1, false, false, steam, false, &mut rng));
+            } else {
+                frontier.extend(tail);
+            }
+            if frontier.is_empty()
+                && !deferred.is_empty()
+                && !safe_ending_found
+                && !self.timed_out()
+            {
+                let generated = deferred.len();
+                let candidates = std::mem::take(&mut deferred);
+                let candidates = if steam { crate::route_search::equivalence::merge(candidates) } else { candidates };
+                merged += generated - candidates.len();
+                pruned |= candidates.len() > deferred_width;
+                frontier = retain(candidates, deferred_width, false, false, steam, self.boss_pressure, &mut rng);
+            }
+        }
+        if !deferred.is_empty() && !safe_ending_found {
+            timed_out = true;
+            for route in deferred {
+                save_partial(&mut partial, route, self.time_reason());
+            }
+        }
+        if let Some(ending) = best_earlier_finish {
+            finished.push(ending);
+        }
+        Ok(Explored {
+            scale: self.scale,
+            finished,
+            partial,
+            boundary,
+            time_reason: self.time_reason(),
+            refusals,
+            attempts,
+            merged,
+            farm_checkpoints,
+            opening_pruned,
+            pruned,
+            depth_limited,
+            timed_out,
+        })
+    }
+}

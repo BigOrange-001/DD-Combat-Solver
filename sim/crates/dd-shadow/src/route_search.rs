@@ -1,0 +1,877 @@
+//! Bounded search over independent original-game RNG timelines.
+use crate::{
+    action::{self, SkillAction, SkillSelection},
+    battle_state::{ActorKey, BattleState, Side},
+    capture004::Capture,
+    combat_stats::Resolver,
+    legal_actions::Verdict,
+};
+use dd_data::combat::GameData;
+use dd_rng_exact::trace::Recording;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU8,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+mod equivalence;
+mod loot_priority;
+pub(crate) mod supplies;
+mod view;
+use view::*;
+
+pub enum SearchProgress {
+    LootSearch,
+    FarmFirstRoute(Json),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub loot_preview: bool,
+    pub prefer_blood: bool,
+    pub courtyard_loot_tail: bool,
+    #[serde(skip_serializing_if = "farm_segmented_search_is_default")]
+    pub farm_segmented_search: bool,
+    pub avoid_stall_reinforcements: bool,
+    pub max_routes: usize,
+    #[serde(deserialize_with = "read_search_width", skip_serializing_if = "default_width")]
+    pub search_width: NonZeroU8,
+    #[serde(deserialize_with = "read_search_seconds")]
+    pub search_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_limit: Option<u32>,
+    pub supply_policy: BTreeMap<String, SupplyPolicy>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub heirloom_priority: BTreeSet<Heirloom>,
+}
+
+// Preserve the existing plan format for searches at the default width.
+fn default_width(width: &NonZeroU8) -> bool {
+    *width == NonZeroU8::MIN
+}
+
+fn farm_segmented_search_is_default(enabled: &bool) -> bool {
+    *enabled
+}
+
+fn read_search_width<'de, D: serde::Deserializer<'de>>(input: D) -> Result<NonZeroU8, D::Error> {
+    let width = u8::deserialize(input)?;
+    NonZeroU8::new(width)
+        .filter(|n| n.get() <= 40)
+        .ok_or_else(|| serde::de::Error::custom("搜索宽度须在 1 到 40 倍之间"))
+}
+
+fn read_search_seconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+    let seconds = u64::deserialize(input)?;
+    if (30..=300).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom("搜索耗时上限须在 30 到 300 秒之间"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SupplyPolicy {
+    pub mode: SupplyMode,
+    pub reserve: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SupplyMode {
+    Auto,
+    Never,
+    Ask,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Heirloom {
+    Bust,
+    Crest,
+    Deed,
+    Portrait,
+}
+impl Heirloom {
+    // Each full stack of an original heirloom is worth twelve points.
+    fn value(self) -> i64 {
+        match self {
+            Self::Portrait => 4,
+            Self::Deed | Self::Bust => 2,
+            Self::Crest => 1,
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "bust" => Some(Self::Bust),
+            "crest" => Some(Self::Crest),
+            "deed" => Some(Self::Deed),
+            "portrait" => Some(Self::Portrait),
+            _ => None,
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            loot_preview: false,
+            prefer_blood: false,
+            courtyard_loot_tail: true,
+            farm_segmented_search: true,
+            avoid_stall_reinforcements: false,
+            max_routes: 3,
+            search_width: NonZeroU8::MIN,
+            search_seconds: 60,
+            round_limit: None,
+            supply_policy: BTreeMap::new(),
+            heirloom_priority: BTreeSet::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn allows_round(&self, first: u32, round: u32) -> bool {
+        self.round_limit.is_none_or(|limit| round.saturating_sub(first) < limit)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Choice {
+    Skill(String, ActorKey, bool, bool),
+    Move(ActorKey),
+    Pass,
+}
+impl Choice {
+    fn same_gesture(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Skill(id, target, keep, _),
+                Self::Skill(other_id, other_target, other_keep, _),
+            ) => (id, target, keep) == (other_id, other_target, other_keep),
+            _ => self == other,
+        }
+    }
+}
+#[derive(Clone)]
+struct Leg {
+    choice: Choice,
+    actor: ActorKey,
+    round: u32,
+    cursor: u32,
+    steps: Vec<Json>,
+    move_destination: Option<u32>,
+    optional_pass: bool,
+    terminal: Option<Vec<TerminalHero>>,
+    after: Arc<BattleState>,
+    harm: Harm,
+}
+type Harm = (usize, usize, usize, usize, usize);
+#[derive(Clone)]
+struct Route {
+    state: Arc<BattleState>,
+    summary: Summary,
+    legs: Vec<Arc<Leg>>,
+    doors: usize,
+    deathblow_checks: usize,
+    afflictions: usize,
+    lasting: usize,
+    ended: bool,
+    reused: bool,
+    continued_from: Option<usize>,
+    stop: Option<String>,
+    tail: Option<Tail>,
+    skipped_finish: Option<(u32, i32)>,
+    loot: Option<Loot>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Tail {
+    baseline: (i32, i32),
+    round: u32,
+    improved_rounds: u32,
+}
+
+impl Tail {
+    fn new(summary: &Summary) -> Self {
+        Self {
+            baseline: (summary.stress(), summary.deficit()),
+            round: summary.round,
+            improved_rounds: 0,
+        }
+    }
+
+    fn improves(&self, stress: i32, deficit: i32) -> bool {
+        stress <= self.baseline.0
+            && deficit <= self.baseline.1
+            && (stress, deficit) != self.baseline
+    }
+
+    fn observe(&mut self, round: u32, stress: i32, deficit: i32) {
+        if round > self.round {
+            self.round = round;
+            self.improved_rounds = if self.improves(stress, deficit) {
+                self.improved_rounds + 1
+            } else {
+                0
+            };
+        }
+    }
+}
+
+impl Route {
+    fn start(state: &BattleState, initial: &Summary, boss: bool, loot_preview: bool) -> Self {
+        let mut state = state.clone();
+        state.rng.set_recording(Recording::Search);
+        state.route_loot = Some(loot_preview);
+        state.input_context.farm_boss_search = crate::farm_wave::boss_search(&state);
+        Self {
+            state: Arc::new(state),
+            summary: initial.clone(),
+            legs: Vec::new(),
+            doors: 0,
+            deathblow_checks: 0,
+            afflictions: 0,
+            lasting: 0,
+            ended: false,
+            reused: false,
+            continued_from: None,
+            stop: None,
+            tail: (!boss && initial.enemies == 1).then(|| Tail::new(initial)),
+            skipped_finish: None,
+            loot: None,
+        }
+    }
+
+    fn harm(&self) -> Harm {
+        (
+            self.summary.dead(),
+            self.lasting,
+            self.doors,
+            self.deathblow_checks,
+            self.afflictions,
+        )
+    }
+    fn safe_ending(&self) -> bool {
+        self.ended && self.stop.is_none() && self.harm() == (0, 0, 0, 0, 0)
+            && self.summary.heroes.iter().all(|hero| !hero.door && !hero.affliction)
+    }
+
+    fn has_pass(&self) -> bool {
+        self.legs.iter().any(|l| l.optional_pass)
+    }
+    fn supply_count(&self) -> usize {
+        self.legs.iter().flat_map(|leg| &leg.steps).filter(|step| step["kind"] == "item").count()
+    }
+
+    fn recovering(&self) -> bool {
+        self.tail.as_ref().is_some_and(|t| {
+            t.improved_rounds >= 2 && t.improves(self.summary.stress(), self.summary.deficit())
+        })
+    }
+
+    fn finish_allowed(&self, loot_preview: bool) -> bool {
+        let improved_finish = self.skipped_finish
+            .is_some_and(|(_, loss)| self.summary.battle_loss() < loss);
+        let delayed = self.skipped_finish.is_some_and(|(round, _)| self.summary.round > round);
+        (!delayed && !self.has_pass()) || improved_finish
+            || self.recovering() || (loot_preview && self.loot.is_some())
+    }
+}
+
+struct Choices {
+    actions: Vec<Choice>,
+    skipped: Vec<String>,
+    matrix: crate::legal_actions::QualificationMatrix,
+}
+
+fn choices(
+    state: &BattleState,
+    game: &GameData,
+    initial: bool,
+    allow_pass: bool,
+) -> Result<Choices, String> {
+    let current = state.current_actor()?;
+    let matrix = crate::route_qualification::for_route_state(state, game)?;
+    if initial && !matrix.ui_conditions.as_ref().is_some_and(|u| u.input_idle) {
+        return Err("游戏界面当前无法确认可以操作".into());
+    }
+    let mut options = Vec::new();
+    let mut skipped = BTreeSet::new();
+    if state.steam_qualification.is_some() {
+        skipped.extend(matrix.unavailable.iter().cloned());
+    }
+    for row in &matrix.skills {
+        let skill = current.definition.skills.iter().find(|s| s.id == row.skill);
+        let group = if let Some(skill) = skill {
+            let stance_switch = state.steam_qualification.is_some()
+                && current.class == "duelist" && skill.id == "anticipation";
+            if skill.target.random || skill.tactical.continue_turn && !stance_switch {
+                skipped.insert(format!("{}：随机目标或连续行动未覆盖", row.skill));
+                continue;
+            }
+            skill.target.multi
+        } else if row.skill == "move" {
+            false
+        } else {
+            continue;
+        };
+        let unique = group
+            || row
+                .targets
+                .iter()
+                .filter(|t| t.side_matches && t.selectable != Verdict::Denied)
+                .count()
+                == 1;
+        for target in &row.targets {
+            match &target.selectable {
+                Verdict::Allowed => {
+                    if row.skill == "move" {
+                        options.push(Choice::Move(target.target));
+                    } else {
+                        let retain = state.input_context.retained_skills.get(&current.key)
+                            == Some(&row.skill);
+                        // At Steam's targeting screen the current skill is
+                        // ready to aim. Re-clicking it is not a required step.
+                        if !retain || (state.steam_qualification.is_none() && state.context.phase != 30) {
+                            options.push(Choice::Skill(
+                                row.skill.clone(),
+                                target.target,
+                                false,
+                                unique,
+                            ));
+                        }
+                        if retain {
+                            options.push(Choice::Skill(
+                                row.skill.clone(),
+                                target.target,
+                                true,
+                                unique,
+                            ));
+                        }
+                    }
+                    if group {
+                        break;
+                    }
+                }
+                Verdict::Unavailable(reason) if target.side_matches => {
+                    skipped.insert(format!("{}：{reason}", row.skill));
+                }
+                _ => {}
+            }
+        }
+    }
+    let no_skill = !options.iter().any(|choice| matches!(choice, Choice::Skill(..)));
+    if state.steam_qualification.is_some() && !no_skill {
+        options.retain(|choice| !matches!(choice, Choice::Move(_)));
+    }
+    if allow_pass || (state.steam_qualification.is_some() && no_skill) {
+        if matrix.pass_qualification.as_ref().is_some_and(|p| {
+            p.allowed
+                && (!initial || p.dispatch_certified)
+                && p.performer == current.key
+                && matches!(current.formation_mask, 1 | 2 | 4 | 8)
+                && p.destination == Some(current.formation_mask.trailing_zeros() as i32)
+        }) {
+            options.push(Choice::Pass);
+        } else if matrix.pass_qualification.is_none() {
+            skipped.insert("跳过：缺少本回合的派发资格".into());
+        }
+    }
+    Ok(Choices { actions: options, skipped: skipped.into_iter().collect(), matrix })
+}
+
+#[cfg(test)]
+fn grow(
+    route: &Route,
+    choice: Choice,
+    matrix: &crate::legal_actions::QualificationMatrix,
+    game: &GameData,
+    resolver: &Resolver<'_>,
+    boss: bool,
+    settings: &Settings,
+    only_move_or_pass: bool,
+    supplies: &[supplies::Supply],
+) -> Result<Route, String> {
+    grow_with_monster_targets(route, choice, matrix, game, resolver, boss, settings, only_move_or_pass, supplies, &[])
+        .map_err(GrowError::reason)
+}
+
+enum GrowError {
+    Refused(String),
+    NeedsMonsterTarget(Vec<ActorKey>),
+}
+
+impl GrowError {
+    fn reason(self) -> String {
+        match self {
+            Self::Refused(reason) => reason,
+            Self::NeedsMonsterTarget(_) => "需要选择敌方技能的目标".into(),
+        }
+    }
+}
+
+impl From<String> for GrowError {
+    fn from(reason: String) -> Self { Self::Refused(reason) }
+}
+
+impl From<&str> for GrowError {
+    fn from(reason: &str) -> Self { Self::Refused(reason.into()) }
+}
+
+fn grow_with_monster_targets(
+    route: &Route,
+    choice: Choice,
+    matrix: &crate::legal_actions::QualificationMatrix,
+    game: &GameData,
+    resolver: &Resolver<'_>,
+    boss: bool,
+    settings: &Settings,
+    only_move_or_pass: bool,
+    supplies: &[supplies::Supply],
+    monster_targets: &[ActorKey],
+) -> Result<Route, GrowError> {
+    let mut prepared = None;
+    let mut steps = Vec::new();
+    if !supplies.is_empty() || !monster_targets.is_empty() {
+        let mut state = (*route.state).clone();
+        state.input_context.planned_monster_targets.extend(monster_targets.iter().copied());
+        for &supply in supplies {
+            let actor = state.current_actor()?.clone();
+            supply.apply(&mut state, game)?;
+            let target = unit_target(&state, &state, actor.key);
+            let mut prefix = step(&actor, state.context.round, "item", supply.id(), vec![target]);
+            prefix["free"] = json!(true);
+            prefix["after_checkpoint"] = json!(view::execution_checkpoint(&state).playback);
+            steps.push(prefix);
+        }
+        prepared = Some(state);
+    }
+    let before = prepared.as_ref().unwrap_or(&route.state);
+    let choice = match choice {
+        Choice::Skill(id, target, _, unique) if !supplies.is_empty() => Choice::Skill(id, target, false, unique),
+        choice => choice,
+    };
+    let current = before.current_actor()?;
+    let round = before.context.round;
+    let mut after;
+    let mut first;
+    let monsters;
+    let dots;
+    let mut stop = None;
+    let mut move_destination = None;
+    match &choice {
+        Choice::Skill(id, target, keep, _) => {
+            let selection = if before.context.phase == 30 {
+                if *keep { SkillSelection::TargetSelectedSkill } else { SkillSelection::SwitchSelectedSkill }
+            } else if *keep {
+                SkillSelection::KeepSelectedSkill
+            } else if before.steam_qualification.is_some() && !route.legs.is_empty() {
+                // At a simulated handoff an eligible retained skill has
+                // already reached phase 30.
+                SkillSelection::SelectSkill
+            } else {
+                crate::live_decision011::hero_selection(before, current.key, vec![id.clone()])?.1
+            };
+            let action = SkillAction {
+                performer: current.key,
+                skill: id.clone(),
+                targets: vec![*target],
+                selection,
+            };
+            let result = action::execute_route_skill(before, game, &action, matrix);
+            if !result.partial_state.input_context.pending_monster_targets.is_empty() {
+                return Err(GrowError::NeedsMonsterTarget(result.partial_state.input_context.pending_monster_targets));
+            }
+            if !result.complete_decision {
+                let reason = result
+                    .reason
+                    .unwrap_or_else(|| "本行动未推进到下一决策点".into());
+                if reason == crate::stall::REINFORCEMENTS_DISABLED {
+                    return Err(reason.into());
+                }
+                after = result.route_boundary.ok_or_else(|| reason.clone())?;
+                stop = Some(reason);
+                if result.route_boundary_includes_automatic {
+                    monsters = result.monster_turns;
+                    dots = result.dot_changes;
+                } else {
+                    monsters = vec![];
+                    dots = vec![];
+                }
+            } else {
+                after = result.partial_state;
+                monsters = result.monster_turns;
+                dots = result.dot_changes;
+            }
+            first = step(
+                current,
+                round,
+                "skill",
+                id,
+                skill_targets(
+                    before,
+                    &after,
+                    *target,
+                    &result.targets,
+                    &result.damage_changes,
+                    &result.healing,
+                    &result.effects,
+                ),
+            );
+            first["aim"] = unit_target(before, &after, *target);
+            if let Some(seeds) = result.selected_seeds {
+                first["selected_seeds"] = json!(seeds);
+            }
+        }
+        Choice::Move(_) | Choice::Pass => {
+            after = before.clone();
+            let destination = match choice {
+                Choice::Move(key) => slot(actor(before, key).ok_or("换位目标已离场")?) - 1,
+                _ => slot(current) - 1,
+            };
+            move_destination = Some(destination);
+            let kind = crate::live_decision011::move_or_pass(&mut after, game, destination)?;
+            let refused = matches!(after.context.phase, 29 | 30);
+            let mut durations = Vec::new();
+            let mut dot_changes = Vec::new();
+            let mut monster_turns = Vec::new();
+            let boundary = after.clone();
+            let pass_target = if choice == Choice::Pass {
+                let mut target = unit_target(before, &boundary, current.key);
+                if let Some(survivor) = actor(&boundary, current.key) {
+                    let stress = boundary.properties.float(&survivor.document, &format!("{}/m_Stress", survivor.path))?
+                        - before.properties.float(&current.document, &format!("{}/m_Stress", current.path))?;
+                    target["stress"] = json!(number(stress));
+                } else {
+                    target["killed"] = json!(true);
+                }
+                Some(target)
+            } else {
+                None
+            };
+            if !refused {
+                match crate::advance::to_hero_with_policy(
+                    &mut after,
+                    game,
+                    &mut durations,
+                    &mut dot_changes,
+                    &mut monster_turns,
+                    true,
+                ) {
+                    Ok(Some(reason)) => stop = Some(reason),
+                    Ok(None) => {}
+                    Err(reason) => {
+                        if !after.input_context.pending_monster_targets.is_empty() {
+                            return Err(GrowError::NeedsMonsterTarget(after.input_context.pending_monster_targets));
+                        }
+                        if reason == crate::stall::REINFORCEMENTS_DISABLED {
+                            return Err(reason.into());
+                        }
+                        after = boundary;
+                        stop = Some(reason);
+                        dot_changes.clear();
+                        monster_turns.clear();
+                    }
+                }
+            }
+            let targets = match choice {
+                Choice::Move(key) => vec![unit_target(before, &after, key)],
+                _ => pass_target.into_iter().collect(),
+            };
+            first = step(current, round, kind, kind, targets);
+            monsters = monster_turns;
+            dots = dot_changes;
+        }
+    }
+    steps.push(first);
+    let mut automatic = Vec::new();
+    for m in monsters {
+        let c = &m.results.choice;
+        if let Some(a) = actor(before, c.actor).or_else(|| actor(&after, c.actor)) {
+            let mut targets = skill_targets(
+                before, &after, c.target, &m.results.targets, &[], &m.healing, &m.effects,
+            );
+            for target in &mut targets {
+                if m.fallen.iter().any(|actor| target["guid"] == json!(actor.guid) && target["side"] == "hero") {
+                    target["killed"] = json!(true);
+                }
+            }
+            let mut step = step(
+                a,
+                m.route_order.0,
+                if c.actor.side == Side::Heroes { "auto" } else { "skill" },
+                &c.skill,
+                targets,
+            );
+            if c.skill == "kill_pill" || [actor(before, c.actor), actor(&after, c.actor)].into_iter().flatten().any(|performer| {
+                performer.definition.skills.iter().any(|skill| skill.id == c.skill && skill.tactical.boss.user_selected)
+            }) {
+                step["player_target_guid"] = json!(c.target.guid);
+                step["player_target_cursor"] = json!(m.route_order.1);
+                step["player_target_name"] = route.summary.heroes.iter().find(|hero| hero.key == c.target)
+                    .map_or(Json::Null, |hero| hero.view["name"].clone());
+            }
+            automatic.push((m.route_order.0, m.route_order.1, 1, step));
+        }
+    }
+    for d in &dots {
+        if let Some(a) = actor(before, d.actor).or_else(|| actor(&after, d.actor)) {
+            let mut target = unit_target(before, &after, d.actor);
+            target["hp"] = json!(number(d.hp_after.max(0.0) - d.hp_before));
+            target["killed"] =
+                json!(if d.actor.side == Side::Monsters { d.hp_before > 0.0 && d.hp_after <= 0.0 }
+                    else { d.hp_after < 0.0 });
+            let id = if d.hp_after > d.hp_before {
+                "restoration_tick"
+            } else {
+                "dot_tick"
+            };
+            automatic.push((
+                d.route_order.0,
+                d.route_order.1,
+                0,
+                step(a, d.route_order.0, "auto", id, vec![target]),
+            ));
+        }
+    }
+    automatic.sort_by_key(|(r, c, k, _)| (*r, *c, *k));
+    if stop.is_none() && !after.input_context.planned_monster_targets.is_empty() {
+        return Err("路线包含当前局面未触发的额外目标选择".into());
+    }
+    steps.extend(automatic.into_iter().map(|(_, _, _, s)| s));
+    let teleported = after.input_context.combat_teleported;
+    let ended = (after.context.phase == 0 || crate::farm_wave::boss_search_defeated(&after))
+        && !after.party.heroes.is_empty() && !teleported;
+    if teleported {
+        stop = Some("队伍被敌方传送，未赢得当前战斗".into());
+    } else if after.context.phase == 0 && after.party.heroes.is_empty() {
+        stop = Some("全队阵亡".into());
+    }
+    let summary = summary(&after, resolver, Some(&route.summary))?;
+    let fallen = summary.dead() > route.summary.dead();
+    let stop_on_death = fallen && after.steam_qualification.is_none();
+    if !ended
+        && stop.is_none()
+        && !stop_on_death
+        && (!(after.context.phase == 29 || after.context.phase == 30 && after.steam_qualification.is_some())
+            || after.current_actor()?.key.side != Side::Heroes)
+    {
+        return Err("下一局面不在已支持的英雄阶段".into());
+    }
+    let deathblow_checks = route.deathblow_checks + after.input_context.deathblow_checks
+        .saturating_sub(before.input_context.deathblow_checks);
+    let mut next = Route {
+        state: Arc::new(after),
+        summary,
+        stop,
+        ended: ended && !stop_on_death,
+        legs: route.legs.clone(),
+        doors: route.doors,
+        deathblow_checks,
+        afflictions: route.afflictions,
+        lasting: route.lasting,
+        reused: route.reused,
+        continued_from: route.continued_from,
+        tail: route.tail.clone(),
+        skipped_finish: route.skipped_finish,
+        loot: route.loot.clone(),
+    };
+    for h in &next.summary.heroes {
+        if let Some(old) = route.summary.heroes.iter().find(|o| o.key == h.key) {
+            next.doors += usize::from(
+                h.door && !old.door
+                    || dots
+                        .iter()
+                        .any(|d| d.actor == h.key && d.hp_before > 0.0 && d.hp_after == 0.0)
+                    || (!old.lasting.contains("visited_deaths_door")
+                        && h.lasting.contains("visited_deaths_door")),
+            );
+            next.afflictions += usize::from(h.affliction && !old.affliction);
+            next.lasting += h.lasting.difference(&old.lasting).count();
+        }
+    }
+    if stop_on_death {
+        next.stop = Some("英雄阵亡，暂停这条路线".into());
+    }
+    if !boss && !ended && next.summary.enemies == 1 && next.harm() == route.harm() {
+        let t = next.tail.get_or_insert_with(|| Tail::new(&next.summary));
+        t.observe(
+            next.summary.round,
+            next.summary.stress(),
+            next.summary.deficit(),
+        );
+    } else if !ended || next.harm() != route.harm() {
+        next.tail = None;
+    }
+    if next.ended && next.state.context.phase == 0 && settings.loot_preview && next.state.route_loot_error.is_none() {
+        next.loot = loot(&next.state).ok();
+    }
+    next.legs.push(Arc::new(Leg {
+        actor: current.key,
+        round,
+        cursor: before.context.cursor,
+        steps,
+        move_destination,
+        optional_pass: matches!(&choice, Choice::Pass)
+            && (before.steam_qualification.is_none() || !only_move_or_pass),
+        choice,
+        terminal: next
+            .ended
+            .then(|| terminal_party(&next.state))
+            .transpose()?,
+        after: Arc::clone(&next.state),
+        harm: next.harm(),
+    }));
+    Ok(next)
+}
+
+#[derive(Clone, Copy)]
+struct PruningRng(u64);
+impl PruningRng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn sample(&mut self) -> f64 {
+        ((self.next() >> 11) + 1) as f64 / ((1u64 << 53) + 1) as f64
+    }
+}
+fn rank(route: &Route) -> (Harm, i32, usize, i64, u32, usize) {
+    (
+        route.harm(),
+        route.summary.battle_loss(),
+        route.supply_count(),
+        route.summary.remaining_dot_tenths(),
+        route.summary.round,
+        route.legs.len(),
+    )
+}
+fn shape(route: &Route) -> (Option<Choice>, usize, i32, Vec<i32>) {
+    (
+        route.legs.first().map(|l| l.choice.clone()),
+        route.summary.enemies,
+        route.summary.enemy_hp / 70,
+        route.summary.health().iter().map(|v| v / 100).collect(),
+    )
+}
+fn retain(
+    mut frontier: Vec<Route>,
+    width: usize,
+    keep_leading: bool,
+    preserve_opening: bool,
+    preserve_delayed: bool,
+    boss_pressure: bool,
+    rng: &mut PruningRng,
+) -> Vec<Route> {
+    if frontier.len() <= width {
+        return frontier;
+    }
+    frontier.sort_by_cached_key(|r| {
+        (
+            r.harm(),
+            r.summary.teleport_threat,
+            r.supply_count(),
+            std::cmp::Reverse(r.state.input_context.monster_death_class_changes),
+            r.summary.enemies,
+            r.summary.enemy_hp,
+            r.summary.battle_loss(),
+            r.summary.health(),
+        )
+    });
+    let mut counts = BTreeMap::new();
+    for r in &frontier {
+        *counts.entry(shape(r)).or_insert(0usize) += 1;
+    }
+    let leading_harm = frontier[0].harm();
+    let frontier_had_teleport_threat = frontier.iter().any(|route| route.summary.teleport_threat.0 != 0);
+    let lower_half = frontier.len() / 2;
+    let mut tickets = frontier
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let weight = (1.0 + 3.0 / (1.0 + i as f64 / width as f64)) / counts[&shape(&r)] as f64;
+            (-rng.sample().ln() / weight, i, r)
+        })
+        .collect::<Vec<_>>();
+    // Keep the best enemy-reduction path moving toward victory while
+    // still taking varied openings from the remaining paths.
+    if keep_leading {
+        tickets[0].0 = f64::NEG_INFINITY;
+    }
+    if frontier_had_teleport_threat
+        && let Some((ticket, _, _)) = tickets.iter_mut()
+            .min_by_key(|(_, index, route)| (route.summary.teleport_threat, route.harm(), *index))
+    {
+        *ticket = f64::NEG_INFINITY;
+    }
+    tickets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Reserve room for paths that protect the party while doing less
+    // immediate enemy damage. Prefer a different action for each slot.
+    let mut reserved = Vec::new();
+    if preserve_delayed && width >= 8 {
+        let mut openings = BTreeSet::new();
+        let protected = tickets.iter().enumerate()
+            .filter(|(_, (ticket, _, route))| ticket.is_finite() && route.harm() == leading_harm)
+            .min_by_key(|(_, (_, index, route))| (route.summary.battle_loss(), *index))
+            .map(|(position, _)| position);
+        if let Some(position) = protected {
+            let (_, _, route) = tickets.remove(position);
+            let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
+            if let Some(leg) = diversity {
+                openings.insert((leg.actor, leg.choice.clone()));
+            }
+            reserved.push(route);
+        }
+        let mut remainder = Vec::with_capacity(tickets.len());
+        for (ticket, index, route) in tickets {
+            let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
+            if reserved.len() < width / 4 && index >= lower_half && route.harm() == leading_harm
+                && diversity.is_some_and(|leg| openings.insert((leg.actor, leg.choice.clone())))
+            {
+                reserved.push(route);
+            } else {
+                remainder.push((ticket, index, route));
+            }
+        }
+        tickets = remainder;
+    }
+    if boss_pressure {
+        // Keep some paths that press the actual Farm boss even when they
+        // leave more summoned enemies alive. The configured width still caps
+        // the combined frontier, and the normal lottery keeps its other paths.
+        let mut pressure = tickets.iter().filter(|(ticket, _, route)| {
+            ticket.is_finite() && route.harm() == leading_harm && route.summary.farm_boss_progress.is_some()
+        }).collect::<Vec<_>>();
+        if let Some(least_progress) = pressure.iter().map(|(_, _, route)| route.summary.farm_boss_progress).max() {
+            pressure.sort_by_cached_key(|(_, index, route)| {
+                (route.summary.farm_boss_progress, route.summary.battle_loss(), *index)
+            });
+            let mut openings = BTreeSet::new();
+            let favored = pressure.into_iter().take_while(|(_, _, route)| {
+                route.summary.farm_boss_progress < least_progress
+            }).filter(|(_, _, route)| {
+                openings.insert((route.legs.first().map(|leg| &leg.choice), route.legs.last().map(|leg| &leg.choice)))
+            }).take(width / 4).map(|(_, index, _)| *index).collect::<BTreeSet<_>>();
+            reserved.extend(tickets.extract_if(.., |(_, index, _)| favored.contains(index))
+                .map(|(_, _, route)| route));
+        }
+    }
+    tickets.truncate(width - reserved.len());
+    tickets.into_iter().map(|(_, _, r)| r).chain(reserved).collect()
+}
+
+fn save_partial(partial: &mut Vec<Route>, mut route: Route, reason: &str) {
+    if !route.legs.is_empty() && !route.has_pass() && route.skipped_finish.is_none() {
+        route.stop = Some(reason.into());
+        partial.push(route);
+    }
+}
+
+pub(crate) mod session;
+pub use session::{ObservedItem, ObservedMove, ObservedSkill, Session, TerminalEvidence};

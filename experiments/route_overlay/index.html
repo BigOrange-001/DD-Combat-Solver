@@ -1,0 +1,1374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DD 战斗路线</title>
+<style>
+:root{
+  --bone:#e2d7bb; --dim:#958b73; --faint:#5d5647; --gold:#d2ad5c; --gold-d:#6e5a2c;
+  --blood:#d8392f; --blood-d:#5a0f0c; --heal:#8fcf55; --amber:#e6953f; --buff:#6db6e0;
+  --ink:#0a0908; --ink2:#141210; --ink3:#1d1a16; --line:#3a342a;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:"Noto Serif SC","Source Han Serif SC","Songti SC","SimSun",serif;color:var(--bone);background:#000;font-size:14px;line-height:1.45}
+#stage{position:relative;min-height:100vh;background-size:cover;background-position:center bottom;padding:12px}
+#stage::before{content:"";position:absolute;inset:0;background:rgba(0,0,0,.35)}
+.panel{position:relative;max-width:760px;margin:0 auto;background:rgba(10,9,8,var(--alpha,.88));border:1px solid var(--line);
+  box-shadow:0 0 0 3px #0a0908,0 0 0 4px #4b4335,0 12px 40px #000}
+.panel::before{content:"";position:absolute;left:0;right:0;top:0;height:46px;background:linear-gradient(#3a0806,transparent);opacity:.7;pointer-events:none}
+.in{position:relative;padding:9px 13px 8px}
+button{font:inherit;font-size:13px;color:var(--bone);background:linear-gradient(#2a251e,#14120f);border:1px solid #4b4335;padding:3px 11px;cursor:pointer;letter-spacing:1px;white-space:nowrap}
+button:hover{border-color:var(--gold);color:#fff3d6}
+button:disabled{opacity:.45;cursor:default}
+button.primary{border-color:var(--gold-d);color:var(--gold)}
+button.stop{border-color:var(--blood);color:#ffb3aa;background:linear-gradient(#3a0d0a,#1a0705)}
+.dim{color:var(--dim)} .red{color:var(--blood)} .gold{color:var(--gold)} .green{color:var(--heal)} .amber{color:var(--amber)}
+.sp{flex:1}
+.row{display:flex;align-items:center;gap:8px}
+.hdr{display:flex;align-items:center;gap:8px;min-height:28px}
+.title{font-size:16px;letter-spacing:2px;color:var(--gold);white-space:nowrap}
+.hud-grip{display:none}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;letter-spacing:1px;padding:1px 8px;border:1px solid var(--line);white-space:nowrap;color:var(--dim);background:#0f0d0b}
+.chip:empty{display:none}
+.chip.ok{color:var(--heal);border-color:#3c5a25}
+.chip.busy{color:var(--gold);border-color:var(--gold-d)}
+.chip.warn{color:var(--amber);border-color:#6b3f17}
+.chip.bad{color:#ff8f86;border-color:var(--blood-d)}
+.chip i{font-style:normal}
+.picker{display:inline-flex;align-items:stretch;border:1px solid var(--gold-d)}
+.picker[hidden],.picker [hidden]{display:none}
+.picker button{border:0;padding:1px 7px;background:#1a160f;color:var(--gold)}
+.picker .nm{font-size:13px;letter-spacing:2px;color:#0a0908;background:var(--gold);padding:2px 9px;white-space:nowrap}
+.picker .nm.partial{background:var(--amber)}
+.picker .nm.risk{background:var(--blood);color:#fff}
+.picker small{font-size:11px;color:var(--dim);padding:2px 4px;align-self:center}
+.next{display:flex;align-items:center;gap:10px;margin-top:7px;padding:5px 10px;background:linear-gradient(90deg,#2d2414,var(--ink2) 70%);border:1px solid var(--gold-d);box-shadow:inset 3px 0 0 var(--gold)}
+.next .art{display:flex;flex:none}
+.next .art img{width:40px;height:40px;border:1px solid var(--gold);background:#000}
+.next .art img+img{margin-left:-5px}
+.next .what{flex:1;min-width:0}
+.next .who{font-size:12px;color:var(--dim);letter-spacing:1px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.next .big{font-size:18px;letter-spacing:1px;line-height:1.3}
+.next .big .arrow{color:var(--gold);padding:0 5px}
+.pill{font-size:11px;letter-spacing:1px;padding:0 6px;border:1px solid;white-space:nowrap}
+.pill.go{color:var(--gold);border-color:var(--gold-d);background:#211a0e}
+.pill.swap{color:var(--amber);border-color:#6b3f17}
+.pill.free{color:var(--buff);border-color:#2d5168}
+.next .out{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;align-content:center;gap:4px;max-width:230px}
+.badge{font-size:13px;padding:0 7px;border:1px solid;white-space:nowrap;letter-spacing:1px}
+.badge.kill{color:#fff;background:#7d1610;border-color:var(--blood)}
+.badge.crit{color:#1a1206;background:var(--gold);border-color:var(--gold)}
+.badge.hurt{color:#ff9d93;border-color:var(--blood-d)}
+.badge.heal{color:var(--heal);border-color:#3c5a25}
+.badge.miss{color:var(--dim);border-color:var(--line)}
+.badge.note{color:var(--bone);border-color:var(--line);white-space:normal;font-size:12px}
+.next.empty{box-shadow:none;border-color:var(--line);background:var(--ink2);color:var(--dim);justify-content:center;min-height:58px}
+.line{display:grid;grid-template-columns:repeat(4,1fr) 14px repeat(4,1fr);grid-template-rows:auto auto;column-gap:4px;row-gap:2px;margin-top:7px}
+.cell{position:relative;min-width:0;height:44px;padding:3px 3px 0;background:#0f0d0b;border:1px solid #29241d;display:flex;flex-direction:column;align-items:center;overflow:hidden}
+.cell.hero img{width:30px;height:30px;object-fit:cover;border:1px solid #3a342a}
+.cell .nm{font-size:11px;line-height:1.15;text-align:center;color:#c9a8a2;height:26px;overflow:hidden;word-break:break-all}
+.cell .hp{position:absolute;left:3px;right:3px;bottom:3px;height:4px;background:#1a0403}
+.cell .hp i{position:absolute;left:0;top:0;bottom:0;background:var(--blood)}
+.cell .st{position:absolute;right:2px;top:1px;font-size:10px;color:var(--amber);text-shadow:0 0 2px #000}
+.cell .st.red{color:var(--blood)}
+.cell .st.green{color:var(--heal)}
+.cell.empty{background:transparent;border-style:dashed;border-color:#1f1b16}
+.cell.corpse .nm{color:var(--faint)}
+.cell.dd{border-color:#7d1610}
+.cell.actor{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold),0 0 8px #6e5a2c inset}
+.cell.tgt{border-color:var(--blood);box-shadow:0 0 0 1px var(--blood),0 0 10px #5a0f0c inset}
+.cell.tgt.ally{border-color:var(--heal);box-shadow:0 0 0 1px var(--heal),0 0 10px #2a4417 inset}
+.cell.tgt.aim{box-shadow:0 0 0 2px #ffffff30,0 0 0 1px var(--blood),0 0 12px #8a1a12 inset}
+.cell.dest{border-style:dashed;border-color:var(--gold)}
+.cell .tag{position:absolute;left:0;right:0;top:0;font-size:10px;text-align:center;color:#0a0908;background:var(--gold);line-height:13px}
+.mid{grid-row:1/3;display:flex;align-items:center;justify-content:center;color:var(--gold-d);font-size:12px}
+.fx{font-size:11px;line-height:1.2;text-align:center;min-height:14px;white-space:nowrap}
+.after{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;min-width:0}
+.after .lbl{color:var(--dim);letter-spacing:1px;flex:none}
+.after .evs{display:flex;gap:5px;min-width:0;overflow:hidden;flex:1}
+.ev{white-space:nowrap;padding:0 6px;border-left:2px solid var(--blood-d);background:#120f0c;color:#c7bba0}
+.ev.auto{border-left-color:var(--faint)}
+.ev b{font-weight:normal;color:#d19a93}
+.after .then{flex:none;color:var(--gold)}
+.tots{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;font-size:12px}
+.t{padding:0 6px;border:1px solid var(--line);white-space:nowrap;color:var(--bone)}
+.t.good{color:var(--heal);border-color:#2f4620}
+.t.bad{color:#ffb3aa;border-color:var(--blood-d);background:#2a0907}
+.t.warn{color:var(--amber);border-color:#6b3f17}
+.hp-icon{display:inline-block;margin-right:.25em;color:#df726a;font:normal 1em/1 "Segoe UI Symbol",sans-serif}
+.loot{display:flex;gap:3px;align-items:center}
+.slot{width:20px;height:40px;background:#000;border:1px solid var(--line);position:relative;flex:none}
+.slot img{display:block;width:100%;height:100%;object-fit:contain}
+.slot .item-name{display:none;max-height:36px;overflow:hidden;padding:1px;color:var(--gold);font-size:9px;text-align:center;overflow-wrap:anywhere}
+.slot.icon-unavailable img{display:none}
+.slot.icon-unavailable .item-name{display:block}
+.slot em{position:absolute;right:1px;bottom:0;font-style:normal;font-size:10px;color:#fff;text-shadow:0 0 3px #000,0 0 3px #000}
+.banner{display:flex;gap:8px;align-items:flex-start;margin-top:7px;padding:4px 9px;font-size:12px;border:1px solid;line-height:1.4}
+.banner b{font-weight:normal;letter-spacing:1px;flex:none}
+.banner.bad{color:#ffb3aa;border-color:var(--blood-d);background:#200806}
+.banner.warn{color:#f1c08d;border-color:#6b3f17;background:#1e1207}
+.banner.ok{color:#b9dd98;border-color:#2f4620;background:#0e150a}
+.banner.info{color:var(--bone);border-color:var(--line);background:#12100d}
+.prog{margin-top:8px;padding:8px 10px;border:1px solid var(--gold-d);background:var(--ink2)}
+.prog .bar{height:5px;background:#1f1a12;margin-top:6px;position:relative;overflow:hidden}
+.prog .bar i{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,var(--gold-d),var(--gold))}
+.tabs{display:flex;gap:2px;margin-top:7px;border-bottom:1px solid var(--gold-d)}
+.tabs button{border:1px solid transparent;border-bottom:0;background:transparent;color:var(--dim);padding:3px 13px;letter-spacing:2px}
+.tabs button.on{color:var(--gold);border-color:var(--gold-d);background:linear-gradient(#2b2314,var(--ink2))}
+.pane{max-height:var(--pane-h,212px);overflow:auto;padding:6px 2px 0;scrollbar-width:thin;scrollbar-color:#4b4335 transparent}
+.pane[hidden]{display:none}
+.rt{display:flex;gap:10px;align-items:center;min-height:38px;padding:2px 9px;line-height:1.2;margin-bottom:3px;background:linear-gradient(90deg,var(--ink3),var(--ink2));border:1px solid #2c2821;cursor:pointer}
+.rt:hover{border-color:var(--gold-d)}
+.rt.on{border-color:var(--gold);background:linear-gradient(90deg,#2b2314,var(--ink2));box-shadow:inset 3px 0 0 var(--gold)}
+.rt .nm{flex:none;width:128px;font-size:14px;letter-spacing:2px;display:flex;align-items:baseline;gap:6px;white-space:nowrap}
+.rt .nm small{font-size:11px;letter-spacing:0}
+.rt .tots{margin:0;flex:0 1 auto;min-width:0}
+.rt .delta{flex:1 1 0;min-width:0;font-size:11px;color:var(--dim);line-height:1.3;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.tots .slot{width:24px;height:46px}
+.rt.with-loot{flex-wrap:wrap;gap:6px 12px;padding:7px 11px;margin-bottom:5px}
+.rt.with-loot .loot{flex:1 0 100%;flex-wrap:wrap;gap:5px;padding-top:5px;border-top:1px solid var(--line)}
+.rt .slot{width:32px;height:56px}
+.rt .slot em{font-size:14px}
+.rt .slot .item-name{font-size:11px;max-height:50px}
+.slot em{font-size:11px}
+.rt .loot{flex:none}
+.why{margin:5px 2px 0;font-size:12px;color:var(--dim);line-height:1.4;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.why[hidden]{display:none}
+.round{display:flex;gap:8px;align-items:flex-start;padding:3px 7px;margin-bottom:3px;background:rgba(20,18,16,.9);border:1px solid #2c2821}
+.round .no{width:54px;flex:none;letter-spacing:1px;white-space:nowrap;padding-top:2px;color:var(--dim);font-size:12px}
+.round.cur .no{color:var(--gold)}
+.acts{display:flex;flex-wrap:wrap;gap:3px;flex:1;min-width:0}
+.act{display:flex;align-items:center;gap:4px;padding:0 6px 0 0;line-height:20px;background:#0d0c0a;border:1px solid #2c2821;white-space:nowrap;font-size:12px}
+.act img{width:20px;height:20px;border:1px solid #4b4335}
+.act.foe{padding-left:7px;border-left:3px solid var(--blood-d);color:var(--dim)}
+.act.foe .who{color:#c9958e}
+.act.free{border-style:dashed;border-color:var(--gold-d)}
+.act.auto{color:var(--dim);padding-left:7px}
+.act.past{opacity:.38}
+.act.now{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold)}
+.act .res{font-size:11px}
+.round .tot{flex:none;width:92px;text-align:right;font-size:11px;padding-top:1px;line-height:1.3}
+.round.stop{border-color:var(--blood-d)}
+.party{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.hero{padding:5px 6px;background:rgba(20,18,16,.9);border:1px solid #2c2821;min-width:0}
+.hero .hd{display:flex;gap:6px;align-items:center;min-width:0}
+.hero img.pt{width:34px;height:34px;border:1px solid #4b4335;flex:none}
+.hero .nm{letter-spacing:1px;font-size:13px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hero .pn{font-size:11px;color:var(--dim);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hero.dead{opacity:.6}
+.hpbar{height:6px;background:#1a0403;border:1px solid #3a0806;position:relative;margin-top:3px}
+.hpbar i{position:absolute;left:0;top:0;bottom:0}
+.hpbar .was{background:var(--blood-d)} .hpbar .now{background:var(--blood)}
+.pips{display:flex;gap:1px;margin-top:4px}
+.pips img{width:8px;height:9px}
+.pips img.new{filter:drop-shadow(0 0 2px #fff)}
+.trays{display:flex;gap:3px;align-items:center;flex-wrap:wrap;margin-top:2px;font-size:11px}
+.trays:empty{display:none}
+.trays img{width:14px;height:14px}
+.num{font-size:11px;color:var(--dim);display:flex;justify-content:space-between;margin-top:1px}
+.set{display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center}
+.set label,.set .grp{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px}
+.set label[hidden]{display:none}
+.round-limit{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:6px 0;color:var(--dim);font-size:12px}
+.round-limit[hidden]{display:none}
+.round-limit label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.round-limit input{width:clamp(92px,22vw,210px)}
+.round-limit output{min-width:4em}
+input[type=range]{accent-color:#c9a455;width:110px} input[type=checkbox]{accent-color:#c9a455}
+.set fieldset{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0;padding:3px 8px 5px;border:1px solid #655744;color:var(--bone)}
+.set fieldset[hidden]{display:none}
+.set legend{color:var(--gold);font-size:12px}
+#supply-policy{display:grid;grid-template-columns:1fr 1fr;gap:5px 14px}
+.supply-policy-row{display:flex;align-items:center;gap:8px;font-size:13px;min-width:0}
+.supply-policy-row .supply-name{min-width:8.6em;display:flex;align-items:center;gap:5px}
+.supply-policy-row .supply-name img{width:20px;height:20px}
+.supply-policy-row input{width:4.5em}
+.supply-policy-row select,.supply-policy-row input{color:inherit;background:#211e19;border:1px solid #655744;padding:2px 5px;font:inherit;font-size:12px}
+.foot{display:flex;gap:8px;align-items:center;margin-top:5px;font-size:11px;color:var(--dim);min-height:15px}
+#strip{max-width:620px;margin:0 0 0 auto}
+#strip .in{padding:9px 12px 10px}
+#strip .next .big{font-size:17px}
+#strip,#full,#badge,#mini{display:none}
+#badge,#mini{width:max-content;max-width:600px;margin:0 0 0 auto}
+#badge .in,#mini .in{padding:6px 10px}
+#badge .hdr,#mini .hdr{min-height:26px;gap:7px}
+.m-controls{display:flex;align-items:center;gap:6px;margin-top:4px}
+.m-controls:not(:has(button:not([hidden]),label:not([hidden]))){display:none}
+.stall-choice,.loot-choice{white-space:nowrap;font-size:12px;color:var(--dim);cursor:pointer}
+.stall-choice input,.loot-choice input{vertical-align:middle;margin:0 3px 0 0}
+#badge::before,#mini::before{height:30px}
+.badge-open{display:flex;align-items:center;gap:8px;border:0;background:transparent;padding:0 2px;font-size:12px;letter-spacing:1px}
+.badge-open .title{font-size:14px}
+.badge-open:hover{color:inherit}
+.badge-open:hover .title{color:#fff3d6}
+.mrow{display:flex;align-items:center;gap:6px;min-width:0;max-width:380px;overflow:hidden;white-space:nowrap;font-size:14px}
+.mrow img{width:24px;height:24px;border:1px solid var(--gold-d);flex:none}
+.mrow .tx{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.mrow .arrow{color:var(--gold);padding:0 3px}
+.mrow .badge{font-size:12px;flex:none}
+.mrow .flag{flex:none;font-size:12px}
+.chip .tally{color:var(--heal)} .chip .tally.bad{color:#ff8f86}
+.seg{display:inline-flex;border:1px solid var(--gold-d)}
+.seg button{border:0;padding:2px 10px;background:#14120f;color:var(--dim)}
+.seg button.on{background:var(--gold);color:#0a0908}
+body.fresh .panel{border-color:var(--gold);box-shadow:0 0 0 3px #0a0908,0 0 0 4px var(--gold),0 0 16px #d2ad5c99,0 12px 40px #000}
+img.broken{visibility:hidden}
+html.in-game body{background:transparent}
+html.in-game #stage{background-image:none!important;min-height:0;padding:12px}
+html.in-game #stage::before{display:none}
+html.in-game .panel{background:rgb(10,9,8);opacity:var(--alpha,.88)}
+html.in-game #strip,html.in-game #badge,html.in-game #mini{margin-left:0;margin-right:auto}
+html.in-game #strip{max-width:none}
+html.in-game #badge .hud-grip,html.in-game #mini .hud-grip{top:8px}
+html.in-game #full{margin-left:0;max-width:none}
+html.in-game{scrollbar-width:none}
+html.in-game .hdr{padding-left:22px}
+html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:18px;height:22px;z-index:2;
+  border:1px solid #4b4335;border-radius:2px;color:var(--gold);background:#211a13;text-align:center;
+  font:16px/20px sans-serif;cursor:move;user-select:none}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="panel" id="badge">
+    <div class="in">
+      <div class="hdr">
+        <span class="hud-grip" aria-label="拖动面板">⠿</span>
+        <button class="badge-open" id="badge-open" aria-label="打开求解器面板"><span class="title">求解器</span><span class="dim" id="badge-text">待命</span></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="mini">
+    <div class="in">
+      <div class="hdr">
+        <span class="hud-grip" aria-label="拖动面板">⠿</span>
+        <span class="chip" id="m-chip"></span>
+        <span class="mrow" id="m-body"></span>
+        <span class="picker" id="m-picker" hidden>
+          <button data-step="-1" aria-label="上一条路线">‹</button><span class="nm"></span><small></small>
+          <button data-step="1" aria-label="下一条路线">›</button>
+        </span>
+        <button class="rest" hidden>待命</button>
+        <button id="m-exp" aria-label="展开小窗">展开</button>
+      </div>
+      <div class="m-controls">
+        <button id="auto-route-mini" hidden>自动执行</button>
+        <button id="recalculate-mini" hidden>重算</button>
+        <label class="stall-choice" hidden><input data-stall-rule type="checkbox">本场刷增援</label>
+        <label class="loot-choice" hidden><input data-prefer-blood type="checkbox">优先血酿</label>
+        <small class="red" id="m-control-error" role="status" hidden></small>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="strip">
+    <div class="in">
+      <div class="hdr">
+        <span class="hud-grip" aria-label="拖动面板">⠿</span>
+        <span class="picker" id="s-picker" hidden>
+          <button data-step="-1" aria-label="上一条路线">‹</button><span class="nm"></span><small></small>
+          <button data-step="1" aria-label="下一条路线">›</button>
+        </span>
+        <span class="chip" id="s-chip"></span>
+        <span class="sp"></span>
+        <button id="auto-route-compact" hidden>自动执行</button>
+        <button id="recalculate-compact" hidden>重算</button>
+        <label class="loot-choice" hidden><input data-prefer-blood type="checkbox">优先血酿</label>
+        <label class="stall-choice" hidden><input data-stall-rule type="checkbox">本场刷增援</label>
+        <button class="rest" hidden>待命</button>
+        <button id="s-mini" aria-label="收成一行">一行</button>
+        <button id="exp">展开</button>
+      </div>
+      <div id="s-body"></div>
+      <div class="round-limit" hidden>
+        <label>剩余回合上限 <input type="range" min="0" max="20" step="1" value="20" aria-label="剩余回合上限，含当前回合"></label>
+        <output class="gold">不限</output><button type="button" disabled>取消上限</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="full">
+    <div class="in">
+      <div class="hdr">
+        <span class="hud-grip" aria-label="拖动面板">⠿</span>
+        <span class="title">战斗求解器</span>
+        <span class="picker" id="f-picker" hidden>
+          <button data-step="-1" aria-label="上一条路线">‹</button><span class="nm"></span><small></small>
+          <button data-step="1" aria-label="下一条路线">›</button>
+        </span>
+        <span class="chip" id="f-chip"></span>
+        <span class="sp"></span>
+        <button id="auto-route" hidden>自动执行</button>
+        <button id="recalculate" hidden>重新计算</button>
+        <label class="stall-choice" hidden><input data-stall-rule type="checkbox">本场刷增援</label>
+        <button class="rest" hidden>待命</button>
+        <button id="col">收起</button>
+      </div>
+      <div id="f-body"></div>
+      <div class="round-limit" hidden>
+        <label>剩余回合上限 <input type="range" min="0" max="20" step="1" value="20" aria-label="剩余回合上限，含当前回合"></label>
+        <output class="gold">不限</output><button type="button" disabled>取消上限</button>
+      </div>
+      <div class="tabs" id="tabs">
+        <button data-tab="routes">路线</button>
+        <button data-tab="timeline">时间线</button>
+        <button data-tab="party">队伍</button>
+        <button data-tab="supplies">补给</button>
+        <button data-tab="settings">设置</button>
+      </div>
+      <div class="pane" id="pane-routes"><div id="list"></div><div class="why" id="why" hidden></div></div>
+      <div class="pane" id="pane-timeline" hidden><div id="rounds"></div></div>
+      <div class="pane" id="pane-party" hidden><div class="dim" id="party-title" style="font-size:12px;margin-bottom:5px"></div><div class="party" id="party"></div></div>
+      <div class="pane" id="pane-supplies" hidden>
+        <div id="supply-policy"></div>
+        <p class="dim" style="font-size:12px;margin:6px 0 0">Boss 战与危险局面会搜索圣水、狗狗饼干、绷带和解毒剂。路线优先避免减员和长期损伤，同等战损时少用补给。</p>
+      </div>
+      <div class="pane" id="pane-settings" hidden>
+        <div class="set">
+          <label><input type="checkbox" id="loot" checked> 战利品预览</label>
+          <label id="default-reinforcements-setting" hidden><input type="checkbox" id="default-reinforcements" checked> 默认刷增援</label>
+          <label id="courtyard-loot-setting" hidden><input type="checkbox" id="courtyard-loot" checked> 猩红庭院收尾加搜专属饰品</label>
+          <label>最多显示路线 <input type="range" id="cnt" min="1" max="10" step="1" value="3"><span id="cntv" class="gold">3</span></label>
+          <span class="grp">搜索宽度 <span class="seg" id="depth" role="group" aria-label="搜索宽度">
+            <button data-w="1">快 1×</button><button data-w="2">标准 2×</button><button data-w="8">深 8×</button></span>
+            <span id="depth-other"></span></span>
+          <details>
+            <summary>高级设置</summary>
+            <label>自定义搜索宽度 <input type="range" id="search-width" min="1" max="40" step="1" value="1">
+              <output id="width-value" for="search-width" class="gold">1 倍</output></label>
+          </details>
+          <label>搜索耗时上限 <input type="range" id="search-seconds" min="30" max="300" step="1" value="60">
+            <output id="search-time" for="search-seconds" class="gold">1 分钟</output></label>
+          <label><input type="checkbox" id="farm-segmented-search" checked> 农庄分段搜索</label>
+          <fieldset id="combat-speed-setting" hidden><legend>战斗倍速（仅自动执行）</legend>
+            <label><input type="checkbox" id="combat-speed-enabled"> 自定义</label>
+            <label><input type="range" id="combat-speed" aria-label="战斗倍速" min="1" max="20" step="1" value="2" disabled>
+              <output id="combat-speed-value" for="combat-speed" class="gold">跟随游戏</output></label>
+          </fieldset>
+          <label><input data-prefer-blood type="checkbox" id="prefer-blood"> 优先血酿</label>
+          <fieldset id="heirloom-priority"><legend>优先祖产</legend>
+            <label><input type="checkbox" value="portrait">画像</label>
+            <label><input type="checkbox" value="crest">纹章</label>
+            <label><input type="checkbox" value="bust">半身像</label>
+            <label><input type="checkbox" value="deed">地契</label>
+          </fieldset>
+          <label>透明度 <input type="range" id="alpha" min="40" max="100" step="2" value="88"></label>
+          <label><input type="checkbox" id="chime" checked> 算完提示音</label>
+        </div>
+      </div>
+      <div class="foot"><span id="meta" class="gold" style="white-space:nowrap"></span><span id="msg"></span></div>
+    </div>
+  </div>
+</div>
+
+<script src="combat-names.js"></script>
+<script>
+const IN_GAME=new URLSearchParams(location.search).get('hud')==='1';
+if(IN_GAME){
+  document.documentElement.classList.add('in-game');
+  document.getElementById('combat-speed-setting').hidden=false;
+  window.hudRevision=0;
+  let scheduled=false;
+  const changed=()=>{
+    ++window.hudRevision;
+    if(scheduled)return;
+    scheduled=true;
+    requestAnimationFrame(()=>{
+      scheduled=false;
+      fetch('painted',{method:'POST'}).catch(()=>{});
+    });
+  };
+  new MutationObserver(changed).observe(document,{childList:true,subtree:true,attributes:true,characterData:true});
+  document.addEventListener('scroll',changed,true);
+  document.addEventListener('load',changed,true);
+  addEventListener('resize',changed);
+  document.fonts.ready.then(changed);
+}
+const $=i=>document.getElementById(i);
+const G=new URL("game/", location.href).pathname;
+const NTH=['one','two','three','four','five','six','seven'];
+// 名称表缺少职业目录时的兜底顺序（与职业定义一致）。
+const SKILL_ICONS={
+  crusader:['smite','zealous_accusation','stunning_blow','bulwark_of_faith','battle_heal','holy_lance','inspiring_cry'],
+  highwayman:['wicked_slice','pistol_shot','point_blank_shot','grape_shot_blast','take_aim','duelist_advance','opened_vein'],
+  arbalest:['sniper_shot','suppressing_fire','sniper_mark','bola','blindfire','battlefield_bandage','flare'],
+  occultist:['bloodlet','abyssal_artillery','weakening_curse','wyrd_reconstruction','disruptive_curse','hands_from_abyss','daemons_pull']};
+const combatNames=globalThis.DD_COMBAT_NAMES||{};
+const label=(table,id)=>table&&Object.hasOwn(table,id)?table[id]:undefined;
+const heroSkillName=(hero,id)=>label(combatNames.heroSkills,`${hero}_${id}`);
+const monsterSkillName=id=>label(combatNames.monsterSkills,id);
+const NAME={bandage:'绷带',antivenom:'解毒剂',laudanum:'鸦片酊',holy_water:'圣水',medicinal_herbs:'草药',
+  torch:'火把',shovel:'铁铲',skeleton_key:'万能钥匙',dog_treats:'狗狗饼干',firewood:'木柴',rope:'绳索',snake_scale:'护体之鳞',
+  crest:'纹章',bust:'雕像',deed:'地契',portrait:'画像',citrine:'黄水晶',emerald:'绿宝石',jade:'翡翠',
+  onyx:'玛瑙',ruby:'红宝石',sapphire:'蓝宝石',gold:'金币',antiqrelicsmall:'小古董',antiqrelic:'稀有古董',bleed_tick:'流血',blight_tick:'中毒',act_out:'失控',
+  dot_tick:'持续伤害',restoration_tick:'持续回复',move:'换位',pass:'跳过'};
+const LOOT_KINDS={gold:'金币',provision:'食物',gem:'宝石',heirloom:'传家宝',supply:'补给',trinket:'饰品',estate:'物品'};
+const STATUS={bleed:['bleed','流血'],blight:['poison','中毒'],burn:['debuff','燃烧'],stun:['stun','眩晕'],horror:['dot_stress','恐惧'],mark:['tag','标记'],buff:['buff','增益'],debuff:['debuff','减益'],guard:['guard','守护'],riposte:['riposte','反击'],stealth:['stealth','潜行']};
+const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const safeId=value=>encodeURIComponent(String(value??'')).replace(/'/g,'%27');
+const safePath=value=>String(value??'').split('/').map(safeId).join('/');
+const nm=id=>esc(NAME[id]||id);
+const stName=s=>{
+  const localized=label(combatNames.duelistEffects,String(s).toLowerCase().replace(/\s*[1-5]$/,''));
+  return esc(localized||label(STATUS,s)?.[1]||s);
+};
+const CN='一二三四五六七八九十';
+const HP_ICON='<span class="hp-icon" aria-hidden="true">&#9829;</span>';
+const signed=v=>v?(v>0?'+':'−')+Math.abs(v):'0';
+
+// 美术资源：职业目录与技能顺序来自名称表（含单机 DLC 职业）。
+const heroArt=c=>label(combatNames.heroArt,c);
+const heroDir=c=>safePath(heroArt(c)?.dir||`heroes/${c}`);
+const pt=c=>G+`${heroDir(c)}/${safeId(c)}_A/${safeId(c)}_portrait_roster.png`;
+const skIcon=(c,s)=>{
+  const order=heroArt(c)?.skills||label(SKILL_ICONS,c)||[];
+  const i=order.indexOf(s);
+  return i<0||i>=NTH.length?'':G+`${heroDir(c)}/${safeId(c)}.ability.${NTH[i]}.png`;
+};
+const supIcon=i=>lootIcon({kind:i==='snake_scale'?'estate':'supply',item:i});
+const tray=t=>G+`overlays/tray_${t}.png`;
+function lootIcon(l){
+  if(l.kind==='journal_page')return G+'panels/icons_equip/journal_page/inv_journal_page.png';
+  if(l.kind=='gold')return G+`panels/icons_equip/gold/inv_gold+_${l.amount>=1750?3:l.amount>=1000?2:l.amount>=500?1:0}.png`;
+  if(l.kind=='provision')return G+'panels/icons_equip/provision/inv_provision+_1.png';
+  const art=label(combatNames.itemArt,`${l.kind}+${l.item??''}`);
+  if(art)return G+safePath(art);
+  return G+`panels/icons_equip/${safeId(l.kind)}/inv_${safeId(l.kind)}+${safeId(l.item)}.png`;}
+const lootName=l=>l.kind==='journal_page'?'日记页':l.kind==='provision'?LOOT_KINDS.provision:
+  label(NAME,l.item)||label(combatNames.items,`${l.kind}${l.item??''}`)||l.item||label(LOOT_KINDS,l.kind)||'物品';
+const lootAmount=l=>l.kind==='gold'?`金币 ${l.amount}`:lootName(l)+(l.amount>1?` ×${l.amount}`:'');
+function lootSlot(l){
+  const recovered=l.recovered_amount||0;
+  const note=recovered?(recovered===l.amount?'（原有物品）':`（含原有物品 ×${recovered}）`):'';
+  const description=esc(lootAmount(l)+note);
+  const count=l.kind==='gold'||l.amount>1?esc(l.amount):'';
+  return `<span class="slot" role="img" aria-label="${description}" title="${description}"><img src="${esc(lootIcon(l))}" alt=""><span class="item-name" aria-hidden="true">${esc(lootName(l)+note)}</span><em aria-hidden="true">${count}</em></span>`;
+}
+document.addEventListener('error',event=>{
+  const img=event.target;
+  if(img.tagName!=='IMG')return;
+  const slot=img.closest('.slot');
+  if(slot)slot.classList.add('icon-unavailable');else img.classList.add('broken');
+},true);
+if(!IN_GAME)$('stage').style.backgroundImage=`url("${G}dungeons/crypts/crypts.room_wall.altar.png")`;
+
+const unitName=(side,u)=>esc(label(combatNames.heroes,u)||label(combatNames.monsters,u)||(side==='hero'?'英雄':'怪物'));
+const heroOf=guid=>plan?.party?.find(h=>h.guid===guid);
+const actorName=s=>s.side==='hero'?(esc(heroOf(s.actor_guid)?.name)||unitName('hero',s.actor)):unitName(s.side,s.actor);
+const skillName=s=>esc(s.side==='hero'?heroSkillName(s.actor,s.id)||monsterSkillName(s.id):monsterSkillName(s.id)||heroSkillName(s.actor,s.id))||'技能名称未收录';
+const bigNumber=n=>n>=1e8?(n/1e8).toFixed(1)+' 亿':n>=1e4?(n/1e4).toFixed(n>=1e5?0:1)+' 万':String(n??0);
+
+function routeName(r,lootOn){
+  if(lootOn&&r.tags.includes('jackpot'))return '大奖';
+  if(r.coverage==='partial')return '部分路线';
+  if(lootOn&&r.tags.includes('loot_priority'))return '战利品首选';
+  if(r.rank==1)return '最稳';
+  if(r.tags.includes('faster'))return '更早收尾';
+  if(lootOn&&r.tags.includes('loot_tradeoff'))return '掉落取舍';
+  return '备选 '+(CN[r.rank-1]||r.rank);}
+// 一个目标的结果文字和颜色
+function resOf(t){
+  const bits=[];let cls='';
+  if(t.result=='miss'||t.result=='dodge'){bits.push(t.result=='miss'?'未命中':'闪避');cls='dim'}
+  if(t.result=='resist'){bits.push('抵抗');cls='dim'}
+  if(t.result=='crit'){bits.push('暴击');cls='gold'}
+  if(t.hp){if(t.hp>0){bits.push(HP_ICON+'治疗 '+t.hp);cls='green'}else if(t.side=='hero'){bits.push(HP_ICON+'−'+(-t.hp));cls='red'}else bits.push(String(-t.hp))}
+  if(t.stress){bits.push('压力 '+signed(t.stress));cls=t.stress>0?'red':'green'}
+  (t.applied||[]).forEach(s=>bits.push(stName(s)));
+  (t.removed||[]).forEach(s=>{bits.push('解除'+stName(s));cls='green'});
+  if(t.deaths_door){bits.push('进入死门');cls='red'}
+  if(t.killed){bits.push(t.side=='enemy'?'击杀':'死亡');cls=t.side=='enemy'?'green':'red'}
+  return [bits.join(' · '),cls];}
+// 战阵图和“接下来”用的极短结果
+function fxOf(t){
+  const bits=[];let cls='dim';
+  if(t.result=='miss'||t.result=='dodge')bits.push(t.result=='miss'?'未中':'闪避');
+  if(t.result=='resist')bits.push('抵抗');
+  if(t.hp>0){bits.push('+'+t.hp);cls='green'}
+  else if(t.hp<0){bits.push((t.result=='crit'?'暴':'')+'−'+(-t.hp));cls='red'}
+  else if(t.result=='crit')bits.push('暴击');
+  if(t.stress)bits.push('压'+signed(t.stress));
+  if(t.deaths_door){bits.push('死门');cls='red'}
+  if(t.killed){bits.push(t.side=='enemy'?'击杀':'阵亡');cls=t.side=='enemy'?'gold':'red'}
+  if(!bits.length&&(t.applied||[]).length){bits.push(stName(t.applied[0]));cls='amber'}
+  return [bits.join(' '),cls];}
+function stepText(s){
+  if(s.kind=='item')return '使用'+nm(s.id);
+  if(s.kind=='pass')return s.confirm_dispatch?'跳过回合（届时确认可用）':'跳过回合';
+  if(s.kind=='move')return '移动至 '+(s.targets[0]?.slot??'?')+' 号位';
+  if(s.kind=='auto')return esc(label(NAME,s.id)||'战斗效果');
+  const ts=(s.aim?[s.aim]:s.targets).map(t=>(t.slot? t.slot+' 号位 ':'')+unitName(t.side,t.unit));
+  const targets=ts.length>2?ts[0]+' 等 '+ts.length+' 个':ts.join('、');
+  return skillName(s)+(targets?' → '+targets:'');}
+function stepRes(s){
+  const rs=s.targets.map(resOf),txt=[...new Set(rs.map(r=>r[0]).filter(Boolean))].join(' / ');
+  return [txt,(rs.find(r=>r[1])||['',''])[1]];}
+const stepIcon=s=>s.kind=='item'?supIcon(s.id):s.kind=='skill'&&s.side=='hero'?skIcon(s.actor,s.id):'';
+
+// 当前英雄这一手，以及到下一次英雄决策之前会发生的事
+function legOf(r){
+  const turn=plan.live_turn;
+  let from=0,until=r.steps.length;
+  if(turn){
+    const leg=r.decision_steps?.findIndex(d=>d.round===turn.round&&d.cursor===turn.cursor&&d.actor_guid===turn.actor_guid);
+    if(leg==null||leg<0)return null;
+    from=r.decision_steps[leg].step;until=r.decision_steps[leg+1]?.step??r.steps.length;
+  }
+  const out=[];let main=-1;
+  for(let i=from;i<until;i++){
+    const s=r.steps[i];
+    if(s.side!='hero'||s.kind=='auto'){if(out.length)break;continue}
+    out.push(turn&&s.kind==='skill'?{...s,keep_selected:s.id===turn.selected_skill}:s);main=i;
+    if(!s.free)break;
+  }
+  if(!out.length)return null;
+  let next=main+1;
+  while(next<r.steps.length&&!(r.steps[next].side=='hero'&&r.steps[next].kind!='auto'))next++;
+  return {steps:out,from,main,after:r.steps.slice(main+1,next),nextHero:r.steps[next]||null};
+}
+
+function badgesOf(step){
+  const primary=step.aim?step.targets.filter(t=>t.guid===step.aim.guid&&t.side===step.aim.side):step.targets;
+  const b=[];
+  const kills=step.targets.filter(t=>t.killed&&t.side=='enemy').length;
+  if(kills)b.push(`<span class="badge kill">${kills>1?'击杀 ×'+kills:'击杀'}</span>`);
+  if(primary.some(t=>t.result=='crit'))b.push('<span class="badge crit">暴击</span>');
+  const dmg=step.targets.filter(t=>t.side=='enemy'&&t.hp<0).reduce((a,t)=>a-t.hp,0);
+  const heal=step.targets.filter(t=>t.hp>0).reduce((a,t)=>a+t.hp,0);
+  if(dmg&&(!kills||step.targets.length>1))b.push(`<span class="badge hurt">伤害 ${dmg}</span>`);
+  if(heal)b.push(`<span class="badge heal">治疗 ${heal}</span>`);
+  if(!b.length&&primary.length&&primary.every(t=>['miss','dodge','resist'].includes(t.result)))
+    b.push(`<span class="badge miss">${primary[0].result=='resist'?'被抵抗':primary[0].result=='dodge'?'被闪避':'未命中'}</span>`);
+  if(!b.length){const [res]=stepRes(step);if(res)b.push(`<span class="badge note">${res}</span>`)}
+  return b.slice(0,3).join('');
+}
+function nextHtml(r,leg){
+  if(!leg)return `<div class="next empty">${plan.live_turn?'当前行动与这条路线不符，正在更新':'没有可执行的下一步'}</div>`;
+  const ns=leg.steps,main=ns[ns.length-1],before=ns.slice(0,-1);
+  const icons=before.map(s=>`<img src="${stepIcon(s)}" alt="">`).join('');
+  const turn=plan.live_turn;
+  const pills=[];
+  if(before.length)pills.push(`<span class="pill free">先${before.map(stepText).join('、')}（不占回合）</span>`);
+  if(main.kind==='skill'&&!before.length){
+    if(main.keep_selected)pills.push('<span class="pill go">已选中 · 直接点目标</span>');
+    else if(turn?.selected_skill)pills.push('<span class="pill swap">先换技能</span>');
+  }
+  if(main.kind=='pass'&&main.confirm_dispatch)pills.push('<span class="pill swap">届时确认可用</span>');
+  let body;
+  if(main.kind=='skill'){
+    const ts=main.aim?[main.aim]:main.targets;
+    const tgt=ts.length>2?`${ts[0].slot} 号位 ${unitName(ts[0].side,ts[0].unit)} 等 ${ts.length} 个`:ts.map(t=>(t.slot?t.slot+' 号位 ':'')+unitName(t.side,t.unit)).join('、');
+    body=`${skillName(main)}${tgt?`<span class="arrow">→</span>${tgt}`:''}`;
+  }else body=stepText(main);
+  const icon=stepIcon(main);
+  const hero=heroOf(main.actor_guid);
+  const who=hero?.name?`${esc(hero.name)} <span style="opacity:.7">${unitName('hero',main.actor)}</span>`:unitName('hero',main.actor);
+  return `<div class="next"><span class="art"><img src="${pt(main.actor)}" alt="">${icons}${icon?`<img src="${icon}" alt="">`:''}</span>
+    <div class="what"><div class="who">下一步 · ${who} ${pills.join('')}</div><div class="big">${body}</div></div>
+    <div class="out">${badgesOf(main)}</div></div>`;
+}
+
+// 战阵图：英雄 4-3-2-1 | 敌人 1-2-3-4，与游戏画面同向。
+function lineHtml(leg){
+  const turn=plan.live_turn,battle=plan.battle;
+  // During capture, the timeline may already show a later hero, while the
+  // snapshots of the parties still belong to the previous decision.
+  if(turn&&['round','cursor','actor_guid'].some(key=>turn[key]!==battle?.[key]))return '';
+  const party=plan.party||[],enemies=plan.enemies||[];
+  if(!party.length&&!enemies.length)return '';
+  const main=leg?.steps[leg.steps.length-1];
+  const fx=new Map(),cls=new Map();
+  const key=(side,slot)=>side+slot;
+  const add=(k,c)=>cls.set(k,(cls.get(k)||'')+' '+c);
+  if(main){
+    add(key('hero',main.slot),'actor');
+    if(main.kind=='move'){const t=main.targets[0];if(t?.slot)add(key('hero',t.slot),'dest')}
+    else for(const t of main.targets){
+      if(!t.slot)continue;
+      const k=key(t.side,t.slot);
+      const aim=main.aim&&t.guid===main.aim.guid&&t.side===main.aim.side;
+      add(k,'tgt'+(t.side=='hero'?' ally':'')+(aim?' aim':''));
+      fx.set(k,fxOf(t));
+    }
+  }
+  const cells=[],fxs=[];
+  const put=(side,slot,col,span,inner,extra)=>{
+    const k=key(side,slot),c=cls.get(k)||'';
+    const tag=c.includes('actor')?'<span class="tag">出手</span>':c.includes('dest')?'<span class="tag">移到此</span>':'';
+    cells.push(`<div class="cell ${side} ${extra||''} ${c}" style="grid-column:${col}/span ${span};grid-row:1">${inner}${tag}</div>`);
+    const [t,fc]=fx.get(k)||['',''];
+    fxs.push(`<div class="fx ${fc}" style="grid-column:${col}/span ${span};grid-row:2">${t}</div>`);
+  };
+  const bar=(hp,max)=>max?`<span class="hp"><i style="width:${Math.max(0,Math.min(100,Math.round(hp/max*100)))}%"></i></span>`:'';
+  for(let slot=1;slot<=4;slot++){
+    const h=party.find(x=>x.slot===slot&&x.alive!==false);
+    if(!h){put('hero',slot,5-slot,1,'','empty');continue}
+    let st='';
+    if(h.afflicted)st='<span class="st red">折磨</span>';
+    else if(h.virtue)st='<span class="st green">美德</span>';
+    else if(h.stress>=60)st=`<span class="st">压${h.stress}</span>`;
+    put('hero',slot,5-slot,1,`<img src="${pt(h.hero)}" alt="">${st}${bar(h.hp,h.hp_max)}`,h.deaths_door?'dd':'');
+  }
+  for(let slot=1;slot<=4;){
+    const e=enemies.find(x=>x.slot===slot);
+    if(!e){put('enemy',slot,5+slot,1,'','empty');slot++;continue}
+    let span=1;
+    while(slot+span<=4&&(e.formation_mask&(1<<(slot+span-1))))span++;
+    put('enemy',slot,5+slot,span,`<span class="nm">${e.corpse?'尸体':unitName('enemy',e.monster)}</span>${e.corpse?'':bar(e.hp,e.hp_max)}`,e.corpse?'corpse':'');
+    slot+=span;
+  }
+  return `<div class="line">${cells.join('')}<div class="mid" style="grid-column:5">⚔</div>${fxs.join('')}</div>`;
+}
+function evText(s){
+  if(s.kind=='auto'){
+    const t=s.targets[0],[res]=t?fxOf(t):[''];
+    return `<span class="ev auto">${t?unitName(t.side,t.unit)+' ':''}${esc(label(NAME,s.id)||'战斗效果')} ${res}</span>`;
+  }
+  const t=s.aim||s.targets[0];
+  const hits=s.targets.map(fxOf).map(x=>x[0]).filter(Boolean);
+  const res=hits.length>1?hits.slice(0,2).join('/')+(hits.length>2?'…':''):(hits[0]||'');
+  const tgt=t?(s.targets.length>1?`${s.targets.length} 人`:unitName(t.side,t.unit)):'';
+  return `<span class="ev"><b>${actorName(s)}</b> ${skillName(s)}${tgt?' → '+tgt:''} ${res}</span>`;
+}
+function afterHtml(r,leg){
+  if(!leg)return '';
+  const evs=leg.after.filter(s=>s.side!='hero'||s.kind=='auto');
+  let then;
+  if(leg.nextHero)then=`然后轮到 ${actorName(leg.nextHero)}`;
+  else if(r.farm_boss_defeated)then='当前 Boss 击败 ✓';
+  else if(r.coverage=='complete')then='然后战斗结束 ✓';
+  else if(['达到搜索内存预算','达到搜索耗时上限'].includes(r.stop?.reason))then='<span class="amber">已到本次搜索上限</span>';
+  else then='<span class="amber">之后无法预测</span>';
+  const shown=evs.slice(0,3).map(evText).join('');
+  const more=evs.length>3?`<span class="ev auto">+${evs.length-3}</span>`:'';
+  return `<div class="after"><span class="lbl">接下来</span><span class="evs">${shown||'<span class="dim">无敌方行动</span>'}${more}</span><span class="then">${then}</span></div>`;
+}
+function totsHtml(r,on){
+  const t=r.totals,partial=r.coverage==='partial',out=[];
+  const fallen=(r.casualties||[]).map(h=>esc(h.name||label(combatNames.heroes,h.hero)||h.hero)).join('、');
+  out.push(t.deaths?`<span class="t bad">阵亡 ${fallen||t.deaths}</span>`:`<span class="t good">无阵亡</span>`);
+  if(t.deaths_door)out.push(`<span class="t bad">死门 ${t.deaths_door}</span>`);
+  if(t.deathblow_checks)out.push(`<span class="t bad">死门检定 ${t.deathblow_checks}</span>`);
+  if(t.afflictions)out.push(`<span class="t bad">折磨 ${t.afflictions}</span>`);
+  const diseases=(r.new_diseases||[]).map(d=>`${esc(d.hero||'英雄')} · ${nm(d.id)}`);
+  if(diseases.length)out.push(`<span class="t bad" title="${diseases.join('、')}">新疾病 ${diseases.length}</span>`);
+  if(t.lasting)out.push(`<span class="t warn">长期损伤 ${t.lasting}</span>`);
+  out.push(`<span class="t">${HP_ICON}${signed(-t.hp_lost)}</span>`);
+  out.push(`<span class="t ${t.stress>20?'warn':''}">压力 ${signed(t.stress)}</span>`);
+  if(!partial&&t.remaining_dot>0)out.push(`<span class="t warn" title="剩余中毒和流血的基础伤害总量">脱战 DOT ${t.remaining_dot}</span>`);
+  out.push(`<span class="t">${partial?'停在第 '+((plan.battle?.round||1)+t.rounds-1)+' 回合':t.rounds+' 回合'}</span>`);
+  const u=t.supplies_used||[];
+  if(u.length)out.push(`<span class="t warn">用掉 ${u.map(s=>nm(s.item)+(s.count>1?'×'+s.count:'')).join('、')}</span>`);
+  if(on&&r.loot_value&&plan?.settings?.prefer_blood&&r.loot_value.blood>0)out.push(`<span class="t">可带走血酿 ×${r.loot_value.blood}</span>`);
+  if(on&&r.loot_value&&plan?.settings?.heirloom_priority?.length)out.push(`<span class="t">优先祖产价值 ${r.loot_value.preferred_heirlooms}</span>`);
+  if(on&&r.loot?.length)out.push(`<span class="loot">${r.loot.map(lootSlot).join('')}</span>`);
+  else if(on&&r.loot===null&&r.loot_reason)out.push(`<span class="dim">${esc(r.loot_reason)}</span>`);
+  return `<div class="tots">${out.join('')}</div>`;
+}
+function deltaHtml(r,best){
+  if(r===best)return '';
+  const a=r.totals,b=best.totals,d=[];
+  const diff=(v,w,name)=>{const x=(v||0)-(w||0);if(x)d.push(`<span class="${x>0?'red':'green'}">${name}${x>0?'+':'−'}${Math.abs(x)}</span>`)};
+  diff(a.battle_loss,b.battle_loss,'掉血与压力合计 ');
+  diff(a.deaths,b.deaths,'阵亡 ');diff(a.deaths_door,b.deaths_door,'死门 ');diff(a.hp_lost,b.hp_lost,'掉血 ');diff(a.stress,b.stress,'压力 ');
+  const rd=a.rounds-b.rounds;if(rd)d.push(`<span class="${rd<0?'green':'dim'}">${rd<0?'早 '+(-rd):'晚 '+rd} 回合</span>`);
+  if(r.loot_value&&best.loot_value){
+    const h=r.loot_value.preferred_heirlooms-best.loot_value.preferred_heirlooms;
+    const g=r.loot_value.gold-best.loot_value.gold;
+    const blood=(r.loot_value.blood??0)-(best.loot_value.blood??0);
+    if(plan?.settings?.prefer_blood&&blood)d.push(`<span class="${blood>0?'gold':'dim'}">可带走血酿 ${signed(blood)}</span>`);
+    if(h)d.push(`<span class="${h>0?'gold':'dim'}">优先祖产价值 ${signed(h)}</span>`);
+    if(g)d.push(`<span class="${g>0?'gold':'dim'}">折算金币 ${signed(g)}</span>`);
+  }
+  return d.length?'比首选：'+d.join(' · '):'结局与首选相同';
+}
+
+// ---------- 状态 ----------
+let plan=null,sel=0,mode='strip',tab='routes',desired=null,saving=false,peek=false,searchWidth=1;
+let supplyPolicy=new Map();
+let computingSince=null,ticker=null;
+const SEAL={ready:'方案就绪',computing:'推演中',partial:'部分方案',unavailable:'无法预测',idle:'未在战斗'};
+const MODES=['mini','strip','full'],TABS=['routes','timeline','party','supplies','settings'];
+// 界面状态存在求解器那边：每次启动的页面地址都不同，浏览器存储留不住。
+function applyUi(ui){
+  if(MODES.includes(ui?.mode))mode=ui.mode;
+  if(TABS.includes(ui?.tab))tab=ui.tab;
+  if(Number.isInteger(ui?.alpha))$('alpha').value=ui.alpha;
+  if(typeof ui?.chime==='boolean')$('chime').checked=ui.chime;
+}
+let uiTimer=null;
+function saveUi(){
+  clearTimeout(uiTimer);
+  uiTimer=setTimeout(()=>fetch('ui',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode,tab,alpha:+$('alpha').value,chime:$('chime').checked})}).catch(()=>{}),250);
+}
+
+// 不在战斗时缩成小徽章；战斗开始前的等待仍算在战斗里。
+const OUT_OF_BATTLE=new Set(['等待单机战役的英雄行动。','等待战斗','正在连接游戏','正在连接开发游戏']);
+const idleOut=p=>p?.status==='idle'&&!(p.routes||[]).length&&OUT_OF_BATTLE.has(p.status_reason);
+
+// 本场核对计数：每个英雄决策点核对一次上一段预测。
+let tally=null,lastTally=null,anchor=null,deviation=null;
+const checks=t=>t?t.match+t.off+t.bad:0;
+function endBattle(){if(checks(tally))lastTally=tally;tally=anchor=deviation=null}
+function track(before,next){
+  if(idleOut(next)){endBattle();return}
+  const b=next.battle;if(!b)return;
+  if(tally&&before?.battle&&b.round<before.battle.round)endBattle();
+  tally??={match:0,off:0,bad:0,cost:0,seen:new Set()};
+  const last=next.check?.last;
+  if(b.decision_id==null||!last||tally.seen.has(b.decision_id))return;
+  tally.seen.add(b.decision_id);
+  if(last==='match')tally.match++;else if(last==='off_route')tally.off++;else if(last==='mismatch')tally.bad++;
+}
+function tallyHtml(){
+  const n=tally?tally.match+tally.bad:0;
+  if(!n)return '';
+  return tally.bad?` <i class="tally bad" title="本场核对">✓${tally.match} ✗${tally.bad}</i>`:` <i class="tally" title="本场核对全部与预测一致">✓${tally.match}</i>`;
+}
+function tallyText(t){
+  if(!t)return '';
+  const bits=[],n=t.match+t.bad;
+  if(n)bits.push(t.bad?`本场核对 ${n} 次：${t.match} 次一致，<span class="red">${t.bad} 次不符</span>`:`本场核对 ${n} 次，<span class="green">全部与预测一致</span>`);
+  if(t.off)bits.push(`偏离 ${t.off} 次`+(t.cost?`（终局 ${HP_ICON}${signed(t.cost)}）`:''));
+  return bits.join(' · ');
+}
+
+// 偏离代价：没按路线走时，比较原路线和新首选路线的战斗终局。
+const heroLabel=h=>esc(h.name||label(combatNames.heroes,h.hero)||h.hero);
+function deviationOf(old,now){
+  if(old?.coverage!=='complete'||now?.coverage!=='complete')return null;
+  const key=h=>h.guid||h.name||h.hero;
+  const a=new Map((old.party_end||[]).map(h=>[key(h),h]));
+  let dead=0,door=0,hp=0,stress=0,worst=null;const fallen=[],saved=[];
+  for(const y of now.party_end||[]){
+    const x=a.get(key(y));if(!x)continue;
+    const wasDead=x.alive===false,isDead=y.alive===false;
+    if(isDead&&!wasDead){dead++;fallen.push(heroLabel(y))}
+    if(wasDead&&!isDead){dead--;saved.push(heroLabel(y))}
+    if(wasDead||isDead)continue;
+    door+=(!!y.deaths_door)-(!!x.deaths_door);
+    const dh=(y.hp||0)-(x.hp||0);hp+=dh;
+    if(dh<0&&(!worst||dh<worst.dh))worst={dh,name:heroLabel(y)};
+    stress+=(y.stress||0)-(x.stress||0);
+  }
+  const parts=[];
+  if(dead>0)parts.push(`<span class="red">阵亡 +${dead}（${fallen.join('、')}）</span>`);
+  if(dead<0)parts.push(`<span class="green">保住 ${saved.join('、')}</span>`);
+  if(door)parts.push(`<span class="${door>0?'red':'green'}">终局死门 ${signed(door)}</span>`);
+  if(hp)parts.push(`<span class="${hp<0?'red':'green'}">终局 ${HP_ICON}${signed(hp)}${hp<0&&worst?'（'+worst.name+(worst.dh!==hp?' '+signed(worst.dh):'')+'）':''}</span>`);
+  if(stress)parts.push(`<span class="${stress>0?'red':'green'}">压力 ${signed(stress)}</span>`);
+  if(old.loot_value&&now.loot_value){const g=now.loot_value.gold-old.loot_value.gold;if(g)parts.push(`<span class="${g>0?'gold':'dim'}">掉落价值 ${g>0?'+':'−'}${Math.abs(g).toLocaleString()}</span>`)}
+  const oldDot=old.totals?.remaining_dot,newDot=now.totals?.remaining_dot;
+  const dot=Number.isFinite(oldDot)&&Number.isFinite(newDot)?Math.round((newDot-oldDot)*10)/10:0;
+  if(dot)parts.push('<span class="'+(dot>0?'red':'green')+'">残余持续伤害 '+signed(dot)+'</span>');
+  const worse=dead>0||door>0||hp<0||stress>0||dot>0,better=dead<0||door<0||hp>0||stress<0||dot<0;
+  const cls=dead>0?'bad':dead<0?'ok':worse&&better?'warn':worse?'bad':better?'ok':'info';
+  const title={bad:'偏离代价',ok:'这步更好',warn:'偏离取舍',info:'走了另一步'}[cls];
+  const text=parts.length?'比原路线：'+parts.join(' · '):'终局与原路线相同，没有损失。';
+  const short=dead>0?`偏离：阵亡 +${dead}`:cls==='info'?'偏离：无损失':dot?'残余持续伤害 '+signed(dot):hp?`偏离 ${HP_ICON}${signed(hp)}`:cls==='ok'?'这步更好':'偏离取舍';
+  return {cls,title,text,short,hp};
+}
+function noteRoute(r,rs){
+  const d=plan.battle?.decision_id;
+  if(d==null)return;
+  if(anchor&&anchor.d!==d&&plan.check?.last==='off_route'&&deviation?.d!==d){
+    deviation={d,...(deviationOf(anchor.route,rs[0])||{})};
+    if(tally&&deviation.hp)tally.cost+=deviation.hp;
+  }
+  anchor={d,route:r};
+}
+const currentDeviation=()=>deviation&&deviation.d===plan.battle?.decision_id&&deviation.title?deviation:null;
+
+const PASS_QUALIFICATION_MISSING='跳过：缺少本回合的派发资格';
+const searchReasons={
+  '无法预测: effect Cure target/queue expansion not implemented':'瘟疫医生的「战地医疗」尚未接入解除流血和中毒的结算',
+  '无法预测: mark duration event':'尚未验证持续到战斗结束的标记，例如「信仰壁障」的自我标记',
+  '无法预测: nonordinary corpse definition/size/mode':'当前难度或怪物类型的尸体生成规则尚未覆盖',
+  '无法预测: permitted dead-target effect needs original death-class eligibility flags':'缺少尸体生成的资格数据，无法确认致死攻击是否继续附加效果',
+  '无法预测: self Hero effect heal recovery/critical stress not aligned':'这次自我治疗的暴击减压或死门恢复条件尚未验证',
+  '无法预测: critical heal stress relief outside aligned context':'有折磨或美德时的自疗暴击减压尚未验证',
+  [PASS_QUALIFICATION_MISSING]:'当前局面尚无法确认跳过回合是否可用',
+};
+function displayReason(reason){
+  if(!reason)return '';
+  if(Object.hasOwn(searchReasons,reason))return searchReasons[reason];
+  return reason.replace(/^([a-zA-Z0-9_]+)：/,(_,id)=>{
+    const name=Object.keys(combatNames.heroes||{}).map(hero=>heroSkillName(hero,id)).find(Boolean);
+    return (name||monsterSkillName(id)||'技能名称未收录')+'：';
+  });
+}
+function routeStopReasons(plan,routes){
+  const limits=new Set(plan.solve?.limits||[]);
+  return [...new Set((plan.unknown_actions||[]).filter(reason=>
+    !limits.has(reason)&&(reason!==PASS_QUALIFICATION_MISSING||routes.some(route=>route.stop?.reason===reason))
+  ).map(displayReason))];
+}
+function chip(){
+  const p=plan;
+  if(p.status_reason==='实机连接已断开')return ['bad','连接断开'];
+  if(p.search_stopped)return ['warn','已停止计算'];
+  if(p.battle_progress==='checking')return ['busy','核对当前局面'];
+  if(p.battle_progress==='loot_search')return ['busy',`正在细搜战利品掉落 <i id="tick-c">${elapsed()}</i>`];
+  if(p.battle_progress==='refining')return ['busy',`已找到路线 · 继续搜索 <i id="tick-c">${elapsed()}</i>`];
+  if(p.battle_progress==='planning')return ['busy',`更新路线 <i id="tick-c">${elapsed()}</i>`];
+  if(p.auto?.running)return ['busy','自动执行中'];
+  if(p.status==='computing')return ['busy',`推演中 <i id="tick-c">${elapsed()}</i>`];
+  if(p.battle_progress==='resolving')return ['busy','行动结算中'];
+  if(p.status==='ready')return ['ok','方案就绪'];
+  if(p.status==='partial')return ['warn','部分方案'];
+  if(p.status==='unavailable'&&p.solve?.round_limit!=null)return ['warn','上限内未找到胜利'];
+  if(p.status==='unavailable')return ['bad','无法预测'];
+  if(p.status==='idle'&&!idleOut(p))return ['','等待英雄行动'];
+  return ['',SEAL[p.status]||p.status||''];
+}
+function elapsed(){
+  if(computingSince==null)return '';
+  const s=Math.floor((performance.now()-computingSince)/1000),cap=plan?.settings?.search_seconds;
+  return cap?`${s} / ${cap} 秒`:`${s} 秒`;
+}
+function barWidth(){
+  if(computingSince==null)return 0;
+  return Math.min(100,Math.round((performance.now()-computingSince)/10/(plan?.settings?.search_seconds||60)));
+}
+let controlError='';
+function banners(r){
+  const out=[];
+  const check=plan.check||{};
+  if(plan.status_reason==='实机连接已断开')out.push(['bad','连接断开','正在重连游戏；关掉后重新双击启动脚本也能恢复。']);
+  if(check.last==='mismatch')out.push(['bad','与预测不符',`首处分歧：${esc(check.field||'未知字段')}。已按实机局面重新计算。`]);
+  else if(check.last==='off_route'){
+    const dv=currentDeviation();
+    out.push(dv?[dv.cls,dv.title,dv.text]:['warn','走了另一步',esc(check.note||'已按你的操作重新计算。')]);
+  }
+  if(r?.coverage==='partial'&&r.stop?.reason)out.push(['warn','路线到此为止',esc(displayReason(r.stop.reason))]);
+  const auto=plan.auto||{},message=controlError||auto.message;
+  if(message)out.push([auto.running?'ok':controlError?'bad':'info',auto.running?'自动执行':'提示',esc(message)]);
+  return out.map(([c,b,t])=>`<div class="banner ${c}"><b>${b}</b><span>${t}</span></div>`).join('');
+}
+function emptyBody(){
+  let reason=displayReason(plan.status_reason||'');
+  if(!reason||reason===SEAL[plan.status])reason=plan.status==='idle'?'进入战斗后，轮到英雄行动时显示路线。':'等待实机状态';
+  if(plan.status==='computing'){
+    const loot=plan.battle_progress==='loot_search';
+    return `<div class="prog"><div class="row"><span class="gold">${loot?'正在细搜战利品掉落':'正在推演整场战斗'}</span><span class="sp"></span><span class="dim" id="tick-p">${elapsed()}</span></div>
+      <div class="bar"><i id="tick-bar" style="width:${barWidth()}%"></i></div>
+      ${loot?'':`<div class="dim" style="font-size:12px;margin-top:5px">${esc(reason)}</div>`}</div>`+lineHtml(null)+banners(null);
+  }
+  const capped=plan.status==='unavailable'&&plan.solve?.round_limit!=null;
+  const cls=plan.status==='unavailable'&&!capped?'bad':plan.status==='idle'?'info':'warn';
+  const title=plan.search_stopped?'已停止':capped?'未找到胜利路线':plan.status==='idle'&&!idleOut(plan)?'战斗中':SEAL[plan.status]||'状态';
+  const head=plan.status_reason==='实机连接已断开'?'':`<div class="banner ${cls}" style="margin-top:8px"><b>${title}</b><span>${esc(reason)}</span></div>`;
+  return head+lineHtml(null)+banners(null);
+}
+function badgeText(){
+  if(/^正在连接/.test(plan.status_reason||''))return '正在连接游戏…';
+  const t=lastTally,n=t?t.match+t.bad:0;
+  if(!n)return '待命 · 进入战斗自动展开';
+  return '待命 · 上一场 '+(t.bad?`<span class="red">${t.bad} 处与预测不符</span>`:`<span class="green">✓${t.match} 全部一致</span>`)
+    +(t.off?` · 偏离 ${t.off} 次`:'');
+}
+// 一行模式：只留下一步、首个结果和必要的警示。
+function miniHtml(r,leg){
+  if(!r)return plan.status==='computing'?'':`<span class="tx dim">${esc(displayReason(plan.status_reason||''))||SEAL[plan.status]||''}</span>`;
+  const flags=[],check=plan.check||{};
+  if(check.last==='mismatch')flags.push('<span class="flag red">与预测不符</span>');
+  else if(check.last==='off_route'){
+    const dv=currentDeviation();
+    flags.push(`<span class="flag ${dv?{ok:'green',bad:'red',warn:'amber',info:'dim'}[dv.cls]:'amber'}">${dv?dv.short:'走了另一步'}</span>`);
+  }
+  if(!leg)return flags.join('')+`<span class="tx dim">${plan.live_turn?'当前行动与路线不符，正在更新':'没有可执行的下一步'}</span>`;
+  const ns=leg.steps,main=ns[ns.length-1],before=ns.slice(0,-1);
+  const hero=heroOf(main.actor_guid);
+  let what;
+  if(main.kind==='skill'){
+    const ts=main.aim?[main.aim]:main.targets,t=ts[0];
+    const tgt=t?`${t.slot?t.slot+' 号位 ':''}${unitName(t.side,t.unit)}${ts.length>1?' 等':''}`:'';
+    what=skillName(main)+(tgt?`<span class="arrow">→</span>${tgt}`:'');
+  }else what=stepText(main);
+  const icon=stepIcon(main)||pt(main.actor);
+  const pre=before.length?`<span class="flag" style="color:var(--buff)">先${before.map(stepText).join('、')}</span>`:'';
+  const first=badgesOf(main).match(/<span class="badge[^"]*">.*?<\/span>/)?.[0]||'';
+  const who=esc(hero?.name)||unitName('hero',main.actor);
+  return `${flags.join('')}<img src="${icon}" alt="${who}" title="${who}">${pre}<span class="tx">${what}</span>${first}`;
+}
+let posted=null;
+function showPanel(eff){
+  for(const id of ['badge','mini','strip','full']){
+    const display=id===eff?'block':'none';
+    if($(id).style.display!==display)$(id).style.display=display;
+  }
+  if(posted===eff)return;
+  posted=eff;
+  window.chrome?.webview?.postMessage({full:'expanded',strip:'compact',mini:'mini',badge:'badge'}[eff]);
+}
+function drawPicker(picker,rs,on){
+  const hidden=rs.length===0;
+  if(picker.hidden!==hidden)picker.hidden=hidden;
+  if(!rs.length)return;
+  const r=rs[sel],caption=picker.querySelector('.nm'),counter=picker.querySelector('small');
+  const name=routeName(r,on),position=`${sel+1}/${rs.length}`,nav=rs.length>1;
+  const style=r.coverage==='partial'?'nm partial':r.totals.deaths?'nm risk':'nm';
+  if(caption.textContent!==name)caption.textContent=name;
+  if(caption.className!==style)caption.className=style;
+  if(counter.textContent!==position)counter.textContent=position;
+  for(const node of picker.querySelectorAll('button,small')){
+    if(node.hidden===nav)node.hidden=!nav;
+  }
+}
+
+// ---------- 详情页 ----------
+function routesHtml(rs,on){
+  const best=rs[0];
+  return rs.map((x,i)=>{
+    const tag=x.coverage=='partial'?'<small class="amber">截至停点</small>':x.rank==1?'<small class="gold">首选</small>':(on&&x.tags.includes('jackpot'))?'<small class="amber">高价值饰品</small>':'';
+    const drops=on&&x.loot?.length?`<span class="loot">${x.loot.map(lootSlot).join('')}</span>`:'';
+    return `<div class="rt ${i==sel?'on':''} ${drops?'with-loot':''}" data-i="${i}"><span class="nm">${routeName(x,on)}${tag}</span>${totsHtml(x,false)}<span class="delta">${x.rank_reason?`<b>${esc(x.rank_reason)}</b><br>`:''}${deltaHtml(x,best)}</span>${drops}</div>`;
+  }).join('');
+}
+function actHtml(s,state){
+  const [res,cls]=stepRes(s);
+  if(s.side=='enemy')return `<span class="act foe ${state}"><span class="who">${unitName(s.side,s.actor)}</span><span>${stepText(s)}</span><span class="res ${cls}">${res}</span></span>`;
+  const ic=stepIcon(s);
+  return `<span class="act ${s.free?'free':''} ${s.kind=='auto'?'auto':''} ${state}">${s.kind=='auto'?'':`<img src="${pt(s.actor)}" alt="">`}${ic?`<img src="${ic}" alt="">`:''}<span>${stepText(s)}</span><span class="res ${cls}">${res}</span></span>`;}
+function roundsHtml(r,leg){
+  const by=new Map();r.steps.forEach((s,i)=>{if(!by.has(s.round))by.set(s.round,[]);by.get(s.round).push([s,i])});
+  const nowIdx=leg?leg.main:-1,pastBefore=leg?leg.from:0;
+  const rounds=[...by],done=r.coverage!='partial';
+  let h=rounds.map(([k,ss],ri)=>{
+    let dmg=0,lost=0,st=0;
+    ss.forEach(([s])=>s.targets.forEach(t=>{if(t.side=='enemy'&&t.hp<0)dmg-=t.hp;if(t.side=='hero'){if(t.hp<0)lost-=t.hp;st+=t.stress||0}}));
+    const acts=ss.map(([s,i])=>actHtml(s,i<pastBefore?'past':i===nowIdx?'now':'')).join('');
+    return `<div class="round ${+k==plan.battle?.round?'cur':''}"><span class="no">第${CN[k-1]||k}回合${done&&ri==rounds.length-1?'<br><span class="green">战斗结束</span>':''}</span><div class="acts">${acts}</div><span class="tot"><span class="gold">伤害 ${dmg}</span><br><span class="${lost?'red':'dim'}">${HP_ICON}${lost?'−'+lost:'0'}</span> · <span class="dim">压力 ${signed(st)}</span></span></div>`}).join('');
+  if(r.coverage=='partial')h+=`<div class="round stop"><span class="no">到此为止</span><div class="acts"><span class="red">${esc(displayReason(r.stop?.reason||"机制未覆盖"))}</span></div></div>`;
+  return h;}
+function heroHtml(e){
+  const b=(plan.party||[]).find(x=>(x.guid&&x.guid==e.guid)||(!x.guid&&x.hero==e.hero&&x.name==e.name))||e,was=Math.floor(b.stress/10),now=Math.floor(e.stress/10);
+  const pips=[...Array(10)].map((_,j)=>`<img class="${j>=Math.min(was,now)&&j<Math.max(was,now)?'new':''}" src="${G}overlays/stress_pip_${j<now?'full':'empty'}.png" alt="">`).join('');
+  const trs=(e.statuses||[]).map(x=>{const m=STATUS[x.id]||['debuff',x.id];return `<img src="${tray(m[0])}" alt=""><span class="red">${esc(m[1])}${x.rounds?' '+x.rounds:''}</span>`});
+  if(e.affliction)trs.push('<span class="amber">'+nm(e.affliction)+'</span>');
+  if(e.deaths_door)trs.push(`<img src="${tray('deathsdoor')}" alt=""><span class="red">死门</span>`);
+  if(!e.alive)trs.push('<span class="red">阵亡</span>');
+  const max=e.hp_max||Math.max(1,b.hp,e.hp);
+  return `<div class="hero ${e.alive?'':'dead'}"><div class="hd"><img class="pt" src="${pt(e.hero)}" alt=""><div style="min-width:0"><div class="nm">${unitName('hero',e.hero)}</div><div class="pn">${esc(e.name)}</div></div></div>
+    <div class="hpbar"><i class="was" style="width:${Math.round(b.hp/max*100)}%"></i><i class="now" style="width:${Math.round(e.hp/max*100)}%"></i></div>
+    <div class="num"><span>${HP_ICON}生命</span><span>${b.hp} → <span class="${e.hp<b.hp?'red':e.hp>b.hp?'green':''}">${e.hp}</span> / ${e.hp_max??"未知"}</span></div>
+    <div class="pips">${pips}</div><div class="num"><span>压力</span><span>${b.stress} → <span class="${e.stress>b.stress?'red':e.stress<b.stress?'green':''}">${e.stress}</span></span></div>
+    <div class="trays">${trs.join('')}</div></div>`;}
+const supplyControls=['bandage','antivenom','laudanum','holy_water','dog_treats','snake_scale'].map(item=>{
+  const row=document.createElement('div');row.className='supply-policy-row';
+  const name=document.createElement('span');name.className='supply-name';
+  const icon=document.createElement('img');icon.src=supIcon(item);icon.alt='';
+  const text=document.createElement('span');name.append(icon,text);
+  const mode=document.createElement('select');mode.setAttribute('aria-label',(NAME[item]||item)+'使用方式');
+  for(const [value,caption] of [['auto','按规则考虑'],['never','禁用'],['ask','等待手动使用']])mode.add(new Option(caption,value));
+  const lab=document.createElement('label');lab.textContent='保留 ';
+  const reserve=document.createElement('input');reserve.type='number';reserve.min=0;reserve.max=0xffffffff;reserve.step=1;
+  reserve.required=true;reserve.setAttribute('aria-label',(NAME[item]||item)+'保留数量');
+  lab.append(reserve);row.append(name,mode,lab);$('supply-policy').append(row);
+  const update=()=>{
+    if(!reserve.reportValidity())return;
+    const policy={mode:mode.value,reserve:reserve.valueAsNumber};
+    if(policy.mode==='auto'&&policy.reserve===0)supplyPolicy.delete(item);
+    else supplyPolicy.set(item,policy);
+    saveSettings();
+  };
+  mode.onchange=update;reserve.onchange=update;
+  return {item,text,mode,reserve};
+});
+function drawSupplies(){
+  const counts=new Map((plan.supplies||[]).map(({item,count})=>[item,count]));
+  for(const {item,text,mode,reserve} of supplyControls){
+    text.textContent=(NAME[item]||item)+(plan.supplies?' ×'+(counts.get(item)||0):'');
+    const policy=supplyPolicy.get(item)||{mode:'auto',reserve:0};
+    if(document.activeElement!==mode)mode.value=policy.mode;
+    if(document.activeElement!==reserve)reserve.value=policy.reserve;
+  }
+}
+
+// ---------- 绘制 ----------
+let routeListKey='',detailKey='',partyKey='',roundMoved=false;
+function draw(){
+  if(!plan)return;
+  const on=$('loot').checked&&!!plan.settings?.loot_preview;
+  const n=Math.min(+$('cnt').value,(plan.routes||[]).length),rs=(plan.routes||[]).slice(0,n);
+  $('cntv').textContent=$('cnt').value;
+  document.querySelectorAll('.panel').forEach(e=>e.style.setProperty('--alpha',$('alpha').value/100));
+  const idle=idleOut(plan);
+  if(!idle)peek=false;
+  const eff=idle&&!peek?'badge':mode;
+  showPanel(eff);
+  for(const b of document.querySelectorAll('.rest'))if(b.hidden!==!idle)b.hidden=!idle;
+  if(sel>=n)sel=0;
+  const r=rs[sel],leg=r?legOf(r):null;
+  if(r)noteRoute(r,rs);
+  const P={full:'f',strip:'s',mini:'m'}[eff];
+  for(const x of ['s','f','m'])if(x!==P){$(x+'-chip').innerHTML='';$(x+'-body').innerHTML='';drawPicker($(x+'-picker'),[],on)}
+  drawControls();
+  drawRoundLimit(r);
+  drawSupplies();
+  const solve=plan.solve;
+  const width=plan.settings?.search_width||1;
+  const depth=solve&&rs.length?` · 搜索 ${DEPTHS[width]?DEPTHS[width]+' ':''}${width}×`:'';
+  const widened=solve?.search_width_used>width?' · 自动加宽至 '+solve.search_width_used+'×':'';
+  const courtyardTail=solve?.courtyard_tail_attempts?` · 庭院收尾加搜 ${bigNumber(solve.courtyard_tail_attempts)} 步`:'';
+  $('meta').textContent=solve&&rs.length?`推演 ${bigNumber(solve.timelines)} 条世界线 · ${solve.seconds} 秒${solve.reused?' · 续用':''}${depth}${widened}${courtyardTail}`:'';
+  const check=plan.check||{};
+  $('msg').innerHTML=[
+    tallyText(tally),
+    solve?.round_limit!=null&&rs.length?'限 '+solve.round_limit+' 回合（含当前）':null,
+    check.last==='match'&&solve?.reused?'续用路线':null,
+    ...(solve?.limits||[]).filter(reason=>r?.coverage!=='partial'||reason!==r?.stop?.reason).map(reason=>esc(displayReason(reason))),
+    ...(plan.limitations||[]).map(esc),
+  ].filter(Boolean).join(' · ');
+  if(eff==='badge'){
+    const text=badgeText();
+    if($('badge-text').innerHTML!==text)$('badge-text').innerHTML=text;
+    routeListKey=detailKey=partyKey='';
+    return;
+  }
+  const [cc,ct]=chip(),chipEl=$(P+'-chip');
+  // 一行模式下“方案就绪”不占位置。
+  if(P==='m'&&cc==='ok'){chipEl.className='chip';chipEl.innerHTML=''}
+  else{chipEl.className='chip '+cc;chipEl.innerHTML=ct+(P==='m'?'':tallyHtml())}
+  drawPicker($(P+'-picker'),rs,on);
+  if(P==='m'){
+    $('m-body').innerHTML=miniHtml(r,leg);
+    routeListKey=detailKey=partyKey='';
+    return;
+  }
+  if(!rs.length){
+    $(P+'-body').innerHTML=emptyBody();
+    const usable=new Set(['supplies','settings']);
+    for(const b of $('tabs').children){b.disabled=!usable.has(b.dataset.tab);b.classList.toggle('on',b.dataset.tab===tab&&usable.has(tab))}
+    for(const p of document.querySelectorAll('.pane'))p.hidden=!(usable.has(tab)&&p.id==='pane-'+tab);
+    $('why').hidden=true;
+    routeListKey=detailKey=partyKey='';
+    fitPane();
+    return;
+  }
+  $(P+'-body').innerHTML=nextHtml(r,leg)+lineHtml(leg)+afterHtml(r,leg)+totsHtml(r,on)+banners(r);
+  for(const b of $('tabs').children){b.disabled=false;b.classList.toggle('on',b.dataset.tab===tab)}
+  for(const p of document.querySelectorAll('.pane'))p.hidden=p.id!=='pane-'+tab;
+  if(eff==='full'){
+    const stops=routeStopReasons(plan,rs);
+    $('why').hidden=!stops.length;
+    $('why').innerHTML=stops.length?`<span class="gold">${plan.status==='ready'?'其他分支停在':'搜索中停在'}</span>　${stops.map(esc).join('；')}`:'';
+    const listKey=JSON.stringify([plan.route_version,n,on,plan.settings?.heirloom_priority,plan.settings?.prefer_blood,sel]);
+    if(listKey!==routeListKey){$('list').innerHTML=routesHtml(rs,on);routeListKey=listKey}
+    const dk=JSON.stringify([plan.route_version,sel,plan.live_turn,plan.battle?.round]);
+    if(tab==='timeline'&&dk!==detailKey){$('rounds').innerHTML=roundsHtml(r,leg);detailKey=dk;roundMoved=true}
+    if(tab==='party'&&dk!==partyKey){
+      $('party-title').textContent=r.coverage==='partial'?'路线停止时的队伍（当前 → 停点）':'队伍终局（当前 → 战斗结束）';
+      $('party').innerHTML=r.party_end.map(heroHtml).join('');partyKey=dk;
+    }
+  }
+  fitPane();
+  if(roundMoved){roundMoved=false;showRound()}
+}
+// 时间线放不下时，把当前回合滚到最上面，已经打完的回合留在上方。
+function showRound(){
+  const pane=$('pane-timeline'),cur=pane.querySelector('.round.cur');
+  pane.scrollTop=cur?cur.getBoundingClientRect().top-pane.getBoundingClientRect().top+pane.scrollTop-6:0;
+}
+// 详情页高度随面板剩余空间调整，游戏内整块面板保持在页面高度以内。
+function fitPane(){
+  if(posted!=='full')return;
+  const panel=$('full'),pane=document.querySelector('.pane:not([hidden])');
+  const used=panel.getBoundingClientRect().height-(pane?.getBoundingClientRect().height||0);
+  const limit=IN_GAME?innerHeight-24:Math.min(innerHeight-24,600);
+  panel.style.setProperty('--pane-h',Math.max(110,Math.floor(limit-used))+'px');
+}
+function stepRoute(d){
+  const n=Math.min(+$('cnt').value,(plan?.routes||[]).length);
+  if(n<2)return;
+  sel=(sel+d+n)%n;controlError='';draw();
+}
+for(const id of ['s-picker','f-picker','m-picker'])$(id).onclick=e=>{const b=e.target.closest('button[data-step]');if(b)stepRoute(+b.dataset.step)};
+$('list').onclick=event=>{
+  const row=event.target.closest('.rt');
+  if(!row||+row.dataset.i===sel)return;
+  sel=+row.dataset.i;controlError='';draw();
+};
+$('tabs').onclick=e=>{const b=e.target.closest('button[data-tab]');if(!b||b.disabled)return;tab=b.dataset.tab;saveUi();draw()};
+let submittingControl=false;
+const stallControls=[...document.querySelectorAll('[data-stall-rule]')];
+const bloodControls=[...document.querySelectorAll('[data-prefer-blood]')];
+function drawControls(){
+  const auto=plan.auto||{};
+  $('default-reinforcements-setting').hidden=!plan.controls||typeof plan.settings?.default_reinforcements!=='boolean';
+  const miniError=$('m-control-error');
+  miniError.hidden=!controlError;
+  if(miniError.textContent!==(controlError||''))miniError.textContent=controlError||'';
+  for(const input of stallControls){
+    input.parentElement.hidden=!plan.stall_rule;
+    input.disabled=submittingControl;
+    input.checked=!!plan.stall_rule&&!plan.stall_rule.enabled;
+  }
+  for(const input of bloodControls)input.parentElement.hidden=typeof plan.settings?.prefer_blood!=='boolean';
+  const searching=isSearching(plan);
+  for(const suffix of ['', '-compact', '-mini']){
+    const rc=$('recalculate'+suffix),ar=$('auto-route'+suffix);
+    rc.hidden=!plan.controls;
+    rc.disabled=submittingControl||(plan.status==='idle'&&!plan.search_stopped);
+    const label=searching?'■ 停止计算':suffix?'重算':'重新计算';
+    if(rc.textContent!==label)rc.textContent=label;
+    rc.classList.toggle('stop',searching);
+    ar.hidden=!auto.supported;
+    ar.disabled=submittingControl||(!auto.available&&!auto.running);
+    const text=auto.running?'■ 停止执行':'▶ 自动执行';
+    if(ar.textContent!==text)ar.textContent=text;
+    const kind=auto.running?'stop':'primary';
+    if(ar.className!==kind)ar.className=kind;
+  }
+}
+async function sendControl(kind, enabled){
+  if(submittingControl||!plan?.controls)return;
+  const route=plan.routes[sel];
+  if(kind==='start'&&!route)return;
+  if(kind==='stall_rule'&&!plan.stall_rule)return;
+  const data=kind==='start'?{kind,route:route.id,version:plan.route_version}:
+    kind==='stall_rule'?{kind,battle:plan.stall_rule.battle,enabled}:{kind};
+  submittingControl=true;controlError='';drawControls();
+  try{
+    const response=await fetch('control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    if(!response.ok)throw Error('操作未提交，当前路线可能已更新。');
+  }catch(error){controlError=error.message;draw();}
+  finally{submittingControl=false;drawControls();}
+}
+$('recalculate').onclick=()=>sendControl(isSearching(plan)?'stop_search':'recalculate');
+$('auto-route').onclick=()=>sendControl(plan?.auto?.running?'stop':'start');
+for(const input of stallControls)input.onchange=()=>sendControl('stall_rule',!input.checked);
+for(const suffix of ['-compact','-mini']){
+  $('recalculate'+suffix).onclick=$('recalculate').onclick;
+  $('auto-route'+suffix).onclick=$('auto-route').onclick;
+}
+function syncBloodPriority(checked){
+  for(const input of bloodControls)input.checked=checked;
+}
+for(const input of bloodControls)input.onchange=()=>{
+  syncBloodPriority(input.checked);
+  if(input.checked)$('loot').checked=true;
+  sel=0;
+  saveSettings();
+};
+const heirloomControls=[...$('heirloom-priority').querySelectorAll('input')];
+for(const input of heirloomControls){
+  input.onchange=()=>{
+    if(input.checked)$('loot').checked=true;
+    sel=0;
+    saveSettings();
+  };
+}
+const roundControls=[...document.querySelectorAll('.round-limit')].map(row=>({
+  row, input:row.querySelector('input'), output:row.querySelector('output'), reset:row.querySelector('button')
+}));
+let roundLimit=null,roundRange=20,roundBattle=null;
+function drawRoundLimit(route){
+  const battle=plan.stall_rule?.battle;
+  if(battle&&battle!==roundBattle){roundBattle=battle;roundRange=20;}
+  const estimate=route?.totals?.rounds;
+  if(Number.isInteger(estimate))roundRange=Math.max(roundRange,estimate+Math.max(5,Math.ceil(estimate/10)));
+  const maximum=Math.min(0xffffffff,Math.max(roundRange,roundLimit==null?0:roundLimit+5));
+  const enabled=!!(plan.battle?.round||plan.stall_rule)&&!idleOut(plan);
+  for(const {row,input,output,reset} of roundControls){
+    row.hidden=!enabled;
+    input.disabled=!!plan.auto?.running;
+    reset.disabled=roundLimit==null||input.disabled;
+    if(input.matches(':active'))continue;
+    input.max=maximum;
+    input.value=roundLimit??estimate??maximum;
+    output.value=roundLimit==null?'不限':roundLimit+' 回合';
+  }
+}
+for(const {input,output,reset} of roundControls){
+  input.oninput=()=>{output.value=input.value+' 回合';};
+  input.onchange=()=>{roundLimit=+input.value;sel=0;draw();saveSettings();};
+  reset.onclick=()=>{roundLimit=null;sel=0;draw();saveSettings();};
+}
+async function saveSettings(){
+  $('courtyard-loot-setting').hidden=!$('loot').checked;
+  desired={loot_preview:$('loot').checked,courtyard_loot_tail:$('courtyard-loot').checked,max_routes:+$('cnt').value,
+    search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
+    farm_segmented_search:$('farm-segmented-search').checked,
+    combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
+    supply_policy:Object.fromEntries(supplyPolicy),
+    heirloom_priority:heirloomControls.filter(input=>input.checked).map(input=>input.value)};
+  if(typeof plan?.settings?.prefer_blood==='boolean'){
+    desired.prefer_blood=$('prefer-blood').checked;
+  }
+  if(typeof plan?.settings?.default_reinforcements==='boolean'){
+    desired.default_reinforcements=$('default-reinforcements').checked;
+  }
+  if(saving)return;
+  saving=true;
+  try{
+    while(desired){
+      const current=desired;
+      const response=await fetch('settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(current)});
+      if(!response.ok)throw Error('设置未保存');
+      if(desired===current)desired=null;
+    }
+  }catch(error){desired=null;$('msg').textContent=error.message;}
+  finally{saving=false;}
+}
+$('loot').onchange=saveSettings;$('cnt').oninput=draw;$('cnt').onchange=saveSettings;
+$('courtyard-loot').onchange=saveSettings;
+$('farm-segmented-search').onchange=saveSettings;
+$('default-reinforcements').onchange=saveSettings;
+$('alpha').oninput=draw;$('alpha').onchange=saveUi;$('chime').onchange=saveUi;
+// 预设与高级设置共用同一个搜索宽度。
+const DEPTHS={1:'快',2:'标准',8:'深'};
+function drawDepth(){
+  for(const b of $('depth').children){const on=+b.dataset.w===searchWidth;if(b.classList.contains('on')!==on)b.classList.toggle('on',on)}
+  const other=Object.hasOwn(DEPTHS,searchWidth)?'':`当前 ${searchWidth}×`;
+  if($('depth-other').textContent!==other)$('depth-other').textContent=other;
+  $('search-width').value=searchWidth;
+  $('width-value').value=searchWidth+' 倍';
+}
+$('depth').onclick=event=>{
+  const b=event.target.closest('button[data-w]');
+  if(!b||+b.dataset.w===searchWidth)return;
+  searchWidth=+b.dataset.w;drawDepth();saveSettings();
+};
+$('search-width').oninput=()=>{searchWidth=+$('search-width').value;drawDepth()};
+$('search-width').onchange=saveSettings;
+drawDepth();
+function updateSearchTime(){
+  const seconds=+$('search-seconds').value,minutes=Math.floor(seconds/60),rest=seconds%60;
+  $('search-time').textContent=minutes?(rest?`${minutes} 分 ${rest} 秒`:`${minutes} 分钟`):`${seconds} 秒`;
+}
+$('search-seconds').oninput=updateSearchTime;$('search-seconds').onchange=saveSettings;
+function updateCombatSpeed(){
+  const enabled=$('combat-speed-enabled').checked,slider=$('combat-speed');
+  slider.disabled=!enabled;
+  $('combat-speed-value').value=enabled?slider.value+' 倍':'跟随游戏';
+}
+$('combat-speed-enabled').onchange=()=>{updateCombatSpeed();saveSettings()};
+$('combat-speed').oninput=updateCombatSpeed;
+$('combat-speed').onchange=saveSettings;
+function setMode(next){
+  mode=next;saveUi();
+  routeListKey=detailKey=partyKey='';
+  draw();
+}
+$('col').onclick=()=>setMode('strip');
+$('exp').onclick=()=>setMode('full');
+$('s-mini').onclick=()=>setMode('mini');
+$('m-exp').onclick=()=>setMode('strip');
+$('badge-open').onclick=()=>{peek=true;draw()};
+for(const b of document.querySelectorAll('.rest'))b.onclick=()=>{peek=false;draw()};
+
+// 推演算完：面板金边亮一下；算得久时再响一声，人可能在看别处。
+let freshTimer=null;
+function celebrate(ms){
+  if(ms<1500)return;
+  document.body.classList.add('fresh');
+  clearTimeout(freshTimer);
+  freshTimer=setTimeout(()=>document.body.classList.remove('fresh'),2600);
+  if(ms>=8000&&$('chime').checked)fetch('chime',{method:'POST'}).catch(()=>{});
+}
+
+// 推演计时：只在计算中每秒改一次文字，游戏内面板随之重绘。
+function isSearching(p){
+  return p?.status==='computing'||['planning','loot_search','refining'].includes(p?.battle_progress);
+}
+function syncTicker(){
+  const computing=isSearching(plan);
+  if(computing&&computingSince==null)computingSince=performance.now();
+  if(!computing)computingSince=null;
+  if(computing&&!ticker)ticker=setInterval(()=>{
+    const text=elapsed();
+    for(const id of ['tick-c','tick-p']){const e=$(id);if(e&&e.textContent!==text)e.textContent=text}
+    const bar=$('tick-bar');if(bar)bar.style.width=barWidth()+'%';
+  },1000);
+  if(!computing&&ticker){clearInterval(ticker);ticker=null}
+}
+
+let planTag=null,disconnectedSince=null;
+async function refresh(){
+  let retry=0;
+  try{
+    const headers=planTag===null?{}:{'If-None-Match':planTag,Prefer:'wait=1'};
+    const response=await fetch('plan',{cache:'no-store',headers,signal:AbortSignal.timeout(2200)});
+    if(response.status===304){disconnectedSince=null;return}
+    if(!response.ok)throw Error('连接失败');
+    const next=await response.json();
+    if(next.schema!=='dd-solver-plan/0')throw Error('方案格式未知');
+    planTag=response.headers.get('ETag');
+    disconnectedSince=null;
+    if(next.seq!==plan?.seq){
+      if(next.battle?.decision_id!==plan?.battle?.decision_id){
+        const selected=plan?.routes?.[sel]?.rank;
+        const continued=selected==null?-1:(next.routes||[]).findIndex(route=>route.continued_from===selected);
+        sel=continued<0?0:continued;
+      }
+      const before=plan;
+      const settingsChanged=JSON.stringify(before?.settings)!==JSON.stringify(next.settings);
+      const routesChanged=before?.route_version!==next.route_version;
+      const contentsChanged=routesChanged||settingsChanged||['status','status_reason','battle_progress','controls','search_stopped','search_request'].some(key=>before?.[key]!==next[key])||
+        ['live_turn','check','solve','supplies','unknown_actions','limitations','party','enemies','battle','auto','stall_rule'].some(key=>JSON.stringify(before?.[key])!==JSON.stringify(next[key]));
+      if(routesChanged)controlError='';
+      if(!routesChanged&&before)next.routes=before.routes;
+      const startedComputing=computingSince;
+      plan=next;
+      if(before?.search_request!==next.search_request)computingSince=null;
+      track(before,next);
+      if(startedComputing!=null&&routesChanged&&next.routes?.length&&!next.battle_progress
+          &&(next.status==='ready'||next.status==='partial')){
+        celebrate(performance.now()-startedComputing);
+      }
+      syncTicker();
+      if(settingsChanged&&!desired&&!saving&&next.settings){
+        roundLimit=next.settings.round_limit??null;
+        $('loot').checked=next.settings.loot_preview;
+        syncBloodPriority(next.settings.prefer_blood??false);
+        $('courtyard-loot').checked=next.settings.courtyard_loot_tail??true;
+        $('farm-segmented-search').checked=next.settings.farm_segmented_search??true;
+        $('default-reinforcements').checked=next.settings.default_reinforcements??true;
+        $('courtyard-loot-setting').hidden=!$('loot').checked;
+        $('cnt').value=next.settings.max_routes;
+        if(!$('search-width').matches(':active')){
+          searchWidth=next.settings.search_width??1;
+          drawDepth();
+        }
+        $('search-seconds').value=next.settings.search_seconds??60;
+        updateSearchTime();
+        if(IN_GAME&&!$('combat-speed').matches(':active')){
+          const speed=next.settings.combat_speed;
+          $('combat-speed-enabled').checked=speed!=null;
+          if(speed!=null)$('combat-speed').value=speed;
+          updateCombatSpeed();
+        }
+        supplyPolicy=new Map(Object.entries(next.settings.supply_policy||{}));
+        for(const input of heirloomControls)input.checked=(next.settings.heirloom_priority||[]).includes(input.value);
+      }
+      if(contentsChanged)draw();
+      if(next.confirm_display){
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          if(plan?.seq!==next.seq)return;
+          fetch('displayed',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({seq:next.seq})}).catch(()=>{});
+        }));
+      }
+    }
+  }catch(error){
+    retry=160;
+    disconnectedSince??=performance.now();
+    if(!plan||performance.now()-disconnectedSince>=2000){
+      planTag=null;
+      if(plan?.status_reason!=='实机连接已断开'){
+        plan={status:'unavailable',status_reason:'实机连接已断开',settings:plan?.settings||{loot_preview:false},routes:[]};
+        syncTicker();
+        draw();
+      }
+    }
+  }finally{setTimeout(refresh,retry)}
+}
+fetch('ui',{cache:'no-store'}).then(response=>response.ok?response.json():null).then(applyUi).catch(()=>{}).finally(refresh);
+</script>
+</body>
+</html>

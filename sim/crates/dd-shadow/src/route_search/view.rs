@@ -1,0 +1,795 @@
+use super::{Route, Settings};
+use crate::{
+    action::{DamageChange, TargetResult},
+    battle_state::{Actor, ActorKey, BattleState, Side},
+    combat_stats::Resolver,
+    effects::Applied,
+    healing::HealResult,
+    native_schema::Value,
+};
+use serde_json::{Value as Json, json};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Hero {
+    pub key: ActorKey,
+    pub view: Json,
+    deficit: i32,
+    pub stress: i32,
+    pub hp_tenths: i32,
+    pub remaining_dot_tenths: i64,
+    pub dead: bool,
+    pub door: bool,
+    pub affliction: bool,
+    pub lasting: BTreeSet<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Summary {
+    pub heroes: Vec<Hero>,
+    pub enemies: usize,
+    pub enemy_hp: i32,
+    // Remaining bodies, bodies that still need a death-class transition, and HP.
+    pub farm_boss_progress: Option<(usize, usize, i32)>,
+    pub teleport_threat: (usize, i32),
+    pub round: u32,
+}
+impl Summary {
+    pub fn stress(&self) -> i32 {
+        self.heroes.iter().map(|h| h.stress).sum()
+    }
+    pub fn deficit(&self) -> i32 {
+        self.heroes.iter().map(|h| h.deficit).sum()
+    }
+    pub fn hp(&self) -> i32 {
+        self.heroes.iter().map(|h| h.hp_tenths).sum()
+    }
+    pub fn battle_loss(&self) -> i32 {
+        self.stress() - self.hp()
+    }
+    pub fn remaining_dot_tenths(&self) -> i64 {
+        self.heroes.iter().map(|h| h.remaining_dot_tenths).sum()
+    }
+    pub fn dead(&self) -> usize {
+        self.heroes.iter().filter(|h| h.dead).count()
+    }
+    pub fn health(&self) -> Vec<i32> {
+        let mut health = self
+            .heroes
+            .iter()
+            .map(|h| h.deficit + h.stress)
+            .collect::<Vec<_>>();
+        health.sort_unstable_by(|a, b| b.cmp(a));
+        health
+    }
+}
+pub(super) fn slot(a: &Actor) -> u32 {
+    a.formation_mask.trailing_zeros() + 1
+}
+pub(super) fn actor(state: &BattleState, key: ActorKey) -> Option<&Actor> {
+    state.actors.iter().find(|a| a.key == key)
+}
+pub(super) fn number(v: f32) -> f64 {
+    (f64::from(v) * 10.0).round() / 10.0
+}
+fn field<'a>(state: &'a BattleState, a: &Actor, path: &str, name: &str) -> Option<&'a Value> {
+    state
+        .properties
+        .value(&a.document, &format!("{path}/{name}"))
+        .ok()
+}
+fn string(v: Option<&Value>) -> Option<&str> {
+    match v {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+fn buffs(state: &BattleState, a: &Actor) -> Result<Vec<String>, String> {
+    state
+        .properties
+        .children(&a.document, &format!("{}/buff_group", a.actor_path))
+}
+pub(super) fn statuses(
+    state: &BattleState,
+    a: &Actor,
+    resolver: &Resolver<'_>,
+) -> Result<Vec<Json>, String> {
+    let mut result = Vec::new();
+    for row in buffs(state, a)? {
+        let path = format!("{}/buff_group/{row}", a.actor_path);
+        let id = match field(state, a, &path, "stat_type") {
+            Some(Value::Uint32(4)) => "blight",
+            Some(Value::Uint32(5)) => "bleed",
+            Some(Value::Uint32(36)) => "restoration",
+            Some(Value::Uint32(88)) => "burn",
+            _ => continue,
+        };
+        let rounds = match field(state, a, &path, "duration") {
+            Some(Value::Int32(n)) if id != "burn" => Some(*n),
+            _ => None,
+        };
+        let amount = state
+            .properties
+            .float(&a.document, &format!("{path}/amount"))?;
+        result.push(json!({"id":id,"rounds":rounds,"amount":number(amount)}));
+    }
+    if let Ok(timer) = state
+        .properties
+        .float(&a.document, &format!("{}/stunned", a.actor_path))
+        && timer > 0.0
+    {
+        result.push(json!({"id":"stun","rounds":number(timer)}));
+    }
+    for (name, id) in [("tagged", "mark"), ("stealthed", "stealth")] {
+        if resolver.status(state, a, name)? {
+            result.push(json!({"id":id}));
+        }
+    }
+    Ok(result)
+}
+fn remaining_dot_tenths(statuses: &[Json]) -> i64 {
+    let remaining = statuses.iter().filter_map(|status| {
+        if !matches!(status["id"].as_str(), Some("bleed" | "blight")) {
+            return None;
+        }
+        let amount = status["amount"].as_f64()?;
+        let rounds = status["rounds"].as_i64()?;
+        (amount > 0.0 && rounds > 0).then_some(amount * rounds as f64)
+    }).sum::<f64>();
+    (remaining * 10.0).round() as i64
+}
+
+pub(super) fn summary(
+    state: &BattleState,
+    resolver: &Resolver<'_>,
+    prior: Option<&Summary>,
+) -> Result<Summary, String> {
+    let mut heroes = Vec::new();
+    let mut enemies = 0;
+    let mut enemy_hp = 0;
+    let mut teleport_threat = (0, 0);
+    let farm_boss = state.input_context.farm_boss_search.as_ref();
+    let mut farm_boss_progress = farm_boss.map(|_| (0, 0, 0));
+    for a in state.actors.iter().chain(state.detached_actors.iter()) {
+        let hp = state.hp(a.key)?;
+        if a.key.side == Side::Monsters {
+            if let Some(progress) = &mut farm_boss_progress
+                && !a.is_corpse() && farm_boss.is_some_and(|scope| scope.contains(a.key))
+            {
+                progress.0 += 1;
+                progress.1 += usize::from(crate::monster_life::awaits_death_skill(state, a));
+                progress.2 += (hp.max(0.0) * 10.0).round() as i32;
+            }
+            if hp > 0.0 && !a.is_corpse() {
+                enemies += 1;
+                enemy_hp += (hp * 10.0).round() as i32;
+                if a.definition.skills.iter().any(|skill| skill.tactical.boss.teleport) {
+                    teleport_threat.0 += 1;
+                    teleport_threat.1 += (hp * 10.0).round() as i32;
+                }
+            }
+            continue;
+        }
+        let hero = a.hero.as_ref().ok_or("缺少英雄名称")?;
+        let stress = state
+            .properties
+            .float(&a.document, &format!("{}/m_Stress", a.path))?;
+        let dead = crate::lifecycle::hero_is_dead(state, a)?;
+        let affliction = string(field(state, a, &a.path, "affliction_type_id"));
+        let virtue = string(field(state, a, &a.path, "virtue_type_id"));
+        let door = hp == 0.0 && !dead;
+        let maximum = (!dead).then(|| resolver.hp_reaction_maximum(state, a).ok()).flatten();
+        let mut lasting = BTreeSet::new();
+        if field(state, a, &a.path, "visited_deaths_door") == Some(&Value::Bool(true)) {
+            lasting.insert("visited_deaths_door".into());
+        }
+        if field(state, a, &a.path, "has_had_heart_attack") == Some(&Value::Bool(true)) {
+            lasting.insert("has_had_heart_attack".into());
+        }
+        for id in state
+            .properties
+            .children(&a.document, &format!("{}/quirks", a.path))?
+        {
+            if let Ok(definition) = resolver.quirk_definition(&id)
+                && definition["is_disease"] == true
+            {
+                // Evolving an existing Curse does not infect the Hero again.
+                let vampire = definition["tags"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == "vampire"));
+                lasting.insert(if vampire { "disease_vampire_passive".into() } else { id });
+            }
+        }
+        let conditions = if dead { vec![] } else { statuses(state, a, resolver)? };
+        // Only the stacks surviving the native victory cleanup count here.
+        // This is a ranking measure. No further ticks change HP or stress.
+        let remaining_dot_tenths = if state.context.phase == 0 {
+            remaining_dot_tenths(&conditions)
+        } else {
+            0
+        };
+        let captured = state.detached_actors.iter().any(|prisoner| prisoner.key == a.key);
+        let view = json!({"guid":a.key.guid,"slot":(!captured).then(|| slot(a)),"hero":a.class,"name":hero.name,
+            "hp":number(hp.max(0.0)),"hp_max":maximum.map(number),"stress":number(stress),
+            "alive":!dead,"deaths_door":door,"affliction":affliction.or(virtue),
+            "afflicted":affliction.is_some(),"virtue":virtue,"statuses":conditions,"captured":captured});
+        heroes.push(Hero {
+            key: a.key,
+            view,
+            deficit: maximum.map_or(0, |max| ((max - hp).max(0.0) * 10.0).round() as i32),
+            stress: (stress * 10.0).round() as i32,
+            hp_tenths: (hp * 10.0).round() as i32,
+            remaining_dot_tenths,
+            dead,
+            door,
+            affliction: affliction.is_some(),
+            lasting,
+        });
+    }
+    if let Some(prior) = prior {
+        for hero in &prior.heroes {
+            if heroes.iter().all(|h| h.key != hero.key) {
+                let mut dead = hero.clone();
+                dead.view["hp"] = json!(0);
+                dead.view["alive"] = json!(false);
+                dead.view["deaths_door"] = json!(false);
+                dead.view["captured"] = json!(false);
+                dead.dead = true;
+                dead.hp_tenths = 0;
+                dead.remaining_dot_tenths = 0;
+                dead.door = false;
+                heroes.push(dead);
+            }
+        }
+    }
+    heroes.sort_by_key(|h| (h.dead, h.view["slot"].as_u64()));
+    Ok(Summary {
+        heroes,
+        enemies,
+        enemy_hp,
+        farm_boss_progress,
+        teleport_threat,
+        round: state.context.round,
+    })
+}
+pub(super) fn unit_target(before: &BattleState, after: &BattleState, key: ActorKey) -> Json {
+    let a = actor(before, key).or_else(|| actor(after, key));
+    json!({"side":if key.side==Side::Heroes{"hero"}else{"enemy"},"slot":a.map(slot),
+        "unit":a.or_else(|| before.detached_actors.iter().find(|a| a.key == key)).map(|a|a.class.as_str()),
+        "guid":key.guid,"result":"none"})
+}
+pub(super) fn step(a: &Actor, round: u32, kind: &str, id: &str, targets: Vec<Json>) -> Json {
+    json!({"round":round,"side":if a.key.side==Side::Heroes{"hero"}else{"enemy"},"slot":slot(a),
+        "actor":a.class,"actor_guid":a.key.guid,"kind":kind,"id":id,"free":false,"targets":targets})
+}
+pub(super) fn skill_targets(
+    before: &BattleState,
+    after: &BattleState,
+    fallback: ActorKey,
+    rolls: &[TargetResult],
+    damage: &[DamageChange],
+    healing: &[HealResult],
+    effects: &[Applied],
+) -> Vec<Json> {
+    let mut targets = BTreeMap::new();
+    for r in rolls {
+        let mut t = unit_target(before, after, r.target);
+        t["result"] = json!(if r.result.critical {
+            "crit"
+        } else if r.result.hit {
+            "hit"
+        } else {
+            "miss"
+        });
+        targets.insert(r.target, t);
+    }
+    for d in damage {
+        let t = targets
+            .entry(d.target)
+            .or_insert_with(|| unit_target(before, after, d.target));
+        t["hp"] = json!(number(d.hp_after - d.hp_before));
+        t["killed"] = json!(d.pending_death && d.target.side == Side::Monsters);
+        t["deaths_door"] = json!(
+            d.target.side == Side::Heroes
+                && d.hp_before > 0.0
+                && d.hp_after == 0.0
+                && !d.pending_death
+        );
+    }
+    for h in healing {
+        let t = targets
+            .entry(h.target)
+            .or_insert_with(|| unit_target(before, after, h.target));
+        t["result"] = json!(if h.critical { "crit" } else { "heal" });
+        t["hp"] = json!(number(h.hp_after - h.hp_before));
+    }
+    for e in effects {
+        let t = targets
+            .entry(e.target)
+            .or_insert_with(|| unit_target(before, after, e.target));
+        if let (Some(b), Some(a)) = (e.stress_before, e.stress_after) {
+            t["stress"] = json!(number(t["stress"].as_f64().unwrap_or(0.0) as f32 + a - b));
+        }
+        if e.accepted && e.buff.is_some() {
+            let list = t
+                .as_object_mut()
+                .unwrap()
+                .entry("applied")
+                .or_insert_with(|| json!([]));
+            list.as_array_mut().unwrap().push(json!(e.name));
+        }
+    }
+    if targets.is_empty() {
+        targets.insert(fallback, unit_target(before, after, fallback));
+    }
+    targets.into_values().collect()
+}
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TerminalHero {
+    pub guid: u32,
+    pub formation: u32,
+    pub hp_bits: u32,
+    pub stress_bits: u32,
+}
+impl TerminalHero {
+    pub fn valid(&self) -> bool {
+        self.guid != 0
+            && matches!(self.formation, 1 | 2 | 4 | 8)
+            && f32::from_bits(self.hp_bits).is_finite()
+            && f32::from_bits(self.stress_bits).is_finite()
+    }
+}
+
+pub(super) fn terminal_party(state: &BattleState) -> Result<Vec<TerminalHero>, String> {
+    state
+        .actors
+        .iter()
+        .filter(|a| a.key.side == Side::Heroes)
+        .map(|a| {
+            let stress = state
+                .properties
+                .float(&a.document, &format!("{}/m_Stress", a.path))?;
+            Ok(TerminalHero {
+                guid: a.key.guid,
+                formation: a.formation_mask,
+                hp_bits: state.hp(a.key)?.to_bits(),
+                stress_bits: stress.to_bits(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn checkpoint(state: &BattleState) -> Json {
+    let steam = state.steam_qualification.is_some();
+    let active = state.current_actor().ok().filter(|_| state.context.phase != 0).map(|a| a.key);
+    let mut units = BTreeMap::new();
+    for a in state.actors.iter().chain(state.detached_actors.iter()) {
+        let key = format!("{:?}/{}", a.key.side, a.key.guid);
+        let mut row = BTreeMap::new();
+        for name in [
+            "current_hp",
+            "current_mode_id",
+            "stunned",
+            "controlling_actor_guid",
+            "controlling_duration",
+        ] {
+            if let Some(v) = field(state, a, &a.actor_path, name) {
+                row.insert(name, json!(v));
+            }
+        }
+        for name in [
+            "m_Stress",
+            "affliction_type_id",
+            "virtue_type_id",
+            "visited_deaths_door",
+            "has_had_heart_attack",
+        ] {
+            if let Some(v) = field(state, a, &a.path, name) {
+                row.insert(name, json!(v));
+            }
+        }
+        if let Ok(rows) = buffs(state, a) {
+            let mut b = BTreeMap::new();
+            for id in rows {
+                let path = format!("{}/buff_group/{id}", a.actor_path);
+                // Aiming only replaces the active hero's selection Buffs.
+                // Fresh skill/target qualification still uses those live rows.
+                if steam && Some(a.key) == active && a.key.side == Side::Heroes
+                    && field(state, a, &path, "source") == Some(&Value::Uint32(2)) {
+                    continue;
+                }
+                if let Ok(fields) = state.properties.children(&a.document, &path) {
+                    let mut fields = fields.into_iter()
+                        .filter_map(|k| field(state, a, &path, &k).map(|v| (k, json!(v))))
+                        .collect::<BTreeMap<_, _>>();
+                    if steam && field(state, a, &path, "stat_type") == Some(&Value::Uint32(34))
+                        && let Ok(guid) = id.parse::<u32>()
+                        && let Some(source) = state.input_context.horror_stress_sources.get(&(a.key, guid))
+                    {
+                        fields.insert("horror_stress_source".into(), json!(source));
+                    }
+                    b.insert(id, fields);
+                }
+            }
+            row.insert("buffs", json!(b));
+        }
+        if steam {
+            row.insert("immobilized", json!(a.immobilized));
+            if let Some(skip) = a.skip_combined_burn {
+                row.insert("skip_combined_burn", json!(skip));
+            }
+            if let Some(spread) = a.death_wildfire_spread {
+                row.insert("death_wildfire_spread", json!(spread));
+            }
+            if a.hero.is_some() {
+                for name in [
+                    "dd_test_survived",
+                    "deaths_door_enter_effect_round_cooldown",
+                    "is_death_heart_attack_completed",
+                ] {
+                    if let Some(value) = field(state, a, &a.path, name) {
+                        row.insert(name, json!(value));
+                    }
+                }
+            }
+            if let Some(rows) = state.live_runtime_buffs.get(&a.key) {
+                let modifiers = rows.iter().filter(|row| crate::raid_modifier011::is_modifier_row(row))
+                    .map(|row| (row.name.as_str(), checkpoint_values(row)))
+                    .collect::<Vec<_>>();
+                if !modifiers.is_empty() {
+                    row.insert("quest_modifier_buffs", json!(modifiers));
+                }
+                let companions = rows.iter().filter(|row| crate::captor011::is_companion_row(row))
+                    .map(|row| (row.name.as_str(), checkpoint_values(row)))
+                    .collect::<Vec<_>>();
+                if !companions.is_empty() {
+                    row.insert("companion_buffs", json!(companions));
+                }
+            }
+            if let Some(dazed) = field(state, a, &a.actor_path, "dazed") {
+                row.insert("dazed", json!(dazed));
+            }
+            if let Some(charges) = field(state, a, &a.actor_path, "health_damage_blocks") {
+                row.insert("health_damage_blocks", json!(charges));
+            }
+            if let Some(active) = super::supplies::checkpoint_active_supplies(state, a) {
+                row.insert("active_tracked_supplies", json!(active));
+            }
+            if let Some(count) = state.input_context.shard_dust_uses.get(&a.key) {
+                row.insert("shard_dust_uses", json!(count));
+            }
+            if a.definition.mechanics.boss.full.is_some() {
+                if let Ok(Some(guid)) = crate::captor011::attached_prisoner(state, a)
+                    && state.input_context.fallen_attached_prisoners.contains(&guid)
+                {
+                    row.insert("prisoner_fallen_off_party", json!(true));
+                }
+                for (key, path) in [
+                    ("prisoner_guid", "captor_full/prisoner_hero_roster_guid"),
+                    ("prisoner_removed_from_party", "captor_full/did_remove_hero_from_party"),
+                    ("prisoner_overstressed_at_capture", "captor_full/was_prisoner_overstressed_when_captured"),
+                    ("previous_monster_class_hp", "previous_monster_class_hp"),
+                ] {
+                    if let Some(value) = field(state, a, &a.path, path) {
+                        row.insert(key, json!(value));
+                    }
+                }
+            }
+            if a.hero.is_some()
+                && let Some(buffs) = crate::trinket_events::passive_equipment(state, a.key.guid)
+                    .filter(|buffs| !buffs.is_empty())
+            {
+                row.insert("passive_trinkets", json!(buffs.as_ref()));
+            }
+            if a.hero.is_some() {
+                if Some(a.key) != active
+                    && let Some(targets) = state.input_context.round_trinket_targets.get(&a.key.guid)
+                {
+                    let resolved = targets.iter().map(|key| {
+                        key.filter(|key| state.actors.iter().any(|actor| actor.key == *key))
+                    }).collect::<Vec<_>>();
+                    row.insert("round_trinket_targets", json!(resolved));
+                }
+                let trinkets = format!("{}/trinkets/items", a.path);
+                if let Ok(slots) = state.properties.children(&a.document, &trinkets) {
+                    let equipped = slots.iter().filter_map(|slot| {
+                        field(state, a, &format!("{trinkets}/{slot}"), "id")
+                    }).collect::<Vec<_>>();
+                    row.insert("trinkets", json!(equipped));
+                    let counts = slots.iter().filter_map(|slot| {
+                        field(state, a, &format!("{trinkets}/{slot}"), "triggers_remaining")
+                            .map(|value| (slot, json!(value)))
+                    }).collect::<BTreeMap<_, _>>();
+                    if !counts.is_empty() {
+                        row.insert("trinket_trigger_counts", json!(counts));
+                    }
+                    let transformed = slots.iter().filter_map(|slot| {
+                        let path = format!("{trinkets}/{slot}");
+                        (field(state, a, &path, "did_transform") == Some(&Value::Bool(true))).then(|| {
+                            (slot, json!({
+                                "hero_name": field(state, a, &path, "hero_name"),
+                                "previous": field(state, a, &path, "previous_trinket_id"),
+                            }))
+                        })
+                    }).collect::<BTreeMap<_, _>>();
+                    if !transformed.is_empty() {
+                        row.insert("trinket_transformations", json!(transformed));
+                    }
+                    let quest = slots.iter().filter_map(|slot| {
+                        let path = format!("{trinkets}/{slot}");
+                        let remaining = field(state, a, &path, "quest_uses_remaining");
+                        let added_buffs = field(state, a, &path, "added_buffs");
+                        if remaining.is_none() && !matches!(added_buffs, Some(Value::Words(ids)) if !ids.is_empty()) {
+                            return None;
+                        }
+                        Some((slot, json!({
+                            "remaining": remaining,
+                            "used": field(state, a, &path, "used_during_quest"),
+                            "added_buffs": added_buffs,
+                            "gained": field(state, a, &path, "trinkets_gained_count"),
+                        })))
+                    }).collect::<BTreeMap<_, _>>();
+                    if !quest.is_empty() {
+                        row.insert("trinket_quest_state", json!(quest));
+                    }
+                }
+            }
+            if a.key.side == Side::Heroes {
+                let path = format!("{}/quirks", a.path);
+                if let Ok(ids) = state.properties.children(&a.document, &path) {
+                    let clocks = ids.iter().filter_map(|id| {
+                        field(state, a, &format!("{path}/{id}"), "evolution_duration_remaining")
+                            .map(|value| (id, json!(value)))
+                    }).collect::<BTreeMap<_, _>>();
+                    if !clocks.is_empty() {
+                        row.insert("quirk_evolution_clocks", json!(clocks));
+                    }
+                    row.insert("quirks", json!(ids));
+                }
+            }
+            for collection in ["actor_dot", "battle_limited_combat_skill_uses"] {
+                let path = format!("{}/{collection}", a.actor_path);
+                let data = state.properties.subtree(&a.document, &path).ok()
+                    .and_then(|node| checkpoint_values(&node));
+                row.insert(collection, data.unwrap_or_else(|| json!({})));
+            }
+        }
+        let rank = (!state.detached_actors.iter().any(|actor| actor.key == a.key)).then(|| slot(a));
+        units.insert(key, json!({"class":a.class,"rank":rank,"values":row}));
+    }
+    let phase = if steam && state.context.phase == 30 { 29 } else { state.context.phase };
+    let queue = if steam {
+        // Store initiative semantics independently of native pointers/padding.
+        json!(state.queue.iter().map(|row| (row.actor, row.priority_bits, row.is_bonus,
+            row.skill_override, row.daze_deferred())).collect::<Vec<_>>())
+    } else {
+        json!(state.queue)
+    };
+    let battle_history = steam.then(|| {
+        ["consecutive_monster_crits", "consecutive_monster_dodges",
+            "current_hero_consecutive_miss_acc_buff"].into_iter().map(|name| {
+            let value = state.properties.value("battle-heroes", &format!("/base_root/battle/{name}")).ok();
+            (name, json!(value))
+        }).collect::<BTreeMap<_, _>>()
+    });
+    json!({"actor":active,
+        "round":state.context.round,"cursor":state.context.cursor,"phase":phase,
+        "battle_history":battle_history,
+        "last_combat_actout":if steam {state.input_context.last_combat_actout} else {None},
+        "last_combat_reaction":if steam {state.input_context.attack_comment_history()} else {None},
+        "torch":state.context.torch_bits,"queue":queue,"units":units,"rng":state.rng.snapshot(),
+        "plain_torch":state.input_context.plain_torch,
+        "bloodlight_torch":state.input_context.bloodlight_torch,
+        "torch_burn_down_enabled":state.input_context.torch_burn_down_enabled,
+        "monster_death":if steam {crate::monster_life::describe(state)} else {Json::Null},
+        "quest_modifier":crate::raid_modifier011::checkpoint(state),
+        "farm_wave":crate::farm_wave::checkpoint(state),
+        "controlled_burn_entries":state.input_context.controlled_burns,
+        "inventory":inventory(state),
+        "inventory_trinket_triggers":state.party.slots.iter().filter_map(|slot| {
+            let item = slot.item.as_ref()?;
+            crate::trinket_events::depletes_in_bag(&item.item_type, &item.id)
+                .then(|| (&item.id, item.fields.get("triggers_remaining")))
+        }).collect::<Vec<_>>(),
+        "retained":state.input_context.retained_skills.iter()
+            .filter(|(key,_)| !steam || Some(**key) != active
+                && !state.detached_actors.iter().any(|hero| hero.key == **key))
+            .collect::<Vec<_>>(),
+        "prior_uses":state.input_context.hero_skill_uses.as_ref().map(|rows|rows.iter().map(|u|
+            (u.round,u.cursor,u.actor,u.skill_hash,u.invalidating)).collect::<Vec<_>>())})
+}
+
+#[derive(Clone)]
+pub(super) struct ExecutionCheckpoint {
+    pub exact: String,
+    pub playback: String,
+    phase: u32,
+}
+
+pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint {
+    let digest = |value: &Json| format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
+    let mut state = checkpoint(battle);
+    let exact = digest(&state);
+    if battle.steam_qualification.is_some() {
+        // Native Buff keys are local allocation IDs. Rebuilding selection
+        // Buffs can advance the allocator even after those rows are gone.
+        // Compare all still-active rows in native storage order, including
+        // source, rules and durations. Checkpoint construction already
+        // resolves the GUID-indexed Horror source to its owning row.
+        for actor in battle.actors.iter().chain(battle.detached_actors.iter()) {
+            let key = format!("{:?}/{}", actor.key.side, actor.key.guid);
+            let values = state["units"][&key]["values"].as_object_mut().unwrap();
+            let Some(rows) = values.get_mut("buffs").and_then(Json::as_object_mut) else {
+                continue;
+            };
+            let Ok(ids) = buffs(battle, actor) else { continue };
+            if rows.keys().any(|id| id.parse::<u32>().is_err()) {
+                continue;
+            }
+            let ordered = ids.into_iter().filter_map(|id| rows.remove(&id)).collect::<Vec<_>>();
+            debug_assert!(rows.is_empty());
+            values.insert("buffs".into(), json!(ordered));
+        }
+    }
+    ExecutionCheckpoint { exact, playback: digest(&state), phase: battle.context.phase }
+}
+
+fn checkpoint_values(node: &crate::native_tree::Node) -> Option<Json> {
+    if let Ok(value) = node.value() {
+        return Some(json!(value));
+    }
+    let fields = node.children().ok()?.iter()
+        .map(|child| Some((child.name.clone(), checkpoint_values(child)?)))
+        .collect::<Option<serde_json::Map<String, Json>>>()?;
+    Some(Json::Object(fields))
+}
+pub(super) fn inventory(state: &BattleState) -> Vec<Json> {
+    let mut counts = BTreeMap::new();
+    for item in state
+        .party
+        .slots
+        .iter()
+        .filter_map(|s| s.item.as_ref())
+        .filter(|i| i.item_type == "supply" || super::supplies::is_combat_supply(&i.item_type, &i.id))
+    {
+        *counts.entry(&item.id).or_insert(0) += item.amount;
+    }
+    counts
+        .into_iter()
+        .map(|(item, count)| json!({"item":item,"count":count}))
+        .collect()
+}
+pub(super) type Loot = BTreeMap<(String, String), i64>;
+
+pub(super) fn newly_earned_loot<'a>(loot: &'a Loot, transferred: &Loot) -> Cow<'a, Loot> {
+    if transferred.is_empty() {
+        return Cow::Borrowed(loot);
+    }
+    let mut earned = loot.clone();
+    earned.retain(|key, amount| {
+        *amount -= transferred.get(key).copied().unwrap_or(0);
+        *amount > 0
+    });
+    Cow::Owned(earned)
+}
+
+pub(super) fn loot(state: &BattleState) -> Result<Loot, String> {
+    let doc = "persist.raid.json";
+    let path = "/base_root/loot/result/inventory_system/items";
+    let mut items = Loot::new();
+    for row in state.properties.children(doc, path)? {
+        let field = |name| state.properties.value(doc, &format!("{path}/{row}/{name}"));
+        let (Value::String(kind), Value::String(id), Value::Int32(amount)) =
+            (field("type")?, field("id")?, field("amount")?)
+        else {
+            return Err("战利品条目类型未知".into());
+        };
+        if *amount <= 0 {
+            return Err("战利品数量无效".into());
+        }
+        *items.entry((kind.clone(), id.clone())).or_default() += i64::from(*amount);
+    }
+    Ok(items)
+}
+pub(super) fn display(
+    route: &Route,
+    initial: &Summary,
+    rank: usize,
+    settings: &Settings,
+    tags: &[&str],
+    execution_root: Option<&ExecutionCheckpoint>,
+) -> Json {
+    let mut steps = Vec::new();
+    let mut decision_steps = Vec::new();
+    let mut checkpoint = execution_root.cloned();
+    for leg in &route.legs {
+        let mut decision = json!({
+            "round": leg.round, "cursor": leg.cursor, "actor_guid": leg.actor.guid,
+            "step": steps.len(),
+        });
+        if let Some(current) = checkpoint.take() {
+            let after = execution_checkpoint(&leg.after);
+            decision["checkpoint"] = json!(current.playback);
+            decision["exact_checkpoint"] = json!(current.exact);
+            decision["after_action_checkpoint"] = json!(after.playback);
+            decision["keep_selected"] = json!(matches!(leg.choice, super::Choice::Skill(_, _, true, _)));
+            if matches!(leg.choice, super::Choice::Skill(..)) {
+                decision["selection_phase"] = json!(current.phase);
+            }
+            checkpoint = Some(after);
+        }
+        decision_steps.push(decision);
+        for step in &leg.steps {
+            let mut step = step.clone();
+            step["n"] = json!(steps.len());
+            if step["n"] == 0 && matches!(leg.choice, super::Choice::Skill(_, _, true, _)) {
+                step["keep_selected"] = json!(true);
+            }
+            if !steps.is_empty() && step["kind"] == "pass" {
+                step["confirm_dispatch"] = json!(true);
+            }
+            steps.push(step);
+        }
+    }
+    let mut used = BTreeMap::new();
+    for step in steps.iter().filter(|step| step["kind"] == "item") {
+        if let Some(item) = step["id"].as_str() {
+            *used.entry(item).or_insert(0) += 1;
+        }
+    }
+    let used = used.into_iter().map(|(item, count)| json!({"item":item,"count":count})).collect::<Vec<_>>();
+    let boss_boundary_only = route.state.context.phase != 0 && crate::farm_wave::boss_search_defeated(&route.state);
+    let loot_reason = (settings.loot_preview && route.loot.is_none() && !boss_boundary_only).then(|| {
+        route
+            .state
+            .route_loot_error
+            .as_deref()
+            .unwrap_or("尚未取得可预测的战利品结算")
+    });
+    let loot = route.loot.as_ref().map(|items| {
+        items
+            .iter()
+            .map(|(key @ (kind, id), amount)| json!({
+                "kind":kind,"item":id,"amount":amount,
+                "recovered_amount":route.state.input_context.transferred_loot.get(key).copied().unwrap_or(0),
+            }))
+            .collect::<Vec<_>>()
+    });
+    let mut casualties = Vec::new();
+    let diseases = route.summary.heroes.iter().flat_map(|hero| {
+        let before = initial.heroes.iter().find(|old| old.key == hero.key);
+        hero.lasting.iter().filter(move |id| {
+            !matches!(id.as_str(), "visited_deaths_door" | "has_had_heart_attack")
+                && !before.is_some_and(|old| old.lasting.contains(*id))
+        }).map(move |id| json!({"hero":hero.view["name"],"id":id}))
+    }).collect::<Vec<_>>();
+    let mut listed = std::collections::BTreeSet::new();
+    for step in &steps {
+        for target in step["targets"].as_array().into_iter().flatten() {
+            if target["side"] != "hero" || target["killed"] != true {
+                continue;
+            }
+            let Some(guid) = target["guid"].as_u64() else { continue };
+            if listed.insert(guid) {
+                let hero = route.summary.heroes.iter().find(|hero| u64::from(hero.key.guid) == guid);
+                casualties.push(json!({"guid":guid,"round":step["round"],"step":step["n"],
+                    "name":hero.and_then(|hero| hero.view["name"].as_str()),"hero":target["unit"]}));
+            }
+        }
+    }
+    json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
+        "continued_from":route.continued_from,
+        "coverage":if route.ended{"complete"}else{"partial"},"loot":loot,"loot_reason":loot_reason,
+        "casualties":casualties,"new_diseases":diseases,
+        "stop":route.stop.as_ref().map(|r|json!({"after_step":steps.len().saturating_sub(1),"reason":r})),
+        "totals":{"rounds":route.summary.round.saturating_sub(initial.round)+1,"deaths":route.summary.dead(),
+            "deaths_door":route.doors,"deathblow_checks":route.deathblow_checks,
+            "afflictions":route.afflictions,"lasting":route.lasting,
+            "battle_loss":number((route.summary.battle_loss()-initial.battle_loss()) as f32/10.0),
+            "hp_lost":number((initial.hp()-route.summary.hp()) as f32/10.0),
+            "remaining_dot":route.ended.then(||route.summary.remaining_dot_tenths() as f64 / 10.0),
+            "stress":number((route.summary.stress()-initial.stress()) as f32/10.0),"supplies_used":used},
+        "steps":steps,"decision_steps":decision_steps,
+        "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()})
+}
