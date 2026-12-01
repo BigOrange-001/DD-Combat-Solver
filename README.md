@@ -14,6 +14,8 @@
 
 适用 Windows x64、Steam Build `26437048`（引擎 `28385`）。需要 Microsoft Edge。EXE 自带 Python 运行环境。
 
+Steam 创意工坊兼容经检查的皮肤、色彩和加速模组，例如 Fully Lit Darkness 和 Faster Dungeon。只调整原版物品堆叠上限的模组也受支持，战利品预览和路线排序会使用修改后的上限。包含战斗规则、数值或随机流程变动的模组仍需核对，避免给出错误路线。
+
 ## 从源码构建
 
 准备 64 位 Python、Rust、MSVC x64 构建工具、Windows SDK 和 .NET 9 SDK。在仓库根目录运行以下命令。EXE 生成在 `work/release/`。

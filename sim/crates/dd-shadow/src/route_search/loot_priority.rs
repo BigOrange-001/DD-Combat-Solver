@@ -60,7 +60,7 @@ impl Rules {
                 _ => 0,
             };
             let value = ItemValue { limit, gold };
-            if !(1..=1_000_000).contains(&limit) || !(0..=1_000_000).contains(&gold)
+            if !(1..=i64::from(i32::MAX)).contains(&limit) || !(0..=1_000_000).contains(&gold)
                 || values.insert(key.clone(), value).is_some_and(|previous| previous != value)
             {
                 ambiguous.insert(key);
@@ -79,7 +79,7 @@ impl Rules {
                     && text(row, "item_id")?.is_empty()
                 {
                     let amount = text(row, "amount")?.parse::<i64>().map_err(|e| e.to_string())?;
-                    if (0..=1_000_000).contains(&amount) {
+                    if (0..=i64::from(i32::MAX)).contains(&amount) {
                         amounts.insert(amount);
                     }
                 }

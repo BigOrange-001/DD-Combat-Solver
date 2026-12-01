@@ -14,7 +14,11 @@ use crate::{
     trait_history::PermanentBuff,
     upgrade_source::Source,
 };
-use dd_data::combat::GameData;
+use dd_data::{
+    combat::GameData,
+    content::ContentConfig,
+    prepared004::{InventoryStackFiles, inventory_stack_path},
+};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -301,6 +305,7 @@ pub struct Importer {
     watch: Option<source_watch::Watches>,
     checked_campaign: Option<Vec<u8>>,
     verified_mods: Option<Vec<(String, String)>>,
+    verified_stack_files: InventoryStackFiles,
     saved: BTreeMap<&'static str, (Vec<u8>, File)>,
     roster_kill_offsets: Option<(String, Arc<BTreeMap<u32, Option<usize>>>)>,
     schema: Result<Schema, String>,
@@ -318,6 +323,7 @@ impl Importer {
             watch: None,
             checked_campaign: None,
             verified_mods: None,
+            verified_stack_files: InventoryStackFiles::new(),
             saved: BTreeMap::new(),
             roster_kill_offsets: None,
             schema: Schema::registered(),
@@ -372,8 +378,11 @@ impl Importer {
                 })
                 .collect::<Result<Vec<_>, String>>()
                 .ok();
-            if manifests.is_none() || self.verified_mods != manifests {
-                check_workshop(game_doc, &self.game_root, &mut self.watch)?;
+            if manifests.is_none() || self.verified_mods != manifests
+                || self.game.as_ref().is_none_or(|game| game.overlay.config != config)
+            {
+                self.verified_stack_files =
+                    check_workshop(game_doc, &self.game_root, &config, &mut self.watch)?;
                 self.verified_mods = manifests;
             }
             self.checked_campaign = Some(raw.to_vec());
@@ -382,6 +391,7 @@ impl Importer {
         // while the current inventory and source bytes still match them.
         let cached_game = self.game.as_ref().filter(|game| {
             game.overlay.config == config
+                && game.overlay.matches_inventory_stack_files004(&self.verified_stack_files)
                 && game.overlay.prepared_valid004()
                 && (unchanged || game.overlay.check_prepared004().is_ok())
         });
@@ -390,7 +400,9 @@ impl Importer {
             game.clone()
         } else {
             self.game = None;
-            let game = GameData::load_frozen004(&self.game_root, config)?.share();
+            let game = GameData::load_frozen_with_inventory_stacks004(
+                &self.game_root, config, &self.verified_stack_files,
+            )?.share();
             crate::prepared_data::prepare(&game)?;
             self.game = Some(game.clone());
             game
@@ -819,10 +831,78 @@ fn uint(raw: &Json) -> Result<u32, String> {
         .ok_or("Steam live u32 is missing or invalid".into())
 }
 
-fn check_workshop(game_doc: &Document, game_root: &Path, watch: &mut Option<source_watch::Watches>) -> Result<(), String> {
+fn is_presentation_file(relative: &Path) -> bool {
+    let extension = relative.extension().and_then(|s| s.to_str());
+    // Top-level text files are Workshop documentation, outside the game's data directories.
+    if relative.components().count() == 1
+        && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+    {
+        return true;
+    }
+    extension.is_some_and(|ext| {
+        ["png", "dds", "atlas", "skel", "psd", "xml"]
+            .iter()
+            .any(|asset| ext.eq_ignore_ascii_case(asset))
+    }) || relative.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".art.darkest"))
+        || relative == Path::new("scripts/layout/panel.map.darkest")
+        || relative == Path::new("scripts/starting_save/persist.curio_tracker.json")
+}
+
+fn is_shared_rules_file(relative: &Path) -> bool {
+    relative.parent() == Some(Path::new("shared"))
+        && relative.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".rules.json"))
+}
+
+fn is_timing_rules(raw: &[u8]) -> bool {
+    // The engine loads these rules by key. A Workshop author can choose any file name.
+    const KEYS: &[&str] = &[
+        "time_scale_combat",
+        "m_ForwardAcceleration",
+        "m_ReverseAcceleration",
+        "m_MaxForwardSpeed",
+        "m_MaxReverseSpeed",
+        "m_Deceleration",
+    ];
+    serde_json::from_slice::<serde_json::Map<String, Json>>(raw).is_ok_and(|rows| {
+        rows.iter().all(|(key, value)| {
+            KEYS.contains(&key.as_str())
+                && value.as_f64().is_some_and(|v| {
+                    let native = v as f32;
+                    native.is_finite() && native > 0.0
+                })
+        })
+    })
+}
+
+fn stage_coach_roster_only(stock: &[u8], modified: &[u8]) -> bool {
+    fn without_roster_amounts(raw: &[u8]) -> Option<Json> {
+        let mut data: Json = serde_json::from_slice(raw).ok()?;
+        let stores = data.pointer_mut("/data/stores")?.as_array_mut()?;
+        let recruit = stores.iter_mut().find(|store| store["id"] == "hero_recruit")?;
+        let upgrades = recruit.pointer_mut("/data/roster_size_upgrades")?.as_array_mut()?;
+        for upgrade in upgrades {
+            let amount = upgrade.get_mut("amount")?;
+            if !amount.as_i64().is_some_and(|n| n > 0 && i32::try_from(n).is_ok()) {
+                return None;
+            }
+            *amount = Json::Null;
+        }
+        Some(data)
+    }
+    without_roster_amounts(stock)
+        .is_some_and(|stock| without_roster_amounts(modified).as_ref() == Some(&stock))
+}
+
+fn check_workshop(
+    game_doc: &Document,
+    game_root: &Path,
+    config: &ContentConfig,
+    watch: &mut Option<source_watch::Watches>,
+) -> Result<InventoryStackFiles, String> {
     let manifests = game_doc.children("/base_root/applied_ugcs_1_0")?;
+    let mut stack_files = InventoryStackFiles::new();
     if manifests.is_empty() {
-        return Ok(());
+        return Ok(stack_files);
     }
     let steamapps = game_root
         .parent()
@@ -858,6 +938,9 @@ fn check_workshop(game_doc: &Document, game_root: &Path, watch: &mut Option<sour
             {
                 return Err("创意工坊文件路径未知".into());
             }
+            if is_presentation_file(relative) {
+                continue;
+            }
             let file = root.join(relative);
             if watch.as_mut().is_some_and(|w| !w.covers_file(&file)) { *watch = None; }
             if fs::metadata(&file).map_err(|e| e.to_string())?.len()
@@ -891,45 +974,81 @@ fn check_workshop(game_doc: &Document, game_root: &Path, watch: &mut Option<sour
                 {
                     continue;
                 }
-            } else if matches!(
-                path,
-                "shared/combatspeed.rules.json" | "shared/walkspeed.rules.json"
-            ) {
-                let values: Json =
-                    serde_json::from_slice(&read(&file)?).map_err(|e| e.to_string())?;
-                let allowed = if path.contains("combatspeed") {
-                    &["time_scale_combat"][..]
-                } else {
-                    &[
-                        "m_ForwardAcceleration",
-                        "m_ReverseAcceleration",
-                        "m_MaxForwardSpeed",
-                        "m_MaxReverseSpeed",
-                        "m_Deceleration",
-                    ][..]
-                };
-                if values.as_object().is_some_and(|rows| {
-                    rows.iter().all(|(key, value)| {
-                        allowed.contains(&key.as_str())
-                            && value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0)
-                    })
-                }) {
+            } else if relative == Path::new("heroes/musketeer/musketeer.override.darkest")
+                && config.packages.iter().any(|package| package == "musketeer")
+            {
+                let stock = game_root.join("dlc/445700_musketeer").join(relative);
+                if read(&stock)? == read(&file)? {
+                    if watch.as_mut().is_some_and(|w| !w.covers_file(&stock)) {
+                        *watch = None;
+                    }
                     continue;
                 }
-            } else if path == "scripts/layout/panel.map.darkest"
-                || path == "scripts/starting_save/persist.curio_tracker.json"
-                || path.ends_with(".art.darkest")
-                || relative
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| matches!(s, "png" | "dds" | "atlas" | "skel" | "psd" | "xml"))
-            {
+            } else if relative.ends_with("campaign/town/buildings/stage_coach/stage_coach.building.json") {
+                let stock = game_root.join(relative);
+                if stage_coach_roster_only(&read(&stock)?, &read(&file)?) {
+                    if watch.as_mut().is_some_and(|w| !w.covers_file(&stock)) {
+                        *watch = None;
+                    }
+                    continue;
+                }
+            } else if is_shared_rules_file(relative) && is_timing_rules(&read(&file)?) {
+                continue;
+            } else if inventory_stack_path(path) {
+                let modified = read(&file)?;
+                if let Some((_, previous)) = stack_files.get(path) {
+                    if *previous != modified {
+                        return Err(format!("多个创意工坊模组改了同一个堆叠文件：{path}"));
+                    }
+                } else {
+                    stack_files.insert(path.to_owned(), (file, modified));
+                }
                 continue;
             }
             return Err(format!("创意工坊修改了尚未核对的游戏数据：{path}"));
         }
     }
-    Ok(())
+    Ok(stack_files)
+}
+
+#[cfg(test)]
+mod workshop_tests {
+    use super::*;
+
+    #[test]
+    fn timing_rules_are_checked_by_content() {
+        assert!(is_shared_rules_file(Path::new("shared/fasterdungeoncombat.rules.json")));
+        assert!(is_shared_rules_file(Path::new("shared/fasterdungeonforward.rules.json")));
+        assert!(!is_shared_rules_file(Path::new("shared/other.json")));
+        assert!(is_timing_rules(br#"{"time_scale_combat":2.0}"#));
+        assert!(is_timing_rules(br#"{"m_MaxForwardSpeed":750.0,"m_MaxReverseSpeed":500.0}"#));
+        assert!(!is_timing_rules(br#"{"time_scale_combat":2.0,"ambush_torch_reduction":0}"#));
+        assert!(!is_timing_rules(br#"{"time_scale_combat":1e100}"#));
+    }
+
+    #[test]
+    fn presentation_files_leave_game_data_unclassified() {
+        assert!(is_presentation_file(Path::new("Fully Lit Darkness - Legality.txt")));
+        assert!(is_presentation_file(Path::new("dungeons/crypts/colour_grade_0.png")));
+        assert!(is_presentation_file(Path::new("heroes/jester/jester_A/sprite.PNG")));
+        assert!(is_presentation_file(Path::new("heroes/jester/jester.art.darkest")));
+        assert!(!is_presentation_file(Path::new("heroes/jester/jester.info.darkest")));
+        assert!(!is_presentation_file(Path::new("shared/combat.txt")));
+    }
+
+    #[test]
+    fn stage_coach_allows_roster_capacity_changes_only() {
+        let stock = json!({"data": {"stores": [{"id": "hero_recruit", "data": {
+            "roster_size_upgrades": [{"amount": 9}],
+            "number_of_recruits_upgrades": [{"amount": 2}]
+        }}]}});
+        let mut modified = stock.clone();
+        modified["data"]["stores"][0]["data"]["roster_size_upgrades"][0]["amount"] = json!(21);
+        let stock = stock.to_string();
+        assert!(stage_coach_roster_only(stock.as_bytes(), modified.to_string().as_bytes()));
+        modified["data"]["stores"][0]["data"]["number_of_recruits_upgrades"][0]["amount"] = json!(4);
+        assert!(!stage_coach_roster_only(stock.as_bytes(), modified.to_string().as_bytes()));
+    }
 }
 
 fn array(raw: &Json) -> Result<&Vec<Json>, String> {

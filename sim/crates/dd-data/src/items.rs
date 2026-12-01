@@ -71,7 +71,7 @@ impl Supply {
                 .id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || !(1..=10000).contains(&self.stack_limit)
+            || !(1..=i32::MAX as u32).contains(&self.stack_limit)
             || self.consume_priority > 10000
             || (self.consume_priority > 0
                 && self.effects.is_empty()
