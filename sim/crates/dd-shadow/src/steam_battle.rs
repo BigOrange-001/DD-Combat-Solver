@@ -367,23 +367,13 @@ impl Importer {
             self.verified_mods = None;
         }
         if self.checked_campaign.as_deref() != Some(raw) {
-            let manifests = game_doc
-                .children("/base_root/applied_ugcs_1_0")?
-                .iter()
-                .map(|row| {
-                    Ok((
-                        game_doc.string(&format!("{}/name", row.path))?,
-                        game_doc.string(&format!("{}/source", row.path))?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .ok();
-            if manifests.is_none() || self.verified_mods != manifests
+            let manifests = applied_workshop_mods(game_doc)?;
+            if self.verified_mods.as_ref() != Some(&manifests)
                 || self.game.as_ref().is_none_or(|game| game.overlay.config != config)
             {
                 self.verified_stack_files =
-                    check_workshop(game_doc, &self.game_root, &config, &mut self.watch)?;
-                self.verified_mods = manifests;
+                    check_workshop(&manifests, &self.game_root, &config, &mut self.watch)?;
+                self.verified_mods = Some(manifests);
             }
             self.checked_campaign = Some(raw.to_vec());
         }
@@ -893,13 +883,26 @@ fn stage_coach_roster_only(stock: &[u8], modified: &[u8]) -> bool {
         .is_some_and(|stock| without_roster_amounts(modified).as_ref() == Some(&stock))
 }
 
+fn applied_workshop_mods(game_doc: &Document) -> Result<Vec<(String, String)>, String> {
+    let Some(manifest) = game_doc.children("/base_root")?.into_iter()
+        .find(|field| field.name == "applied_ugcs_1_0")
+    else {
+        return Ok(Vec::new());
+    };
+    game_doc.children(&manifest.path)?.iter().map(|row| {
+        Ok((
+            game_doc.string(&format!("{}/name", row.path))?,
+            game_doc.string(&format!("{}/source", row.path))?,
+        ))
+    }).collect()
+}
+
 fn check_workshop(
-    game_doc: &Document,
+    manifests: &[(String, String)],
     game_root: &Path,
     config: &ContentConfig,
     watch: &mut Option<source_watch::Watches>,
 ) -> Result<InventoryStackFiles, String> {
-    let manifests = game_doc.children("/base_root/applied_ugcs_1_0")?;
     let mut stack_files = InventoryStackFiles::new();
     if manifests.is_empty() {
         return Ok(stack_files);
@@ -909,11 +912,10 @@ fn check_workshop(
         .and_then(Path::parent)
         .ok_or("Steam library root missing")?;
     let workshop = steamapps.join("workshop/content/262060");
-    for manifest in manifests {
-        let name = game_doc.string(&format!("{}/name", manifest.path))?;
+    for (name, source) in manifests {
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_digit())
-            || game_doc.string(&format!("{}/source", manifest.path))? != "Steam"
+            || source != "Steam"
         {
             return Err("当前战役使用了尚未核对的本地模组。".into());
         }
@@ -1014,6 +1016,16 @@ fn check_workshop(
 #[cfg(test)]
 mod workshop_tests {
     use super::*;
+
+    #[test]
+    fn campaign_without_workshop_manifest_has_no_applied_mods() {
+        let mut doc = Document::parse(&crate::native_dson::tests::sample()).unwrap();
+        assert!(applied_workshop_mods(&doc).unwrap().is_empty());
+
+        doc.fields[1].name = "applied_ugcs_1_0".into();
+        doc.fields[1].path = "/base_root/applied_ugcs_1_0".into();
+        assert!(applied_workshop_mods(&doc).unwrap_err().contains("missing native object"));
+    }
 
     #[test]
     fn timing_rules_are_checked_by_content() {

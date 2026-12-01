@@ -1,7 +1,7 @@
 """Show whole-battle routes for a Steam single-player campaign."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import ctypes as C
 from ctypes import wintypes as W
 from datetime import datetime, timezone
@@ -880,10 +880,42 @@ def matching_games(exe):
     return [pid for pid, path in running_darkest_images() if Path(path) == exe]
 
 
+@contextmanager
+def hud_session_lock(lock):
+    no_redirect(lock)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    # Earlier launchers used an empty marker without holding a handle.
+    if lock.exists() and has_game_mapping():
+        raise RuntimeError("已有战斗求解器会话。请先退出旧版求解器和游戏，再启动新版。")
+
+    create_file = K.CreateFileW
+    create_file.argtypes = (W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE)
+    create_file.restype = W.HANDLE
+    delete_access = 0x00010000
+    open_always = 4
+    delete_on_close = 0x04000000
+    handle = create_file(str(lock), delete_access, 0, None, open_always, delete_on_close, None)
+    if handle == C.c_void_p(-1).value:
+        error = C.get_last_error()
+        if error in (32, 303):  # Sharing violation or delete pending.
+            raise RuntimeError("战斗求解器已在运行。请使用已打开的实例。")
+        raise C.WinError(error)
+    try:
+        yield
+    finally:
+        K.CloseHandle(handle)
+
+
 def run_hud(exe, folder, profile):
     with exe.open("rb") as image:
         if hashlib.file_digest(image, "sha256").hexdigest() != IMAGE_SHA256:
             raise RuntimeError("当前 Steam 游戏不属于已核对的面板版本。")
+    lock = WORK / "steam-hud/session.lock"
+    with hud_session_lock(lock):
+        return run_locked_hud(exe, folder, profile, lock.parent)
+
+
+def run_locked_hud(exe, folder, profile, hud_dir):
     already_running = matching_games(exe)
     target = exe.with_name(HUD_DLL.name)
     no_redirect(target)
@@ -892,10 +924,6 @@ def run_hud(exe, folder, profile):
         raise RuntimeError("游戏已安装另一个 dbghelp.dll，请先保留并处理已有加载器。")
     if already_running and (len(already_running) != 1 or not target.is_file() or not has_game_mapping()):
         raise RuntimeError("请正常退出 Steam 游戏，再运行游戏内面板启动器。")
-    lock = WORK / "steam-hud/session.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("x"):
-        pass
     hud = None
     try:
         hud = GameHud(WORK, SHARED / "task012/hud-python")
@@ -916,7 +944,7 @@ def run_hud(exe, folder, profile):
                     boot_error = error
                 else:
                     try:
-                        (lock.parent / "last-launch.json").write_text(json.dumps({
+                        (hud_dir / "last-launch.json").write_text(json.dumps({
                             "steam_build": STEAM_BUILD, "engine_build": ENGINE_BUILD, "exe_sha256": IMAGE_SHA256,
                             "dll_sha256": hashlib.sha256(data).hexdigest(), "pid": memory.pid,
                             "dlc": sorted(p.name for p in folder.glob("dlc/*") if p.is_dir()),
@@ -934,7 +962,6 @@ def run_hud(exe, folder, profile):
             hud.close()
         if not matching_games(exe) and target.is_file() and target.read_bytes() == data:
             target.unlink()
-        lock.unlink(missing_ok=True)
 
 
 def main(argv=None):
