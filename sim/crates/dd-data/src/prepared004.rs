@@ -1,6 +1,10 @@
 //! Explicit immutable source generation for the independent shadow kernel.
 //! Loading/validation may read files. Prepared lookup never probes the disk.
-use crate::{combat::Result, overlay::Overlay};
+use crate::{
+    combat::{Result, flag, text},
+    darkest::{Record, parse_str},
+    overlay::Overlay,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -19,21 +23,18 @@ pub fn inventory_stack_path(relative: &str) -> bool {
             || relative.ends_with(".inventory.extra_stack_limits.darkest"))
 }
 
-fn inventory_stack_only(relative: &str, original: &[u8], modified: &[u8]) -> bool {
-    use crate::darkest::{Record, parse_str};
+fn inventory_override_supported(relative: &str, original: &[u8], modified: &[u8]) -> bool {
+    if relative.ends_with(".inventory.items.darkest") {
+        return item_overrides_supported(original, modified);
+    }
 
-    let (key, field, minimum) = if relative.ends_with(".inventory.items.darkest") {
-        ("inventory_item", "base_stack_limit", 1)
-    } else {
-        ("extra_stack_limit", "amount", 0)
-    };
     let without_limits = |raw: &[u8]| -> Option<Vec<Record>> {
         let mut doc = parse_str(std::str::from_utf8(raw).ok()?);
         if !doc.warnings.is_empty() || doc.records.is_empty() {
             return None;
         }
         for row in &mut doc.records {
-            if row.key != key {
+            if row.key != "extra_stack_limit" {
                 return None;
             }
             row.line = 0;
@@ -41,9 +42,9 @@ fn inventory_stack_only(relative: &str, original: &[u8], modified: &[u8]) -> boo
             if row.params.windows(2).any(|pair| pair[0].name == pair[1].name) {
                 return None;
             }
-            let limit = row.params.iter_mut().find(|param| param.name == field)?;
+            let limit = row.params.iter_mut().find(|param| param.name == "amount")?;
             let [value] = limit.values.as_mut_slice() else { return None };
-            if value.quoted || !value.text.parse::<i32>().is_ok_and(|n| n >= minimum) {
+            if value.quoted || !value.text.parse::<i32>().is_ok_and(|n| n >= 0) {
                 return None;
             }
             limit.values.clear();
@@ -52,6 +53,88 @@ fn inventory_stack_only(relative: &str, original: &[u8], modified: &[u8]) -> boo
     };
     without_limits(original)
         .is_some_and(|original| without_limits(modified).as_ref() == Some(&original))
+}
+
+fn comparable_items(raw: &[u8]) -> Option<BTreeMap<(String, String), Record>> {
+    let doc = parse_str(std::str::from_utf8(raw).ok()?);
+    if !doc.warnings.is_empty() || doc.records.is_empty() {
+        return None;
+    }
+    let mut items = BTreeMap::new();
+    for mut row in doc.records {
+        if row.key != "inventory_item" {
+            return None;
+        }
+        row.params.sort_by(|a, b| a.name.cmp(&b.name));
+        if row.params.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            return None;
+        }
+        let kind = text(&row, "type").ok()?.to_owned();
+        let id = text(&row, "id").ok()?.to_owned();
+        for (field, range) in [
+            ("base_stack_limit", 1..=i32::MAX),
+            ("sell_gold_value", 0..=1_000_000),
+        ] {
+            let Some(param) = row.param(field) else {
+                if field == "base_stack_limit" || kind == "gem" {
+                    return None;
+                }
+                continue;
+            };
+            let [value] = param.values.as_slice() else { return None };
+            if value.quoted || !value.text.parse::<i32>().is_ok_and(|n| range.contains(&n)) {
+                return None;
+            }
+        }
+        if kind == "gem" {
+            flag(&row, "can_modify_stack_limit", true).ok()?;
+        }
+        row.line = 0;
+        row.params.retain(|param| {
+            param.name != "base_stack_limit"
+                && param.name != "sell_gold_value"
+                && !(kind == "gem" && param.name == "can_modify_stack_limit")
+        });
+        if items.insert((kind, id), row).is_some() {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+fn item_overrides_supported(original: &[u8], modified: &[u8]) -> bool {
+    let (Some(original), Some(mut modified)) = (comparable_items(original), comparable_items(modified))
+    else {
+        return false;
+    };
+    for (key, mut stock) in original {
+        let Some(item) = modified.remove(&key) else { return false };
+        // Removing both flags disables stress act-out consumption of this supply.
+        if key.0 == "supply" && item.param("act_out_consume_priority").is_none()
+            && stock.param("act_out_consume_priority").is_some()
+            && stock.param("sequential_use_effects").is_none()
+        {
+            stock.params.retain(|param| param.name != "act_out_consume_priority"
+                && !(param.name == "replace_buffs" && item.param("replace_buffs").is_none()));
+        }
+        if stock != item {
+            return false;
+        }
+    }
+    modified.into_iter().all(|((kind, _), row)| {
+        matches!(kind.as_str(), "quest_item" | "estate" | "estate_currency")
+            && row.params.iter().all(|param| match param.name.as_str() {
+                "type" | "id" => true,
+                "purchase_gold_value" => text(&row, &param.name) == Ok("0"),
+                "estate_can_be_provision" | "use_id_take_sfx" => {
+                    kind == "estate" && flag(&row, &param.name, false).is_ok()
+                }
+                "tutorial_id" | "sfx_override" => {
+                    kind == "estate" && text(&row, &param.name).is_ok()
+                }
+                _ => false,
+            })
+    })
 }
 
 #[derive(Debug)]
@@ -143,8 +226,8 @@ impl Overlay {
             let slot = files
                 .get_mut(&(relative.clone(), *layer))
                 .ok_or_else(|| format!("找不到堆叠文件的原版数据：{relative}"))?;
-            if !inventory_stack_path(relative) || !inventory_stack_only(relative, slot, modified) {
-                return Err(format!("创意工坊堆叠文件还有其他改动：{relative}"));
+            if !inventory_stack_path(relative) || !inventory_override_supported(relative, slot, modified) {
+                return Err(format!("创意工坊物品文件包含暂不支持的改动：{relative}"));
             }
             hashes.insert(
                 path.to_string_lossy().into_owned(),
@@ -244,7 +327,7 @@ impl Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::inventory_stack_only;
+    use super::inventory_override_supported;
 
     #[test]
     fn inventory_overrides_only_change_stack_values() {
@@ -253,9 +336,30 @@ mod tests {
         let larger = br#"inventory_item: .base_stack_limit 10000 .type "supply" .id "bandage" .replace_buffs true"#;
         let mixed = br#"inventory_item: .type "supply" .id "bandage" .base_stack_limit 10000"#;
         let invalid = br#"inventory_item: .type "supply" .id "bandage" .base_stack_limit 0 .replace_buffs true"#;
-        assert!(inventory_stack_only(path, stock, larger));
-        assert!(!inventory_stack_only(path, stock, mixed));
-        assert!(!inventory_stack_only(path, stock, invalid));
+        assert!(inventory_override_supported(path, stock, larger));
+        assert!(!inventory_override_supported(path, stock, mixed));
+        assert!(!inventory_override_supported(path, stock, invalid));
+    }
+
+    #[test]
+    fn inventory_overrides_allow_modded_gem_prices_and_stack_flags() {
+        let path = "inventory/base.gem.inventory.items.darkest";
+        let stock = br#"inventory_item: .type "gem" .id "idol" .base_stack_limit 1 .can_modify_stack_limit false .sell_gold_value 4000"#;
+        let modified = br#"inventory_item: .type "gem" .id "idol" .base_stack_limit 50 .sell_gold_value 6175"#;
+        let invalid = br#"inventory_item: .type "gem" .id "idol" .base_stack_limit 50 .sell_gold_value -1"#;
+        assert!(inventory_override_supported(path, stock, modified));
+        assert!(!inventory_override_supported(path, stock, invalid));
+    }
+
+    #[test]
+    fn inventory_overrides_allow_disabled_actouts_and_basic_estate_items() {
+        let path = "inventory/base.supply.inventory.items.darkest";
+        let stock = br#"inventory_item: .type "supply" .id "bandage" .base_stack_limit 6 .act_out_consume_priority 1 .replace_buffs true"#;
+        let modified = br#"
+inventory_item: .type "supply" .id "bandage" .base_stack_limit 10000
+inventory_item: .type "estate" .id "the_blood" .base_stack_limit 10000 .estate_can_be_provision true .tutorial_id "the_blood"
+"#;
+        assert!(inventory_override_supported(path, stock, modified));
     }
 
     #[test]
@@ -264,7 +368,7 @@ mod tests {
         let stock = br#"extra_stack_limit: .id antiquarian_gold .item_type gold .item_id "" .amount 750"#;
         let larger = br#"extra_stack_limit: .id antiquarian_gold .item_type gold .item_id "" .amount 2000"#;
         let mixed = br#"extra_stack_limit: .id antiquarian_gold .item_type gem .item_id "" .amount 2000"#;
-        assert!(inventory_stack_only(path, stock, larger));
-        assert!(!inventory_stack_only(path, stock, mixed));
+        assert!(inventory_override_supported(path, stock, larger));
+        assert!(!inventory_override_supported(path, stock, mixed));
     }
 }
