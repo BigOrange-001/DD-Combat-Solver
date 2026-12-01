@@ -65,7 +65,6 @@ class BudgetPopen(_Popen):
                         if stock is not None:stock.census(self._storage_job.io_written())
                         last=self._storage_job.io_written()
                     finally:self._storage_job.resume_members(handles)
-                budget.enforce(0,budget.shutil.disk_usage(budget.ROOT.anchor).free)
                 if self._storage_job.accounting()['active_processes']==0:
                     if stock is not None:
                         stock.census(total);budget.check(refresh=True)

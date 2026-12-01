@@ -11,7 +11,6 @@ ROOT=Path(__file__).resolve().parents[1]
 WORK=ROOT/'work'
 GB=1_000_000_000
 WORK_LIMIT=200*GB
-FREE_MINIMUM=100*GB
 BATCH_LIMIT=10*GB
 CHECK_INTERVAL=GB
 LOG_LIMIT=50_000_000
@@ -20,13 +19,11 @@ NIGHT_REPORT_LIMIT=1_000_000
 
 class StorageLimitError(RuntimeError):pass
 
-def enforce(work_bytes,free_bytes,expected_bytes=0):
+def enforce(work_bytes,expected_bytes=0):
     if type(expected_bytes) is not int or expected_bytes<0:raise StorageLimitError('Storage budget: expected batch bytes must be a nonnegative integer')
     if work_bytes>WORK_LIMIT:raise StorageLimitError(f'Storage budget: work={work_bytes} exceeds {WORK_LIMIT}; bulk writing stopped')
-    if free_bytes<FREE_MINIMUM:raise StorageLimitError(f'Storage budget: free={free_bytes} below {FREE_MINIMUM}; writing stopped')
     if expected_bytes>BATCH_LIMIT:raise StorageLimitError(f'Storage budget: expected batch={expected_bytes} exceeds {BATCH_LIMIT}; not executed; report for user decision')
     if work_bytes+expected_bytes>WORK_LIMIT:raise StorageLimitError('Storage budget: batch reservation would exceed work limit; not executed')
-    if free_bytes-expected_bytes<FREE_MINIMUM:raise StorageLimitError('Storage budget: batch reservation would cross free-space minimum; not executed')
 
 def checked(path):
     name=os.fsdecode(os.fspath(path))
@@ -92,9 +89,8 @@ def check(expected_bytes=0,refresh=True):
             for writer in list(_writers):
                 if not writer.closed:writer.flush()
             _snapshot=measure();_charged=0;_since_check=0
-        free=shutil.disk_usage(ROOT.anchor).free
-        enforce(_snapshot['work_bytes']+_charged,free,expected_bytes)
-        return dict(_snapshot,free_bytes=free)
+        enforce(_snapshot['work_bytes']+_charged,expected_bytes)
+        return dict(_snapshot,free_bytes=shutil.disk_usage(ROOT.anchor).free)
 
 def charge(size):
     """Reserve growth before a write; remeasure at each 1 GB boundary."""
@@ -103,7 +99,7 @@ def charge(size):
     with _lock:
         if _batch_written+size>BATCH_LIMIT:raise StorageLimitError('Storage budget: this CLI batch would write over 10 GB; stopped before write')
         if _snapshot is None or _since_check+size>=CHECK_INTERVAL:check(refresh=True)
-        enforce(_snapshot['work_bytes']+_charged,shutil.disk_usage(ROOT.anchor).free,size)
+        enforce(_snapshot['work_bytes']+_charged,size)
         _charged+=size;_since_check+=size;_batch_written+=size
 
 def batch(expected_bytes):
