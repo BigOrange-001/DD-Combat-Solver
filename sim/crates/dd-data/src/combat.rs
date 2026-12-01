@@ -646,8 +646,15 @@ impl GameData {
     /// Hash/freeze the complete source generation before constructing any
     /// parsed combat tables. Used only by the independent shadow kernel.
     pub fn load_frozen004(root: &Path, config: crate::content::ContentConfig) -> Result<Self> {
+        Self::load_frozen_with_inventory_stacks004(root, config, &Default::default())
+    }
+    pub fn load_frozen_with_inventory_stacks004(
+        root: &Path,
+        config: crate::content::ContentConfig,
+        stack_files: &crate::prepared004::InventoryStackFiles,
+    ) -> Result<Self> {
         let mut overlay = crate::overlay::Overlay::load(root, config)?;
-        overlay.freeze004()?;
+        overlay.freeze_with_inventory_stacks004(stack_files)?;
         Self::from_overlay004(root, overlay)
     }
     fn from_overlay004(root: &Path, overlay: crate::overlay::Overlay) -> Result<Self> {
