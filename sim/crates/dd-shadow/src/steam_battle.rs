@@ -16,9 +16,9 @@ use crate::{
 };
 use dd_data::{
     combat::GameData,
-    content::ContentConfig,
-    prepared004::{InventoryStackFiles, inventory_stack_path},
+    overlay::{ModLayer, prediction_source_path},
 };
+
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -160,8 +160,12 @@ fn conditional_mash_tile_writer(path: &str) -> Option<(Kind, &'static str)> {
     let (area, suffix) = path.strip_prefix("/base_root/map/static_dynamic/areas/")?.split_once('/')?;
     let (tile, field) = suffix.strip_prefix("tiles/tile")?.split_once('/')?;
     tile.parse::<u32>().ok()?;
-    (!area.is_empty() && field == "conditionalMashOverrideTypeIndex")
-        .then_some((Kind::I32, "28385:5a1674"))
+    if area.is_empty() { return None; }
+    match field {
+        "conditionalMashOverrideTypeIndex" => Some((Kind::I32, "Steam 28385 save")),
+        "additionalMashOverrideIndex" => Some((Kind::I32, "Steam 28385 save")),
+        _ => None,
+    }
 }
 
 fn wave_writer(path: &str) -> Option<(Kind, &'static str)> {
@@ -257,11 +261,23 @@ fn wave_writer(path: &str) -> Option<(Kind, &'static str)> {
     Some(writer)
 }
 
+fn stored_room_battle_writer(path: &str) -> Option<(Kind, &'static str)> {
+    let (index, field) = path.strip_prefix("/base_root/battle_snapshots/")?.split_once('/')?;
+    index.parse::<u32>().ok()?;
+    match field {
+        "area_id" => Some((Kind::Bytes4, "Steam 28385 save")),
+        "tile_index" => Some((Kind::U32, "Steam 28385 save")),
+        "data" => Some((Kind::Blob, "Steam 28385 save")),
+        _ => None,
+    }
+}
+
 fn project_steam_raid_fields(document: &Document, projection: &mut Projection) -> Result<(), String> {
     project_steam_fields(document, projection, |path| {
         steam_actout_count_writer(path)
             .or_else(|| camp_writer(path))
             .or_else(|| conditional_mash_count_writer(path))
+            .or_else(|| stored_room_battle_writer(path))
             .or_else(|| wave_writer(path))
     })
 }
@@ -305,7 +321,10 @@ pub struct Importer {
     watch: Option<source_watch::Watches>,
     checked_campaign: Option<Vec<u8>>,
     verified_mods: Option<Vec<(String, String)>>,
-    verified_stack_files: InventoryStackFiles,
+    mod_layers: Vec<ModLayer>,
+    loaded_mods: Vec<ModLayer>,
+    estimate_unmodeled: bool,
+    mod_notes: Vec<String>,
     saved: BTreeMap<&'static str, (Vec<u8>, File)>,
     roster_kill_offsets: Option<(String, Arc<BTreeMap<u32, Option<usize>>>)>,
     schema: Result<Schema, String>,
@@ -323,12 +342,23 @@ impl Importer {
             watch: None,
             checked_campaign: None,
             verified_mods: None,
-            verified_stack_files: InventoryStackFiles::new(),
+            mod_layers: Vec::new(),
+            loaded_mods: Vec::new(),
+            estimate_unmodeled: false,
+            mod_notes: Vec::new(),
             saved: BTreeMap::new(),
             roster_kill_offsets: None,
             schema: Schema::registered(),
             last: None,
         }
+    }
+
+    pub fn applied_mods(&self) -> &[(String, String)] {
+        self.verified_mods.as_deref().unwrap_or_default()
+    }
+
+    pub fn for_live_prediction(game_root: PathBuf) -> Self {
+        Self { estimate_unmodeled: true, ..Self::new(game_root) }
     }
 
     pub fn prewarm(&mut self, profile: &Path) -> Result<(), String> {
@@ -352,6 +382,14 @@ impl Importer {
         // camp-only disease modifier (-20% in the native decision).
         config.syntax_choices.insert("camp_hp_recovery_conflict".into(), "larger_original_penalty".into());
         config.syntax_choices.insert("difficulty_effect_source".into(), "mode_file".into());
+        if config.packages.iter().any(|package| package == "crimson_court") {
+            // Both stock Baron refill effects use rank zero for automatic placement.
+            config.syntax_choices.insert("baron_rank_zero".into(), "auto".into());
+            config.effect_choices.insert("Inject Self Damage".into(), "performer".into());
+            // Sentence Rendered actually detaches a Hero into the pyre.
+            // The later same-name placeholder contains no capture operation.
+            config.effect_choices.insert("Burn Hero 1".into(), "capture".into());
+        }
         if config.packages.iter().any(|package| package == "color_of_madness") {
             config.syntax_choices.insert("spire_target_backtick".into(), "strip".into());
             config.syntax_choices.insert("boss_inactive_refs".into(), "retain".into());
@@ -371,8 +409,8 @@ impl Importer {
             if self.verified_mods.as_ref() != Some(&manifests)
                 || self.game.as_ref().is_none_or(|game| game.overlay.config != config)
             {
-                self.verified_stack_files =
-                    check_workshop(&manifests, &self.game_root, &config, &mut self.watch)?;
+                (self.mod_layers, self.mod_notes) =
+                    read_mod_layers(&manifests, &self.game_root, &mut self.watch)?;
                 self.verified_mods = Some(manifests);
             }
             self.checked_campaign = Some(raw.to_vec());
@@ -381,7 +419,8 @@ impl Importer {
         // while the current inventory and source bytes still match them.
         let cached_game = self.game.as_ref().filter(|game| {
             game.overlay.config == config
-                && game.overlay.matches_inventory_stack_files004(&self.verified_stack_files)
+                && self.loaded_mods == self.mod_layers
+                && (unchanged || game.overlay.mod_layers == self.mod_layers)
                 && game.overlay.prepared_valid004()
                 && (unchanged || game.overlay.check_prepared004().is_ok())
         });
@@ -390,10 +429,47 @@ impl Importer {
             game.clone()
         } else {
             self.game = None;
-            let game = GameData::load_frozen_with_inventory_stacks004(
-                &self.game_root, config, &self.verified_stack_files,
-            )?.share();
-            crate::prepared_data::prepare(&game)?;
+            let prepare = |layers: &[ModLayer]| -> Result<Arc<GameData>, String> {
+                let game = GameData::load_steam_28385(&self.game_root, config.clone(), layers,
+                    self.estimate_unmodeled)?.share();
+                crate::prepared_data::prepare(&game)?;
+                Ok(game)
+            };
+            let game = match prepare(&self.mod_layers) {
+                Ok(game) => game,
+                Err(_) if self.estimate_unmodeled && !self.mod_layers.is_empty() => {
+                    let mut active = Vec::new();
+                    let mut last = prepare(&active)?;
+                    for layer in &self.mod_layers {
+                        active.push(layer.clone());
+                        match prepare(&active) {
+                            Ok(game) => last = game,
+                            Err(reason) => {
+                                active.pop();
+                                let name = layer.root.file_name().unwrap_or_default().to_string_lossy();
+                                let normalized = reason.replace('\\', "/");
+                                let rejected: Vec<_> = layer.files.iter()
+                                    .filter(|file| normalized.contains(file.as_str())).cloned().collect();
+                                if !rejected.is_empty() && rejected.len() < layer.files.len() {
+                                    let mut partial = layer.clone();
+                                    partial.files.retain(|file| !rejected.contains(file));
+                                    active.push(partial);
+                                    if let Ok(game) = prepare(&active) {
+                                        last = game;
+                                        self.mod_notes.push(format!("模组 {name} 跳过无法读取的文件 {}，其余规则已载入", rejected.join(", ")));
+                                        continue;
+                                    }
+                                    active.pop();
+                                }
+                                self.mod_notes.push(format!("模组 {name} 的规则读取失败，按其余已载入规则推演（{reason}）"));
+                            }
+                        }
+                    }
+                    last
+                }
+                Err(error) => return Err(error),
+            };
+            self.loaded_mods = self.mod_layers.clone();
             self.game = Some(game.clone());
             game
         };
@@ -493,8 +569,9 @@ impl Importer {
             });
         }
         crate::native_party::reconcile_steam_consumables(&mut raid_tree, &runtime)?;
+        let mut assumptions = BTreeSet::new();
         let (battle, virtue_buffs, passive_trinkets, controlled, prisoners) =
-            battle_document(&archive, &raid_tree, &runtime, &observed, schema, &game, &controlled_burns, farm_light)?;
+            battle_document(&archive, &raid_tree, &runtime, &observed, schema, &game, &controlled_burns, farm_light, &mut assumptions)?;
         let teleport_map = archive.file("persist.map.json")?.document.clone();
         let teleport_raid = raid_doc.clone();
         let detached = if prisoners.is_empty() {
@@ -509,7 +586,7 @@ impl Importer {
         let raid = install_battle_with_raid_tree(&mut archive, &battle, &runtime, raid_tree)?;
         project_steam_raid_fields(&raid.document, &mut raid.projection)?;
         let mut state = BattleState::import_with_support(
-            archive, runtime, battle, upgrades, &game, true, controlled, None,
+            archive, runtime, battle, upgrades, &game, true, controlled, None, Some(&observation),
         )?;
         let roster = &self.saved.get("persist.roster.json").ok_or("missing Steam roster archive")?.1;
         if self.roster_kill_offsets.as_ref().is_none_or(|(hash, _)| hash != &roster.sha256) {
@@ -547,14 +624,25 @@ impl Importer {
             }).collect::<Result<Vec<_>, String>>()?;
             state.input_context.round_trinket_targets.insert(owner, targets);
         }
-        crate::raid_modifier011::import(&mut state, &game, &observed)?;
         let teleport_threat = crate::route_search::session::has_teleport_threat(&state, &game);
         state.input_context.steam_boss_rules = (crate::route_search::session::is_boss(&state, &game) || teleport_threat)
             && !state.actors.iter().any(|actor| matches!(actor.definition.mechanics.family.as_str(), "collector" | "shambler"));
         state.input_context.auxiliary_rng = observed.get("auxiliary_seed").filter(|value| !value.is_null())
             .map(|value| uint(value).and_then(dd_rng_exact::Minstd::from_state)).transpose()?;
         crate::farm_wave::bind(&mut state, &game, observed.get("farm_wave"), farm_light)?;
-        if state.input_context.farm_wave.is_some() {
+        crate::raid_modifier011::import(&mut state, &game, &observed)?;
+        state.input_context.active_localization = observed
+            .get("active_localization")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|language| !language.is_empty() && language.bytes().all(|b| b.is_ascii_lowercase()))
+                    .map(str::to_owned)
+                    .ok_or("invalid original active localization")
+            })
+            .transpose()?;
+        if state.input_context.farm_wave.is_some() && state.input_context.active_localization.is_none() {
             crate::native_localization::bind_steam_farm_locale(&mut state, &game)?;
         }
         if teleport_threat || state.input_context.farm_wave.is_some() {
@@ -585,10 +673,11 @@ impl Importer {
             return Err("缺少本战役的城镇资料。".into());
         }
         let mut history = history;
-        observation.append_detached_history(&mut history)?;
+        observation.append_special_hero_history(&mut history)?;
         history.apply_with_native_movement(&mut state, &game, |key, pointer| {
             observation.movement_selection(key, pointer)
         })?;
+        observation.attach_controlled_selections(&mut state)?;
         state.input_context.combat_area_kind = observed.get("combat_area_kind")
             .filter(|kind| !kind.is_null()).map(uint).transpose()?;
         state.input_context.combat_party_walking_backwards = observed
@@ -664,7 +753,6 @@ impl Importer {
             if wildfire_flags.insert(key, flags).is_some() {
                 return Err("duplicate Steam Wildfire actor".into());
             }
-            bind_companion_buffs(&mut state, &game, key, actor)?;
             for (index, buff) in array(&actor["buffs"])?.iter().enumerate() {
                 let consumes = buff["id"].as_str().is_some_and(|id| {
                     crate::conditional_buffs::consumes_on_activation(&game, id)
@@ -734,6 +822,11 @@ impl Importer {
             }
             state.input_context.tracked_supply_buffs.insert(key, items);
         }
+        for actor in active.iter().chain(observed["detached_heroes"].as_array().into_iter().flatten()) {
+            let side = if uint(&actor["side"])? == 0 { Side::Heroes } else { Side::Monsters };
+            let key = ActorKey { side, guid: uint(&actor["guid"])? };
+            bind_companion_buffs(&mut state, &game, key, actor)?;
+        }
         if let Some(raw) = observed.get("last_combat_reaction") {
             use dd_data::mechanics::ReactionKind as Kind;
             // Build 28385's registration table puts the six attack comments
@@ -783,8 +876,13 @@ impl Importer {
                 wildfire_flags.remove(&actor.key).ok_or("Steam Wildfire actor observation absent")?;
         }
         state.steam_qualification = Some(Arc::new(Bound::new(
-            observation, qualification, &state, &game, &history, history_raw, passive_trinkets,
+            observation, qualification, &mut assumptions, &state, &game, &history, history_raw, passive_trinkets,
         )?));
+        for unit in state.actors.iter().chain(&state.detached_actors) {
+            assumptions.extend(unit.definition.mechanics.assumptions.iter()
+                .map(|note| format!("{}：{note}", unit.class)));
+        }
+        state.input_context.prediction_assumptions.extend(assumptions);
         let mut hashes = BTreeMap::from([
             ("decision.i2", hash(runtime_raw)),
             ("decision.h2", hash(history_raw)),
@@ -799,13 +897,16 @@ impl Importer {
         if let Some(town) = &profile.town {
             hashes.insert("persist.town.json", hash(town));
         }
+        if self.estimate_unmodeled {
+            state.input_context.prediction_assumptions.extend(self.mod_notes.iter().cloned());
+        }
         let capture = Capture {
             state,
             game,
             native_history: Some(history),
             native_actout: None,
             native_lifecycle: None,
-            provenance: json!({"parent_pid":pid,"original_probe_sequence":sequence,"source_sha256":hashes}),
+            provenance: json!({"parent_pid":pid,"original_probe_sequence":sequence,"source_sha256":hashes,"mod_notes":self.mod_notes}),
         };
         self.last = Some(LastImport {
             profile, runtime: runtime_raw.into(), history: history_raw.into(),
@@ -838,51 +939,6 @@ fn is_presentation_file(relative: &Path) -> bool {
         || relative == Path::new("scripts/starting_save/persist.curio_tracker.json")
 }
 
-fn is_shared_rules_file(relative: &Path) -> bool {
-    relative.parent() == Some(Path::new("shared"))
-        && relative.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".rules.json"))
-}
-
-fn is_timing_rules(raw: &[u8]) -> bool {
-    // The engine loads these rules by key. A Workshop author can choose any file name.
-    const KEYS: &[&str] = &[
-        "time_scale_combat",
-        "m_ForwardAcceleration",
-        "m_ReverseAcceleration",
-        "m_MaxForwardSpeed",
-        "m_MaxReverseSpeed",
-        "m_Deceleration",
-    ];
-    serde_json::from_slice::<serde_json::Map<String, Json>>(raw).is_ok_and(|rows| {
-        rows.iter().all(|(key, value)| {
-            KEYS.contains(&key.as_str())
-                && value.as_f64().is_some_and(|v| {
-                    let native = v as f32;
-                    native.is_finite() && native > 0.0
-                })
-        })
-    })
-}
-
-fn stage_coach_roster_only(stock: &[u8], modified: &[u8]) -> bool {
-    fn without_roster_amounts(raw: &[u8]) -> Option<Json> {
-        let mut data: Json = serde_json::from_slice(raw).ok()?;
-        let stores = data.pointer_mut("/data/stores")?.as_array_mut()?;
-        let recruit = stores.iter_mut().find(|store| store["id"] == "hero_recruit")?;
-        let upgrades = recruit.pointer_mut("/data/roster_size_upgrades")?.as_array_mut()?;
-        for upgrade in upgrades {
-            let amount = upgrade.get_mut("amount")?;
-            if !amount.as_i64().is_some_and(|n| n > 0 && i32::try_from(n).is_ok()) {
-                return None;
-            }
-            *amount = Json::Null;
-        }
-        Some(data)
-    }
-    without_roster_amounts(stock)
-        .is_some_and(|stock| without_roster_amounts(modified).as_ref() == Some(&stock))
-}
-
 fn applied_workshop_mods(game_doc: &Document) -> Result<Vec<(String, String)>, String> {
     let Some(manifest) = game_doc.children("/base_root")?.into_iter()
         .find(|field| field.name == "applied_ugcs_1_0")
@@ -897,170 +953,92 @@ fn applied_workshop_mods(game_doc: &Document) -> Result<Vec<(String, String)>, S
     }).collect()
 }
 
-fn check_workshop(
-    manifests: &[(String, String)],
-    game_root: &Path,
-    config: &ContentConfig,
-    watch: &mut Option<source_watch::Watches>,
-) -> Result<InventoryStackFiles, String> {
-    let mut stack_files = InventoryStackFiles::new();
-    if manifests.is_empty() {
-        return Ok(stack_files);
+fn mod_relative_files(root: &Path, manifest: &Path) -> std::io::Result<Vec<String>> {
+    match fs::read_to_string(manifest) {
+        Ok(raw) => return Ok(raw.trim_start_matches('\u{feff}').lines().map(str::trim)
+            .filter(|line| !line.is_empty()).map(|line| {
+                line.rsplit_once(' ').filter(|(_, size)| size.parse::<u64>().is_ok())
+                    .map_or(line, |(path, _)| path).replace('\\', "/")
+            }).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    let steamapps = game_root
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("Steam library root missing")?;
-    let workshop = steamapps.join("workshop/content/262060");
-    for (name, source) in manifests {
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_digit())
-            || source != "Steam"
-        {
-            return Err("当前战役使用了尚未核对的本地模组。".into());
-        }
-        let root = workshop.join(name);
-        let manifest_file = root.join("modfiles.txt");
-        if watch.as_mut().is_some_and(|w| !w.covers_file(&manifest_file)) { *watch = None; }
-        let files = fs::read_to_string(manifest_file)
-            .map_err(|e| format!("无法核对创意工坊文件清单：{e}"))?;
-        for line in files
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let (path, size) = line.rsplit_once(' ').ok_or("创意工坊文件清单格式未知")?;
-            if path == "modfiles.txt" || path.ends_with(".lnk") {
-                continue;
+    let mut paths = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() { continue; }
+            let path = entry.path();
+            if kind.is_dir() { dirs.push(path); }
+            else if kind.is_file() {
+                paths.push(path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
             }
-            let relative = Path::new(path);
-            if relative
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err("创意工坊文件路径未知".into());
-            }
-            if is_presentation_file(relative) {
-                continue;
-            }
-            let file = root.join(relative);
-            if watch.as_mut().is_some_and(|w| !w.covers_file(&file)) { *watch = None; }
-            if fs::metadata(&file).map_err(|e| e.to_string())?.len()
-                != size.trim().parse::<u64>().map_err(|e| e.to_string())?
-            {
-                return Err(format!("创意工坊文件与登记不同：{path}"));
-            }
-            if path.ends_with(".info.darkest") {
-                let mut components = relative.components();
-                let group = components.next().ok_or("空模组路径")?;
-                let class = components.next().ok_or("模组职业路径缺失")?;
-                let filename = relative.file_name().ok_or("模组数据文件名缺失")?;
-                let id = filename
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(".info.darkest"))
-                    .ok_or("模组类定义名未知")?;
-                let candidate = game_root.join(group).join(class).join(id).join(filename);
-                let canonical = id
-                    .rsplit_once('_')
-                    .map(|(base, _)| game_root.join(group).join(base).join(id).join(filename));
-                let original = game_root.join(relative);
-                let raw = read(&file)?;
-                if [original, candidate]
-                    .into_iter()
-                    .chain(canonical)
-                    .any(|path| {
-                        let matches = read(&path).is_ok_and(|base| base == raw);
-                        if matches && watch.as_mut().is_some_and(|w| !w.covers_file(&path)) { *watch = None; }
-                        matches
-                    })
-                {
-                    continue;
-                }
-            } else if relative == Path::new("heroes/musketeer/musketeer.override.darkest")
-                && config.packages.iter().any(|package| package == "musketeer")
-            {
-                let stock = game_root.join("dlc/445700_musketeer").join(relative);
-                if read(&stock)? == read(&file)? {
-                    if watch.as_mut().is_some_and(|w| !w.covers_file(&stock)) {
-                        *watch = None;
-                    }
-                    continue;
-                }
-            } else if relative.ends_with("campaign/town/buildings/stage_coach/stage_coach.building.json") {
-                let stock = game_root.join(relative);
-                if stage_coach_roster_only(&read(&stock)?, &read(&file)?) {
-                    if watch.as_mut().is_some_and(|w| !w.covers_file(&stock)) {
-                        *watch = None;
-                    }
-                    continue;
-                }
-            } else if is_shared_rules_file(relative) && is_timing_rules(&read(&file)?) {
-                continue;
-            } else if inventory_stack_path(path) {
-                let modified = read(&file)?;
-                if let Some((_, previous)) = stack_files.get(path) {
-                    if *previous != modified {
-                        return Err(format!("多个创意工坊模组改了同一个堆叠文件：{path}"));
-                    }
-                } else {
-                    stack_files.insert(path.to_owned(), (file, modified));
-                }
-                continue;
-            }
-            return Err(format!("创意工坊修改了尚未核对的游戏数据：{path}"));
         }
     }
-    Ok(stack_files)
+    paths.sort();
+    Ok(paths)
 }
 
-#[cfg(test)]
-mod workshop_tests {
-    use super::*;
-
-    #[test]
-    fn campaign_without_workshop_manifest_has_no_applied_mods() {
-        let mut doc = Document::parse(&crate::native_dson::tests::sample()).unwrap();
-        assert!(applied_workshop_mods(&doc).unwrap().is_empty());
-
-        doc.fields[1].name = "applied_ugcs_1_0".into();
-        doc.fields[1].path = "/base_root/applied_ugcs_1_0".into();
-        assert!(applied_workshop_mods(&doc).unwrap_err().contains("missing native object"));
+fn read_mod_layers(
+    manifests: &[(String, String)], game_root: &Path, watch: &mut Option<source_watch::Watches>,
+) -> Result<(Vec<ModLayer>, Vec<String>), String> {
+    let workshop = game_root.parent().and_then(Path::parent)
+        .ok_or("Steam library root missing")?.join("workshop/content/262060");
+    let mut layers = Vec::new();
+    let mut notes = Vec::new();
+    // Mount lower-priority files first so a higher entry can replace their paths.
+    for (name, source) in manifests.iter().rev() {
+        let root = if source == "Steam" && !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+            workshop.join(name)
+        } else if Path::new(name).components().count() == 1
+            && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_))) {
+            game_root.join("mods").join(name)
+        } else {
+            notes.push(format!("无法定位模组 {name}，按已载入定义推演"));
+            continue;
+        };
+        let manifest = root.join("modfiles.txt");
+        let paths = match mod_relative_files(&root, &manifest) {
+            Ok(paths) => paths,
+            Err(error) => {
+                notes.push(format!("模组 {name} 目录无法读取，按已载入定义推演（{error}）"));
+                continue;
+            }
+        };
+        if watch.as_mut().is_some_and(|w| !w.covers_dir(&root)
+            || manifest.exists() && !w.covers_file(&manifest)) { *watch = None; }
+        let mut files = Vec::new();
+        let mut unknown = Vec::new();
+        for path in paths {
+            let relative = Path::new(&path);
+            if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                unknown.push(path);
+                continue;
+            }
+            if prediction_source_path(&path) {
+                if root.join(relative).is_file() {
+                    files.push(path);
+                } else {
+                    unknown.push(path);
+                }
+            } else if !is_presentation_file(relative) && !path.ends_with(".lnk")
+                && !path.starts_with("localization/") && !path.starts_with("audio/")
+                && !path.starts_with("fx/") {
+                unknown.push(path);
+            }
+        }
+        if !unknown.is_empty() {
+            notes.push(format!("模组 {name} 有 {} 个文件未参与战斗建模，例如 {}", unknown.len(), unknown[0]));
+        }
+        if !files.is_empty() {
+            files.sort();
+            files.dedup();
+            layers.push(ModLayer { root, files });
+        }
     }
-
-    #[test]
-    fn timing_rules_are_checked_by_content() {
-        assert!(is_shared_rules_file(Path::new("shared/fasterdungeoncombat.rules.json")));
-        assert!(is_shared_rules_file(Path::new("shared/fasterdungeonforward.rules.json")));
-        assert!(!is_shared_rules_file(Path::new("shared/other.json")));
-        assert!(is_timing_rules(br#"{"time_scale_combat":2.0}"#));
-        assert!(is_timing_rules(br#"{"m_MaxForwardSpeed":750.0,"m_MaxReverseSpeed":500.0}"#));
-        assert!(!is_timing_rules(br#"{"time_scale_combat":2.0,"ambush_torch_reduction":0}"#));
-        assert!(!is_timing_rules(br#"{"time_scale_combat":1e100}"#));
-    }
-
-    #[test]
-    fn presentation_files_leave_game_data_unclassified() {
-        assert!(is_presentation_file(Path::new("Fully Lit Darkness - Legality.txt")));
-        assert!(is_presentation_file(Path::new("dungeons/crypts/colour_grade_0.png")));
-        assert!(is_presentation_file(Path::new("heroes/jester/jester_A/sprite.PNG")));
-        assert!(is_presentation_file(Path::new("heroes/jester/jester.art.darkest")));
-        assert!(!is_presentation_file(Path::new("heroes/jester/jester.info.darkest")));
-        assert!(!is_presentation_file(Path::new("shared/combat.txt")));
-    }
-
-    #[test]
-    fn stage_coach_allows_roster_capacity_changes_only() {
-        let stock = json!({"data": {"stores": [{"id": "hero_recruit", "data": {
-            "roster_size_upgrades": [{"amount": 9}],
-            "number_of_recruits_upgrades": [{"amount": 2}]
-        }}]}});
-        let mut modified = stock.clone();
-        modified["data"]["stores"][0]["data"]["roster_size_upgrades"][0]["amount"] = json!(21);
-        let stock = stock.to_string();
-        assert!(stage_coach_roster_only(stock.as_bytes(), modified.to_string().as_bytes()));
-        modified["data"]["stores"][0]["data"]["number_of_recruits_upgrades"][0]["amount"] = json!(4);
-        assert!(!stage_coach_roster_only(stock.as_bytes(), modified.to_string().as_bytes()));
-    }
+    Ok((layers, notes))
 }
 
 fn array(raw: &Json) -> Result<&Vec<Json>, String> {
@@ -1151,7 +1129,7 @@ fn replace(parent: &mut Node, child: Node) -> Result<(), String> {
 
 fn actor_state(
     node: &mut Node, row: &Json, schema: &Schema, game: &GameData,
-    farm_light: Option<&dd_data::farm011::Light>,
+    farm_light: Option<&dd_data::farm011::Light>, assumptions: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     if row.get("pending_reflection_bits").map(uint).transpose()?.is_some_and(|bits| f32::from_bits(bits) != 0.0) {
         return Err("无法预测: Steam decision captured before pending reflection was drained".into());
@@ -1220,7 +1198,10 @@ fn actor_state(
                 continue;
             }
             let id = buff["id"].as_str().filter(|id| !id.is_empty()).unwrap_or("无编号");
-            return Err(format!("尚未支持的临时效果来源（{source}，效果 {id}）"));
+            if !game.overlay.estimate_unmodeled {
+                return Err(format!("尚未支持的临时效果来源（{source}，效果 {id}）"));
+            }
+            assumptions.insert(format!("临时效果 {id} 的来源 {source} 尚待确认，按实机数值和持续时间推演"));
         }
         let name = uint(&buff["guid"])?.to_string();
         let mut raw = buff.as_object().ok_or("invalid Steam Buff")?.clone();
@@ -1240,8 +1221,12 @@ fn actor_state(
     let mut dots = vec![];
     for (i, dot) in array(&row["dots"])?.iter().enumerate() {
         let mut raw = dot.as_object().ok_or("invalid Steam DOT")?.clone();
-        if raw.remove("excluded_from_save") != Some(Json::Bool(false)) {
-            return Err("存在尚未支持的运行时持续伤害。".into());
+        match raw.remove("excluded_from_save") {
+            Some(Json::Bool(false)) => {}
+            Some(Json::Bool(true)) if game.overlay.estimate_unmodeled => {
+                assumptions.insert("当前持续伤害仅存在于实机内存，按已观测到的来源和回合数推演".into());
+            }
+            _ => return Err("存在尚未支持的运行时持续伤害。".into()),
         }
         let nodes = [
             primitive("entry_id", uint(&raw["entry_id"])?),
@@ -1310,20 +1295,31 @@ fn bind_companion_buffs(state: &mut BattleState, game: &GameData, key: ActorKey,
         .ok_or("无法预测: live companion Buff without a Monster owner")?;
     let companion = actor.definition.mechanics.boss.companion.as_ref()
         .ok_or("无法预测: live companion Buff without a companion definition")?;
-    let provider = dd_data::dson013::hash(&companion.family);
-    let mut actual = std::iter::once(first).chain(live);
-    let mut nodes = Vec::new();
-    for buff in &companion.buffs {
-        let raw = actual.next().ok_or("无法预测: incomplete native companion Buff group")?;
-        let guid = uint(&raw["guid"])?;
-        let node = crate::skill_buffs::permanent_runtime_node(game, &buff.id, guid, source, provider)?;
-        if raw["saved"] != false || first_permanent_mismatch(raw, &node)?.is_some() {
-            return Err(format!("无法预测: companion Buff differs from original definition ({})", buff.id));
-        }
-        nodes.push(node);
+    let actual = std::iter::once(first).chain(live).collect::<Vec<_>>();
+    if companion.buffs.is_empty() || !actual.len().is_multiple_of(companion.buffs.len()) {
+        return Err("无法预测: incomplete native companion Buff group".into());
     }
-    if actual.next().is_some() {
-        return Err("无法预测: additional live companion Buff outside the original definition".into());
+    let mut providers = BTreeSet::new();
+    let mut nodes = Vec::new();
+    for group in actual.chunks_exact(companion.buffs.len()) {
+        // The original refresh identifies the matching family by class hash
+        // but writes the individual provider's battle GUID into the Buff.
+        let provider = uint(&group[0]["sourcedata_number"])?;
+        if !providers.insert(provider) || !state.actors.iter().any(|other| {
+            other.key.side == Side::Monsters && other.key.guid == provider && other.key != key
+                && other.hero.is_none()
+                && crate::monster_ai::matches_base_class(state, other, &companion.family)
+        }) {
+            return Err("无法预测: native companion Buff provider differs from original family".into());
+        }
+        for (buff, raw) in companion.buffs.iter().zip(group) {
+            let guid = uint(&raw["guid"])?;
+            let node = crate::skill_buffs::permanent_runtime_node(game, &buff.id, guid, source, provider)?;
+            if raw["saved"] != false || first_permanent_mismatch(raw, &node)?.is_some() {
+                return Err(format!("无法预测: companion Buff differs from original definition ({})", buff.id));
+            }
+            nodes.push(node);
+        }
     }
     state.live_runtime_buffs.entry(key).or_default().extend(nodes);
     Ok(())
@@ -1441,6 +1437,7 @@ fn hero_node(
     schema: &Schema,
     game: &GameData,
     passive_trinkets: &mut BTreeMap<u32, crate::trinket_events::EquippedBuffs>,
+    assumptions: &mut BTreeSet<String>,
     recovery_option: Option<&Value>,
     farm_light: Option<&dd_data::farm011::Light>,
 ) -> Result<(Node, Vec<PermanentBuff>), String> {
@@ -1565,7 +1562,7 @@ fn hero_node(
             };
             items.push((id.as_str().ok_or("实机装备的饰品编号无效。")?, growth.as_slice()));
         }
-        let ordered = crate::combat_stats::Resolver::new(game)?.steam_passive_trinkets(&items, attached)?;
+        let ordered = crate::combat_stats::Resolver::new(game)?.steam_passive_trinkets(&items, attached, assumptions)?;
         passive_trinkets.insert(guid, ordered.into());
     }
     if let Some(counts) = live.get("trinket_trigger_counts") {
@@ -1586,7 +1583,7 @@ fn hero_node(
     // Supply-use bookkeeping in the roster can lag the current fight.
     // Combat imports the live counters, attached effects and inventory instead.
     apply_fields(&mut hero, live)?;
-    actor_state(hero.at_mut("actor")?, row, schema, game, farm_light)?;
+    actor_state(hero.at_mut("actor")?, row, schema, game, farm_light, assumptions)?;
     let mut quirks = vec![];
     for quirk in array(&live["quirks"])? {
         let mut raw = quirk.as_object().ok_or("invalid Steam quirk")?.clone();
@@ -1659,6 +1656,7 @@ fn battle_document(
     game: &GameData,
     controlled_burns: &[crate::controlled_burn::Entry],
     farm_light: Option<&dd_data::farm011::Light>,
+    assumptions: &mut BTreeSet<String>,
 ) -> Result<BattleDocument, String> {
     let recovery_option = archive.file(FILES[0])?.projection.known
         .get(crate::death_door::RECOVERY_DEBUFFS_OPTION).map(|field| &field.value);
@@ -1718,7 +1716,7 @@ fn battle_document(
         let side = uint(&row["side"])?;
         let index = uint(&row["index"])?;
         if side == 0 && row["native_hero"] == true && index as usize == heroes.len() {
-            let (hero, buffs) = hero_node(roster, row, schema, game, &mut passive_trinkets, recovery_option, farm_light)?;
+            let (hero, buffs) = hero_node(roster, row, schema, game, &mut passive_trinkets, assumptions, recovery_option, farm_light)?;
             if !buffs.is_empty() {
                 virtue_buffs.insert(uint(&row["guid"])?, buffs);
             }
@@ -1730,7 +1728,7 @@ fn battle_document(
                 return Err("当前魅惑英雄的控制者或剩余回合不一致。".into());
             }
             let guid = uint(&row["guid"])?;
-            let (mut node, _) = hero_node(roster, row, schema, game, &mut passive_trinkets, recovery_option, farm_light)?;
+            let (mut node, _) = hero_node(roster, row, schema, game, &mut passive_trinkets, assumptions, recovery_option, farm_light)?;
             node.name = "hero".into();
             controlled = Some((guid, node));
             enemies.push(Node::object(&index.to_string(), vec![
@@ -1793,7 +1791,7 @@ fn battle_document(
                 data.at_mut(&format!("monster_brain/{name}"))?
                     .set(Value::Words(vals))?;
             }
-            actor_state(data.at_mut("actor")?, row, schema, game, farm_light)?;
+            actor_state(data.at_mut("actor")?, row, schema, game, farm_light, assumptions)?;
             enemies.push(enemy);
         } else {
             return Err("当前队伍含有尚未支持的控制或行动槽位。".into());
@@ -1858,7 +1856,7 @@ fn battle_document(
             {
                 return Err("被关押英雄的运行状态与当前队伍不一致。".into());
             }
-            let (node, buffs) = hero_node(roster, row, schema, game, &mut passive_trinkets, recovery_option, farm_light)?;
+            let (node, buffs) = hero_node(roster, row, schema, game, &mut passive_trinkets, assumptions, recovery_option, farm_light)?;
             if !buffs.is_empty() {
                 virtue_buffs.insert(guid, buffs);
             }

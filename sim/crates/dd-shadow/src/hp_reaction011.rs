@@ -46,7 +46,7 @@ pub(crate) fn cleanup_actor_with_prior_stealth(
                 }
                 continue;
             }
-            if actor.key.side!=crate::battle_state::Side::Heroes{
+            if actor.hero.is_none() {
                 return Err("无法预测: Monster conditional Buff cleanup lifecycle".into());
             }
             let id=match buff.at("id")?.value()?{Value::String(s)=>s,_=>return Err("无法预测: conditional Buff id type".into())};
@@ -112,6 +112,18 @@ pub(crate) fn after_damage(state:&mut BattleState,game:&GameData,actor:&Actor,ol
     // Death settlement removes the actor and its temporary Buffs.
     if old_hp == 0.0 && crate::lifecycle::hero_is_dead(state, actor)? {
         return Ok(vec![]);
+    }
+    if state.steam_qualification.is_some() && state.route_loot.is_some()
+        && actor.hero.is_some() && state.input_context.auxiliary_rng.is_some()
+        && state.actors.iter().any(|member| member.key.side == crate::battle_state::Side::Monsters && member.hero.is_some())
+    {
+        let hp = state.hp(actor.key)?;
+        let maximum = Resolver::new(game)?.hp_reaction_maximum(state, actor)?;
+        if hp >= 0.0 && old_hp / maximum > 0.30 && hp / maximum < 0.30
+            && let Some(rng) = state.input_context.auxiliary_rng.as_mut()
+        {
+            rng.uniform();
+        }
     }
     let applied=damage_reaction(state,game,actor,old_hp,single)?;
     cleanup_actor(state,game,actor)?;

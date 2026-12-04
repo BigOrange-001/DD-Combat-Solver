@@ -497,7 +497,7 @@ impl BattleState {
         upgrades_document: impl Into<crate::upgrade_source::Source>,
         game: &GameData,
     ) -> Result<Self, String> {
-        Self::import_with_support(archive, runtime, battle, upgrades_document.into(), game, false, None, None)
+        Self::import_with_support(archive, runtime, battle, upgrades_document.into(), game, false, None, None, None)
     }
 
     pub(crate) fn import_with_support(
@@ -509,6 +509,7 @@ impl BattleState {
         live_support: bool,
         controlled: Option<crate::live_decision011::ControlledSource>,
         configured_region: Option<&str>,
+        steam: Option<&crate::steam_qualification::Observation>,
     ) -> Result<Self, String> {
         let raid = archive.file("persist.raid.json")?;
         let native_game = archive.file("persist.game.json")?;
@@ -547,12 +548,13 @@ impl BattleState {
         let party = native_party::Party::import_raid(&raid.document, &runtime, &raid.projection)?;
         let identities = profile_support::roster_identities(&roster.document)?;
         let upgrades = upgrades_document.import()?;
-        let heroes = profile_support::heroes_for_party(
+        let heroes = profile_support::heroes_for_observed_party(
             &battle,
             &identities,
             &upgrades,
             game,
             &party.heroes,
+            steam,
         )?;
         let mut actors = Vec::new();
         let mut extra_actor = None;

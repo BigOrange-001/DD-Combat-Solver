@@ -307,8 +307,11 @@ fn choices(
         let skill = current.definition.skills.iter().find(|s| s.id == row.skill);
         let group = if let Some(skill) = skill {
             let stance_switch = state.steam_qualification.is_some()
-                && current.class == "duelist" && skill.id == "anticipation";
-            if skill.target.random || skill.tactical.continue_turn && !stance_switch {
+                && matches!((current.class.as_str(), skill.id.as_str()),
+                    ("duelist", "anticipation") | ("abomination", "transform"));
+            let supports_random = state.steam_qualification.is_some()
+                && crate::action::supports_steam_random_attack(skill);
+            if skill.target.random && !supports_random || skill.tactical.continue_turn && !stance_switch {
                 skipped.insert(format!("{}：随机目标或连续行动未覆盖", row.skill));
                 continue;
             }
@@ -461,6 +464,7 @@ fn grow_with_monster_targets(
     let monsters;
     let dots;
     let mut stop = None;
+    let mut incomplete_action = false;
     let mut move_destination = None;
     match &choice {
         Choice::Skill(id, target, keep, _) => {
@@ -492,7 +496,15 @@ fn grow_with_monster_targets(
                 if reason == crate::stall::REINFORCEMENTS_DISABLED {
                     return Err(reason.into());
                 }
-                after = result.route_boundary.ok_or_else(|| reason.clone())?;
+                after = match result.route_boundary {
+                    Some(boundary) => boundary,
+                    None if game.overlay.estimate_unmodeled
+                        && (!result.damage_changes.is_empty() || !result.healing.is_empty() || !result.effects.is_empty()) => {
+                        incomplete_action = true;
+                        result.partial_state
+                    }
+                    None => return Err(reason.into()),
+                };
                 stop = Some(reason);
                 if result.route_boundary_includes_automatic {
                     monsters = result.monster_turns;
@@ -586,65 +598,17 @@ fn grow_with_monster_targets(
             dots = dot_changes;
         }
     }
+    if incomplete_action {
+        first["preview_only"] = json!(true);
+    }
     steps.push(first);
-    let mut automatic = Vec::new();
-    for m in monsters {
-        let c = &m.results.choice;
-        if let Some(a) = actor(before, c.actor).or_else(|| actor(&after, c.actor)) {
-            let mut targets = skill_targets(
-                before, &after, c.target, &m.results.targets, &[], &m.healing, &m.effects,
-            );
-            for target in &mut targets {
-                if m.fallen.iter().any(|actor| target["guid"] == json!(actor.guid) && target["side"] == "hero") {
-                    target["killed"] = json!(true);
-                }
-            }
-            let mut step = step(
-                a,
-                m.route_order.0,
-                if c.actor.side == Side::Heroes { "auto" } else { "skill" },
-                &c.skill,
-                targets,
-            );
-            if c.skill == "kill_pill" || [actor(before, c.actor), actor(&after, c.actor)].into_iter().flatten().any(|performer| {
-                performer.definition.skills.iter().any(|skill| skill.id == c.skill && skill.tactical.boss.user_selected)
-            }) {
-                step["player_target_guid"] = json!(c.target.guid);
-                step["player_target_cursor"] = json!(m.route_order.1);
-                step["player_target_name"] = route.summary.heroes.iter().find(|hero| hero.key == c.target)
-                    .map_or(Json::Null, |hero| hero.view["name"].clone());
-            }
-            automatic.push((m.route_order.0, m.route_order.1, 1, step));
-        }
-    }
-    for d in &dots {
-        if let Some(a) = actor(before, d.actor).or_else(|| actor(&after, d.actor)) {
-            let mut target = unit_target(before, &after, d.actor);
-            target["hp"] = json!(number(d.hp_after.max(0.0) - d.hp_before));
-            target["killed"] =
-                json!(if d.actor.side == Side::Monsters { d.hp_before > 0.0 && d.hp_after <= 0.0 }
-                    else { d.hp_after < 0.0 });
-            let id = if d.hp_after > d.hp_before {
-                "restoration_tick"
-            } else {
-                "dot_tick"
-            };
-            automatic.push((
-                d.route_order.0,
-                d.route_order.1,
-                0,
-                step(a, d.route_order.0, "auto", id, vec![target]),
-            ));
-        }
-    }
-    automatic.sort_by_key(|(r, c, k, _)| (*r, *c, *k));
     if stop.is_none() && !after.input_context.planned_monster_targets.is_empty() {
         return Err("路线包含当前局面未触发的额外目标选择".into());
     }
-    steps.extend(automatic.into_iter().map(|(_, _, _, s)| s));
-    let teleported = after.input_context.combat_teleported;
+    steps.extend(automatic_steps(before, &after, &monsters, &dots, &route.summary));
+    let teleported = after.input_context.combat_teleport_destination.is_some();
     let ended = (after.context.phase == 0 || crate::farm_wave::boss_search_defeated(&after))
-        && !after.party.heroes.is_empty() && !teleported;
+        && !after.party.heroes.is_empty() && !teleported && !incomplete_action;
     if teleported {
         stop = Some("队伍被敌方传送，未赢得当前战斗".into());
     } else if after.context.phase == 0 && after.party.heroes.is_empty() {

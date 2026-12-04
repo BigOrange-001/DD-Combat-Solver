@@ -145,16 +145,28 @@ fn mash_sources(state: &BattleState, game: &GameData) -> Result<BTreeMap<u32, Re
 pub(crate) fn active_light<'a>(
     lights: &'a BTreeMap<String, Light>, actors: &[serde_json::Value],
 ) -> Result<&'a Light, String> {
-    let hero = actors.iter().find(|actor| actor["side"] == 0 && actor["native_hero"] == true)
-        .ok_or("农庄灯光缺少实机英雄。")?;
-    let ids = hero["buffs"].as_array().ok_or("农庄灯光缺少实机效果记录。")?
-        .iter().filter(|row| row["source"] == LIGHT_SOURCE)
-        .map(|row| row["id"].as_str().ok_or("农庄灯光效果编号无效。"))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut heroes = actors.iter().filter(|actor| actor["side"] == 0 && actor["native_hero"] == true).peekable();
+    if heroes.peek().is_none() {
+        return Err("农庄灯光缺少实机英雄。".into());
+    }
+    let mut observed_ids = Vec::new();
+    for hero in heroes {
+        let ids = hero["buffs"].as_array().ok_or("农庄灯光缺少实机效果记录。")?
+            .iter().filter(|row| row["source"] == LIGHT_SOURCE)
+            .map(|row| row["id"].as_str().ok_or("农庄灯光效果编号无效。"))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A released prisoner can still lack the area's light Buffs.
+        if !ids.is_empty() {
+            if !observed_ids.is_empty() && observed_ids != ids {
+                return Err("实机英雄带有不同的农庄灯光效果。".into());
+            }
+            observed_ids = ids;
+        }
+    }
     let mut matching = lights.values().filter(|light| {
-        ids.iter().copied().eq(light.hero_buffs.iter().map(|buff| buff.id.as_str()))
+        observed_ids.iter().copied().eq(light.hero_buffs.iter().map(|buff| buff.id.as_str()))
     });
-    let light = matching.next().ok_or_else(|| format!("无法识别农庄实机灯光（{}）。", ids.join("、")))?;
+    let light = matching.next().ok_or_else(|| format!("无法识别农庄实机灯光（{}）。", observed_ids.join("、")))?;
     // The Farmstead and its pre-transition settings have the same Buffs.
     if matching.any(|other| light.hero_buffs != other.hero_buffs
         || light.monster_buffs != other.monster_buffs)
@@ -275,13 +287,12 @@ pub(crate) fn boss_search(state: &BattleState) -> Option<BossSearch> {
                 || crate::monster_life::awaits_death_skill(state, actor))
     }).collect::<Vec<_>>();
     let targets = living_bosses.iter().filter(|actor| {
-        // The native death dispatch settles invulnerable life-linked actors
-        // when their master dies, even if they also have the Boss tag.
-        !(actor.definition.mechanics.boss.restrictions.no_direct_damage
-            && actor.definition.mechanics.life_link.as_deref().is_some_and(|family| {
-                living_bosses.iter().any(|master| master.key != actor.key
-                    && crate::monster_ai::matches_base_class(state, master, family))
-            }))
+        // The native death dispatch settles life-linked actors when their
+        // master dies. The occupied cauldron is targetable but still linked.
+        !actor.definition.mechanics.life_link.as_deref().is_some_and(|family| {
+            living_bosses.iter().any(|master| master.key != actor.key
+                && crate::monster_ai::matches_base_class(state, master, family))
+        })
     }).map(|actor| actor.key).collect::<Vec<_>>();
     (!targets.is_empty()).then_some(BossSearch { targets, deaths: Vec::new(), defeated: false })
 }
@@ -698,7 +709,7 @@ fn threshold_rewards(state: &mut BattleState, game: &GameData, group: u32) -> Re
             cumulative > sample
         }).or_else(|| reward.rarities.last()).ok_or("农场额外饰品稀有度表为空。")?;
         let bound = state.steam_qualification.as_ref().ok_or("农场饰品的实机目录未采集。")?;
-        let fallen = bound.fallen_equipment(&state.party.heroes)?;
+        let fallen = bound.fallen_equipment(state)?;
         let pool = crate::trinket_loot::candidates(game, &state.context.saved_dlc_metadata, &rarity.0, "",
             bound.trinket_catalog(), bound.trinket_ownership(), &fallen)?;
         if !pool.is_empty() {
@@ -864,6 +875,8 @@ pub(crate) fn crystal_kill_heal(
             maximum_hp: resolver.hp_reaction_maximum(state, &killer)?,
             percent: 1.0 + resolver.contextless_modifier(state, &killer, "hp_heal_received_percent")?,
             flat: 0.0,
+            received_flat: resolver.contextless_modifier(state, &killer, "hp_heal_amount_received")?,
+            critical_add: 0.0, critical_multiplier: 0.0,
             can_crit: true,
             source: "effect".into(),
         };
@@ -939,7 +952,7 @@ fn crystallize_corpses(
             let class = state.rng.draw("Rules", "Farm large corpse additional crystal (511518)", Call::IntN(classes.len() as u32))?
                 .parse::<u32>()? as usize;
             let class = classes.get(class).ok_or("Farm extra crystal table index invalid")?;
-            extra_rows.push((index + 1, spawn_row(state, game, class)?));
+            extra_rows.push((index + 1, crate::reinforcements::steam_spawn_row(state, game, class)?));
         }
     }
     for (index, row) in extra_rows.into_iter().rev() {
@@ -1009,7 +1022,7 @@ fn place_mash(
             // 510cbb consumes the queued class but omits insertion.
             continue;
         }
-        let row = spawn_row(state, game, class)?;
+        let row = crate::reinforcements::steam_spawn_row(state, game, class)?;
         let key = row.0.key;
         if at_front {
             enemies.insert(0, row);
@@ -1039,32 +1052,10 @@ fn apply_wave_spawn_effects(
         for target in targets {
             let roll = state.rng.draw("Battle", format_args!("{} wave spawn effect (5a5670)", spawn.effect.name),
                 Call::Uniform)?.parse::<f32>()?;
-            let pending = crate::effects::Pending { name: spawn.effect.name.clone(), performer: key,
+            let pending = crate::effects::Pending { resolved_chance: None, individual_roll: false, name: spawn.effect.name.clone(), performer: key,
                 target: target.key, roll, critical: false, critical_multiplier: None };
             crate::stat_effect::positive_stats_with_skill(state, game, None, &pending, &source, &target)?;
         }
     }
     Ok(())
-}
-
-
-fn spawn_row(state: &mut BattleState, game: &GameData, class: &str) -> Result<(Actor, Node), String> {
-    let guid = crate::reinforcements::allocate_monster_guid(state)?.guid;
-    // The shared Steam spawn path already installs lighting and quest Buffs.
-    let row = crate::monster_spawn::steam_ordinary_spawn_node(state, game, class, guid)?;
-    let definition = crate::prepared_data::monster(game, class)?;
-    Ok((Actor {
-        key: crate::battle_state::ActorKey { side: Side::Monsters, guid },
-        class: class.into(),
-        formation_mask: 0,
-        document: "battle-heroes".into(),
-        actor_path: String::new(),
-        path: String::new(),
-        hero_skill_rank_override: None,
-        immobilized: Some(false),
-        death_wildfire_spread: Some(false),
-        skip_combined_burn: Some(false),
-        hero: None,
-        definition,
-    }, row))
 }

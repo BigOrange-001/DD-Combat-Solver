@@ -209,12 +209,13 @@ pub(super) fn summary(
             0
         };
         let captured = state.detached_actors.iter().any(|prisoner| prisoner.key == a.key);
-        let view = json!({"guid":a.key.guid,"slot":(!captured).then(|| slot(a)),"hero":a.class,"name":hero.name,
+        let controlled = a.key.side == Side::Monsters;
+        let view = json!({"guid":a.key.guid,"slot":(!captured && !controlled).then(|| slot(a)),"hero":a.class,"name":hero.name,
             "hp":number(hp.max(0.0)),"hp_max":maximum.map(number),"stress":number(stress),
             "alive":!dead,"deaths_door":door,"affliction":affliction.or(virtue),
-            "afflicted":affliction.is_some(),"virtue":virtue,"statuses":conditions,"captured":captured});
+            "afflicted":affliction.is_some(),"virtue":virtue,"statuses":conditions,"captured":captured,"controlled":controlled});
         heroes.push(Hero {
-            key: a.key,
+            key: ActorKey { side: Side::Heroes, guid: a.key.guid },
             view,
             deficit: maximum.map_or(0, |max| ((max - hp).max(0.0) * 10.0).round() as i32),
             stress: (stress * 10.0).round() as i32,
@@ -234,6 +235,7 @@ pub(super) fn summary(
                 dead.view["alive"] = json!(false);
                 dead.view["deaths_door"] = json!(false);
                 dead.view["captured"] = json!(false);
+                dead.view["controlled"] = json!(false);
                 dead.dead = true;
                 dead.hp_tenths = 0;
                 dead.remaining_dot_tenths = 0;
@@ -262,6 +264,67 @@ pub(super) fn step(a: &Actor, round: u32, kind: &str, id: &str, targets: Vec<Jso
     json!({"round":round,"side":if a.key.side==Side::Heroes{"hero"}else{"enemy"},"slot":slot(a),
         "actor":a.class,"actor_guid":a.key.guid,"kind":kind,"id":id,"free":false,"targets":targets})
 }
+pub(super) fn automatic_steps(
+    before: &BattleState,
+    after: &BattleState,
+    monsters: &[crate::monster_combat::Turn],
+    dots: &[crate::dots::Tick],
+    summary: &Summary,
+) -> Vec<Json> {
+    let mut automatic = Vec::new();
+    for m in monsters {
+        let c = &m.results.choice;
+        if let Some(a) = actor(before, c.actor).or_else(|| actor(after, c.actor)) {
+            let mut targets = skill_targets(
+                before, after, c.target, &m.results.targets, &[], &m.healing, &m.effects,
+            );
+            for target in &mut targets {
+                if m.fallen.iter().any(|actor| target["guid"] == json!(actor.guid) && target["side"] == "hero") {
+                    target["killed"] = json!(true);
+                }
+            }
+            let mut step = step(
+                a,
+                m.route_order.0,
+                if c.actor.side == Side::Heroes { "auto" } else { "skill" },
+                &c.skill,
+                targets,
+            );
+            if c.skill == "kill_pill" || [actor(before, c.actor), actor(after, c.actor)].into_iter().flatten().any(|performer| {
+                performer.definition.skills.iter().any(|skill| skill.id == c.skill && skill.tactical.boss.user_selected)
+            }) {
+                step["player_target_guid"] = json!(c.target.guid);
+                step["player_target_cursor"] = json!(m.route_order.1);
+                step["player_target_name"] = summary.heroes.iter().find(|hero| hero.key == c.target)
+                    .map_or(Json::Null, |hero| hero.view["name"].clone());
+            }
+            automatic.push((m.route_order.0, m.route_order.1, 1, step));
+        }
+    }
+    for d in dots {
+        if let Some(a) = actor(before, d.actor).or_else(|| actor(after, d.actor)) {
+            let mut target = unit_target(before, after, d.actor);
+            target["hp"] = json!(number(d.hp_after.max(0.0) - d.hp_before));
+            target["killed"] =
+                json!(if d.actor.side == Side::Monsters { d.hp_before > 0.0 && d.hp_after <= 0.0 }
+                    else { d.hp_after < 0.0 });
+            let id = if d.hp_after > d.hp_before {
+                "restoration_tick"
+            } else {
+                "dot_tick"
+            };
+            automatic.push((
+                d.route_order.0,
+                d.route_order.1,
+                0,
+                step(a, d.route_order.0, "auto", id, vec![target]),
+            ));
+        }
+    }
+    automatic.sort_by_key(|(r, c, k, _)| (*r, *c, *k));
+    automatic.into_iter().map(|(_, _, _, step)| step).collect()
+}
+
 pub(super) fn skill_targets(
     before: &BattleState,
     after: &BattleState,
@@ -604,6 +667,7 @@ pub(super) fn checkpoint(state: &BattleState) -> Json {
 pub(super) struct ExecutionCheckpoint {
     pub exact: String,
     pub playback: String,
+    pub details: Json,
     phase: u32,
 }
 
@@ -632,7 +696,11 @@ pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint 
             values.insert("buffs".into(), json!(ordered));
         }
     }
-    ExecutionCheckpoint { exact, playback: digest(&state), phase: battle.context.phase }
+    let playback = digest(&state);
+    let supplies = state.as_object_mut().unwrap().remove("inventory");
+    let details = json!({"combat":digest(&state), "supplies":supplies, "rng":state["rng"],
+        "units":digest(&state["units"]), "queue":digest(&state["queue"])});
+    ExecutionCheckpoint { exact, playback, details, phase: battle.context.phase }
 }
 
 fn checkpoint_values(node: &crate::native_tree::Node) -> Option<Json> {
@@ -712,6 +780,7 @@ pub(super) fn display(
             let after = execution_checkpoint(&leg.after);
             decision["checkpoint"] = json!(current.playback);
             decision["exact_checkpoint"] = json!(current.exact);
+            decision["checkpoint_details"] = current.details;
             decision["after_action_checkpoint"] = json!(after.playback);
             decision["keep_selected"] = json!(matches!(leg.choice, super::Choice::Skill(_, _, true, _)));
             if matches!(leg.choice, super::Choice::Skill(..)) {
@@ -780,6 +849,7 @@ pub(super) fn display(
     }
     json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
         "continued_from":route.continued_from,
+        "assumptions":route.state.input_context.prediction_assumptions,
         "coverage":if route.ended{"complete"}else{"partial"},"loot":loot,"loot_reason":loot_reason,
         "casualties":casualties,"new_diseases":diseases,
         "stop":route.stop.as_ref().map(|r|json!({"after_step":steps.len().saturating_sub(1),"reason":r})),

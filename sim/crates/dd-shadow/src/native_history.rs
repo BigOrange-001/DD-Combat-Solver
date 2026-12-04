@@ -296,16 +296,13 @@ impl Input {
         let mut empty = BTreeSet::new();
         let mut retained = BTreeMap::new();
         for row in &self.heroes {
-            let key = ActorKey {
-                side: Side::Heroes,
-                guid: row.guid,
-            };
             let actor = state
                 .actors
                 .iter()
                 .chain(&state.detached_actors)
-                .find(|a| a.key == key)
+                .find(|actor| actor.key.guid == row.guid && actor.hero.is_some())
                 .ok_or("无法预测: H1 Hero not imported")?;
+            let key = actor.key;
             for (field, hash) in [
                 ("affliction_type_id", row.affliction),
                 ("virtue_type_id", row.virtue),
@@ -344,12 +341,7 @@ impl Input {
                     // after a real counterattack. Preserve that input without
                     // treating it as an equipped/selectable player operation.
                     let riposte = usize::from(
-                        actor
-                            .definition
-                            .mechanics
-                            .riposte
-                            .as_ref()
-                            .is_some_and(|s| s.id == *id),
+                        crate::riposte::class_skill(actor).is_some_and(|skill| skill.id == *id),
                     );
                     if equipped + riposte != 1 {
                         if riposte != 0 {

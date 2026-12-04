@@ -307,6 +307,7 @@ pub(crate) fn apply_friendly_refusal(
     }
     let raw = game.effect_source(&effect)?;
     let pending = crate::effects::Pending {
+        resolved_chance: None, individual_roll: false,
         name: effect, performer: source.key, target: recipient.key, roll,
         critical: false, critical_multiplier: None,
     };
@@ -331,7 +332,7 @@ pub(crate) fn blocks_reaction(
     Ok(true)
 }
 
-pub(crate) fn blocks_capture_effect(
+pub(crate) fn blocks_skill_effect(
     state: &mut BattleState,
     game: &GameData,
     target: &crate::battle_state::Actor,
@@ -344,7 +345,10 @@ pub(crate) fn blocks_capture_effect(
     match effect.as_str() {
         "BarkStressHeal" => state.input_context.queued_effect_refusals.push(target.key),
         "" => (),
-        _ => return Err(format!("无法预测: CaptureBosun refusal effect {effect}")),
+        _ if game.overlay.estimate_unmodeled => {
+            state.input_context.prediction_assumptions.insert(format!("效果已被特质阻止，附带反应 {effect} 暂按无额外作用推演"));
+        }
+        _ => return Err(format!("无法预测: unmodeled trait block reaction {effect}")),
     }
     Ok(true)
 }
@@ -748,6 +752,7 @@ fn apply_virtue_actout(
         } else {
             crate::effects::trait_acceptance(state, raw, target, "Battle")?;
             let pending = crate::effects::Pending {
+                resolved_chance: None, individual_roll: false,
                 name: effect_name.into(), performer: hero.key, target: target.key, roll,
                 critical: false, critical_multiplier: None,
             };
@@ -797,6 +802,7 @@ fn bark_or_ignore(
     // Trait acceptance during that drain uses the raid's Battle stream.
     for (target, roll) in queued {
         let pending = crate::effects::Pending {
+            resolved_chance: None, individual_roll: false,
             name: effect.into(), performer: hero.key, target: target.key, roll,
             critical: false, critical_multiplier: None,
         };
@@ -1006,6 +1012,7 @@ fn apply_actout_effect(
         }
     } else if name == "Stress 2" || effect.param("dotStress").is_some() {
         let pending = crate::effects::Pending {
+            resolved_chance: None, individual_roll: false,
             name: name.into(), performer: target.key, target: target.key, roll,
             critical: false, critical_multiplier: None,
         };

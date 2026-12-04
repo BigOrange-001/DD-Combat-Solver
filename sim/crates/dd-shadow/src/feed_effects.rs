@@ -29,15 +29,17 @@ pub fn heal(
     let raw = game.effect_source(&p.name)?;
     let hero_self=target.key.side==Side::Heroes;
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
-    let redeem = steam && performer.class == "flagellant" && skill.id == "redeem"
-        && hero_self && raw.param("heal_percent").is_some() && raw.param("heal").is_none()
-        && ((performer.key == target.key && p.name.starts_with("Flag HealSelf "))
-            || (performer.key != target.key && p.name.starts_with("Flag Super Heal ")));
-    let default_hero_source = (redeem || (state.input_context.boss_rules()
+    let percent_heal = steam && raw.param("heal_percent").is_some() && raw.param("heal").is_none();
+    let simple_hero_heal = steam && performer.hero.is_some() && target.hero.is_some()
+        && ["target", "performer", "performer_group", "performer_group_other"]
+            .contains(&dd_data::combat::text(raw, "target")?);
+    let default_hero_source = (simple_hero_heal || (state.input_context.boss_rules()
         || steam && performer.class == "abomination" && skill.id == "transform") && skill.tactical.continue_turn)
         && raw.param("source_heal_type").is_none();
     let monster_source = state.input_context.boss_rules() && !hero_self
         && dd_data::combat::text(raw, "source_heal_type").ok() == Some("monster_skill");
+    let ordinary_monster_self = steam && performer.key == target.key
+        && performer.hero.is_none() && target.key.side == Side::Monsters;
     let allowed = [
         "name",
         "target",
@@ -51,30 +53,37 @@ pub fn heal(
     ];
     let pod_heal = state.input_context.boss_rules() && p.name == "Egg Heal Hero"
         && performer.class == "ancestor_pod_D" && target.hero.is_some() && !p.critical;
-    if !pod_heal && ((!redeem && performer.key != target.key)
+    let omitted_monster_curio_label = steam && !hero_self && raw.param("curio_result_type").is_none();
+    if !pod_heal && ((!simple_hero_heal && performer.key != target.key)
         || (if steam && hero_self { crate::lifecycle::hero_is_dead(state, target)? }
             else { state.hp(target.key)? <= 0.0 })
-        || (p.critical && !hero_self && !state.input_context.boss_rules())
-        || dd_data::combat::text(raw, "target")? != if performer.key == target.key { "performer" } else { "target" }
-        || dd_data::combat::text(raw, "curio_result_type")? != "positive"
+        || (p.critical && !hero_self && !ordinary_monster_self && !state.input_context.boss_rules())
+        || !simple_hero_heal && dd_data::combat::text(raw, "target")? != if performer.key == target.key { "performer" } else { "target" }
+        || (!simple_hero_heal && !omitted_monster_curio_label && dd_data::combat::text(raw, "curio_result_type")? != "positive")
         || raw
             .params
             .iter()
             .any(|v| !allowed.contains(&v.name.as_str())
                 && !((hero_self || monster_source) && v.name == "source_heal_type")
-                && !(redeem && v.name == "heal_percent"))
-        || (hero_self && (skill.target.multi
+                && !(percent_heal && v.name == "heal_percent")
+                && !(simple_hero_heal && matches!(v.name.as_str(), "apply_once" | "crit_doesnt_apply_to_roll")))
+        || (hero_self && !simple_hero_heal && (skill.target.multi
             || !default_hero_source && dd_data::combat::text(raw,"source_heal_type")? != "hero_skill")))
         || pod_heal && (dd_data::combat::text(raw, "target")? != "target"
             || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str())))
     {
         return Err("无法预测: nonordinary self actor effect heal".into());
     }
-    let chance = crate::native_number::darkest(dd_data::combat::text(raw, "chance")?)?;
-    if !chance.is_finite() || !p.roll.is_finite() {
+    let chance = p.base_chance(raw)?;
+    let roll = if ordinary_monster_self {
+        crate::effects::adjusted_roll(game, raw, p)?
+    } else {
+        p.roll
+    };
+    if !chance.is_finite() || !roll.is_finite() {
         return Err("无法预测: nonfinite effect heal chance/roll".into());
     }
-    if chance <= p.roll {
+    if chance <= roll {
         return Ok(result(p, chance, false));
     }
     let can_crit = match raw.param("can_crit_heal") {
@@ -85,40 +94,39 @@ pub fn heal(
             _ => return Err("无法预测: invalid effect heal critical flag".into()),
         },
     };
-    let key = if redeem { "heal_percent" } else { "heal" };
+    let key = if percent_heal { "heal_percent" } else { "heal" };
     let amount = crate::native_number::darkest(dd_data::combat::text(raw, key)?)?;
     if !amount.is_finite() || amount <= 0.0
-        || (if redeem { amount > 1.0 } else { amount.fract() != 0.0 || amount >= i32::MAX as f32 }) {
+        || (if percent_heal { amount > 1.0 } else { amount.fract() != 0.0 || amount >= i32::MAX as f32 }) {
         return Err("无法预测: invalid effect healing amount".into());
     }
     //4adc08->469520->Monster virtual198 (5de6c0). Source defaults to6,
     //`effect`, at4d8678; it is independent of the incoming attack's crit.
     let resolver=Resolver::new(game)?;
+    let source = dd_data::combat::text(raw, "source_heal_type").unwrap_or("effect");
     let stats = if pod_heal {
-        let received = resolver.effect_modifier(state, target, target, skill, "hp_heal_received_percent", "")?;
+        let received = resolver.effect_modifier(state, target, target, skill, "hp_heal_received_percent", source)?;
         crate::combat_stats::HealingStats {
             maximum_hp: resolver.hp_reaction_maximum(state, target)?,
-            percent: 1.0 + received, flat: 0.0, can_crit, source: "effect".into(),
+            percent: 1.0 + received, flat: 0.0, can_crit, source: source.into(),
+            received_flat: resolver.effect_modifier(state, target, target, skill, "hp_heal_amount_received", source)?,
+            critical_add: 0.0, critical_multiplier: 0.0,
         }
     } else if hero_self {
         // Linuxd88a7a..d88aa1 forwards Effect source/can-crit to the same
         // Actor heal for hostile Judgement too; no friendly/self-only skill
         // classification is an argument to this native effect operation.
-        let mut stats=resolver.healing(state,performer,target,skill)?;
+        let mut stats=resolver.healing_for_source(state,performer,target,skill,source)?;
         // Linux985970 passes Effect+d0 and+4bc to956760, independently of
         // the skill's own critical-healing flag and the incoming hit crit.
         stats.can_crit=can_crit;
-        stats.source=if default_hero_source { "effect" } else { "hero_skill" }.into();stats
-    } else {
-        let mut stats = resolver.monster_effect_healing(state,target,skill,can_crit)?;
-        if monster_source {
-            stats.source = "monster_skill".into();
-        }
         stats
+    } else {
+        resolver.monster_effect_healing(state,target,skill,can_crit,source)?
     };
     // The original passes the floating-point percent of the recipient's
     // maximum into the same heal routine, before applying heal modifiers.
-    let raw_amount = if redeem { stats.maximum_hp * amount } else { amount };
+    let raw_amount = if percent_heal { stats.maximum_hp * amount } else { amount };
     let healed=crate::healing::apply_amount(
         state,
         &game.rules,
@@ -142,7 +150,7 @@ pub fn heal(
         // after earlier .queue entries were appended. Its crit relief joins
         // the same FIFO there, so the friendly dispatcher places it between
         // the queued entries listed before and after this heal.
-        if steam && (pod_heal || hero_self && performer.key == target.key && skill.target.friendly
+        if steam && (pod_heal || simple_hero_heal && skill.target.friendly
             && !crate::effects::flag(raw, "queue")?)
         {
             if let Some(rows) = state.input_context.immediate_heal_relief.as_mut() {
@@ -159,7 +167,7 @@ pub fn heal(
             && skill.effects.first().is_some_and(|effect| effect.name == p.name)
             && skill.effects.iter().skip(1).all(|effect| game.effect_source(&effect.name)
                 .and_then(|raw| crate::effects::flag(raw, "queue")) == Ok(true));
-        if !(ordinary_judgement || immediate_self_heal || redeem) {
+        if !(ordinary_judgement || immediate_self_heal || percent_heal) {
             return Err(format!("无法预测: {} {} critical effect heal stress not aligned", skill.id, p.name));
         }
         let stress = crate::effects::self_stress_heal_without_skill(

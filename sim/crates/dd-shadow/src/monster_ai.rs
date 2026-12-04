@@ -1002,10 +1002,11 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
     let formation = actor.formation_mask;
     let skill_override = slot.skill_override;
     let corpse_bonus = crate::initiative::supports_corpse_bonus(state, &actor);
-    let live_bonus = (state.input_context.boss_rules() || corpse_bonus) && state.context.phase == 25;
+    let live_bonus = (state.input_context.boss_rules() || corpse_bonus
+        || crate::initiative::registered_bonus_slot(state, &actor)) && state.context.phase == 25;
     if (!live_bonus && (slot.is_bonus != 0 || skill_override != 0))
         || (slot.is_bonus == 0 && skill_override != 0)
-        || !(1..=if state.input_context.boss_rules() { 4 } else { 2 }).contains(&size)
+        || !(1..=if state.input_context.boss_rules() || state.steam_qualification.is_some() { 4 } else { 2 }).contains(&size)
         || formation == 0
         || formation & !15 != 0
         || formation.count_ones() != u32::from(size)
@@ -1370,6 +1371,13 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
                 .ok_or("AI desire target mapping absent")?;
             crate::monster_targets::accumulate(&mut target_weights[at..at + 1], &[value])?;
         }
+    }
+    // Steam enters after-turn directly from target selection if the
+    // ordinary target table has no positive weights, without a Battle draw.
+    if state.steam_qualification.is_some() && skill.tactical.extra_targets_count == 0
+        && target_weights.iter().all(|weight| *weight <= 0.0)
+    {
+        return Ok(None);
     }
     let mut expanded=false;
     if skill.tactical.extra_targets_count!=0 {

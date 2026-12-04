@@ -1,7 +1,7 @@
 //! Steam 28385's damage reflection is accumulated on the attacker and
 //! resolved after the attack's damage, side effects, and deferred healing.
 use crate::{
-    battle_state::{Actor, ActorKey, BattleState, Side},
+    battle_state::{Actor, ActorKey, BattleState},
     combat_stats::Resolver,
     native_schema::Value,
 };
@@ -83,9 +83,6 @@ pub(crate) fn settle(state: &mut BattleState, game: &GameData) -> Result<Vec<Act
         if hero {
             if damage <= 0.0 {
                 continue;
-            }
-            if target.key.side != Side::Heroes {
-                return Err("无法预测: reflected damage on a controlled Hero".into());
             }
             if before == 0.0 {
                 crate::death_door::survive_reflection(state, game, target)?;

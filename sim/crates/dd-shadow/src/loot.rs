@@ -313,7 +313,7 @@ impl Library {
                 }
                 let rarity = text(data, "rarity")?;
                 let bound = state.steam_qualification.as_ref();
-                let fallen_equipment = bound.map(|bound| bound.fallen_equipment(&state.party.heroes))
+                let fallen_equipment = bound.map(|bound| bound.fallen_equipment(state))
                     .transpose()?.unwrap_or_default();
                 let pool = crate::trinket_loot::candidates(
                     game,

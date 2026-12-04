@@ -451,6 +451,8 @@ impl Brain {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ActorMechanics {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub player_rounding023: bool,
     pub boss: crate::special::BossSpec,

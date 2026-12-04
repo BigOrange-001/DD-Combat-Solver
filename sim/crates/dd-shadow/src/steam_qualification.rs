@@ -19,7 +19,8 @@ const EXE_SHA: &str = "f9d914ca1d7d9ad3ff4f151a46e4853e532ce1f5f109f700b0c1381a3
 fn supported_hero_mode(game: &dd_data::combat::GameData, class: &str, mode: u32) -> Result<bool, String> {
     Ok(mode != 0 && (crate::turns::plain_hero_input_mode(game, class, mode).is_ok()
         || crate::mode_effect::duelist_stance(game, class, mode)?
-        || crate::mode_effect::abomination_form(game, class, mode)))
+        || crate::mode_effect::abomination_form(game, class, mode)
+        || game.overlay.estimate_unmodeled && crate::mode_effect::ordinary_hero_round_mode(game, class, mode).is_ok()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,9 +102,16 @@ struct Actor {
     #[serde(default)]
     equipped_skills: Vec<Skill>,
     history: Option<native_history::Hero>,
+    controlled_selection: Option<ControlledSelection>,
     movement_address: Option<u64>,
     maximum_hp_stat: Option<MaximumHp>,
     hero: Option<HeroEquipment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlledSelection {
+    pointer: u64,
+    skill: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +139,10 @@ struct ActorInput {
 #[derive(Debug, Deserialize)]
 struct Buff {
     id: String,
+    #[serde(default)]
+    source: Option<u32>,
+    #[serde(default)]
+    saved: Option<bool>,
     stat_type: u32,
     amount: f32,
     rule: Option<u32>,
@@ -290,16 +302,56 @@ impl Skill {
 }
 
 impl Observation {
-    pub(crate) fn append_detached_history(&self, input: &mut native_history::Input) -> Result<(), String> {
-        for actor in &self.detached_heroes {
+    pub(crate) fn equipped_rank(&self, guid: u32, class: &str, id: &str) -> Option<i32> {
+        let actor = self.actors.iter().find(|actor| actor.native_hero && actor.side == 0
+            && actor.guid == guid && actor.class == class)?;
+        let mut candidates = actor.equipped_skills.iter().filter(|skill| skill.id == id);
+        let skill = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        i32::try_from(skill.rank).ok()
+    }
+
+    pub(crate) fn append_special_hero_history(&self, input: &mut native_history::Input) -> Result<(), String> {
+        let controlled = self.actors.iter().filter(|actor| actor.side == 1 && actor.native_hero);
+        for actor in self.detached_heroes.iter().chain(controlled) {
             let Some(history) = &actor.history else { continue };
-            if actor.side != 0 || !actor.native_hero || history.guid != actor.guid || history.address == 0
+            if !actor.native_hero || history.guid != actor.guid || history.address == 0
                 || (history.selected_pointer == 0) != history.selected_skill.is_none()
                 || input.heroes.iter().any(|hero| hero.guid == history.guid || hero.address == history.address)
             {
-                return Err("被关押英雄的技能或特质历史与实机身份不一致。".into());
+                return Err("受控制或被关押英雄的技能或特质历史与实机身份不一致。".into());
             }
             input.heroes.push(history.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attach_controlled_selections(&self, state: &mut crate::battle_state::BattleState) -> Result<(), String> {
+        for row in &self.actors {
+            let Some(selection) = &row.controlled_selection else { continue; };
+            let key = ActorKey { side: Side::Monsters, guid: row.guid };
+            if row.side != 1 || !row.native_hero || row.actor.controlling_actor_guid == 0
+                || (selection.pointer == 0) != selection.skill.is_none()
+            {
+                return Err("invalid controlled Hero selection observation".into());
+            }
+            let actor = state.actors.iter().find(|actor| actor.key == key && actor.hero.is_some())
+                .ok_or("selected controlled Hero absent")?;
+            if let Some(id) = &selection.skill {
+                if id == "move" && row.movement_address == Some(selection.pointer) {
+                    state.input_context.known_empty_selections.insert(key);
+                } else if actor.definition.skills.iter().any(|skill| skill.id == *id)
+                    || actor.definition.mechanics.riposte.as_ref().is_some_and(|skill| skill.id == *id)
+                {
+                    state.input_context.retained_skills.insert(key, id.clone());
+                } else {
+                    return Err("invalid controlled Hero selected skill".into());
+                }
+            } else {
+                state.input_context.known_empty_selections.insert(key);
+            }
         }
         Ok(())
     }
@@ -545,6 +597,15 @@ pub(crate) struct Bound {
 }
 
 impl Bound {
+    pub(crate) fn fixed_buff_source(&self, actor: &crate::battle_state::Actor, source: u32) -> bool {
+        // These unsaved campaign/character rows are reconstructed separately
+        // by the live stat resolver. Temporary skill and item rows come from
+        // the projected actor and can disappear between decisions.
+        matches!(source, 5 | 16 | 18 | 19 | 21)
+            && self.observation.original_actor(actor).is_some_and(|row| row.buffs.iter()
+                .any(|buff| buff.source == Some(source) && buff.saved == Some(false)))
+    }
+
     pub(crate) fn has_native_corpse_class(&self, actor: &crate::battle_state::Actor) -> bool {
         // Steam 4c9633–4c9663 tests Class+0x48 for the exact "corpse"
         // base class ID. A newly instantiated class uses its authored family.
@@ -556,6 +617,7 @@ impl Bound {
         &self, state: &crate::battle_state::BattleState, resolver: &crate::combat_stats::Resolver<'_>,
         actor: &crate::battle_state::Actor, skill_id: &str,
     ) -> Result<Option<bool>, String> {
+        if resolver.individually_disabled(state, actor, skill_id)? { return Ok(Some(false)); }
         let Some(disabled) = resolver.disabled_skill_attributes(state, actor)? else { return Ok(None) };
         if disabled == 0 { return Ok(Some(true)); }
         let Some(skill) = self.observation.original_actor(actor).and_then(|row| {
@@ -673,10 +735,12 @@ impl Bound {
         self.observation.trinket_ownership.as_ref()
     }
 
-    pub(crate) fn fallen_equipment(&self, living: &[u32]) -> Result<BTreeMap<u32, u32>, String> {
+    pub(crate) fn fallen_equipment(&self, state: &crate::battle_state::BattleState) -> Result<BTreeMap<u32, u32>, String> {
+        let living: BTreeSet<_> = state.actors.iter().chain(&state.detached_actors)
+            .filter(|actor| actor.hero.is_some()).map(|actor| actor.key.guid).collect();
         let mut counts = BTreeMap::new();
-        for actor in self.observation.actors.iter().filter(|actor|
-            actor.side == 0 && actor.native_hero && !living.contains(&actor.guid))
+        for actor in self.observation.actors.iter().chain(&self.observation.detached_heroes).filter(|actor|
+            actor.native_hero && !living.contains(&actor.guid))
         {
             let hero = actor.hero.as_ref().ok_or("无法预测: fallen Hero equipment unavailable")?;
             for id in &hero.trinkets {
@@ -716,7 +780,9 @@ impl Bound {
         let same_mode_family = match *current {
             Value::Uint32(mode) => {
                 let observed_mode = observed.actor.current_mode_id;
-                (crate::mode_effect::duelist_stance(game, &actor.class, mode)?
+                (game.overlay.estimate_unmodeled && supported_hero_mode(game, &actor.class, mode)?
+                    && supported_hero_mode(game, &actor.class, observed_mode)?)
+                    || (crate::mode_effect::duelist_stance(game, &actor.class, mode)?
                     && crate::mode_effect::duelist_stance(game, &actor.class, observed_mode)?)
                     || (crate::mode_effect::abomination_form(game, &actor.class, mode)
                         && crate::mode_effect::abomination_form(game, &actor.class, observed_mode))
@@ -737,6 +803,7 @@ impl Bound {
     pub(crate) fn new(
         observation: Observation,
         mut initial: QualificationMatrix,
+        assumptions: &mut std::collections::BTreeSet<String>,
         state: &crate::battle_state::BattleState,
         game: &dd_data::combat::GameData,
         history: &native_history::Input,
@@ -772,7 +839,9 @@ impl Bound {
                     .find(|s| s.id == skill.id)
                     .ok_or("Steam equipped skill absent from imported Hero")?;
                 if i32::try_from(skill.rank).ok() != Some(slot.trained_rank) {
-                    return Err(format!("实机技能等级与原版升级记录不同（{}）", skill.id));
+                    let reason = format!("{} 的实机等级 {} 与存档等级 {} 不同", skill.id, skill.rank, slot.trained_rank);
+                    if !game.overlay.estimate_unmodeled { return Err(reason); }
+                    assumptions.insert(format!("{reason}，按已载入技能定义推演"));
                 }
                 let model = actor
                     .definition
@@ -784,6 +853,9 @@ impl Bound {
                 let actual = skill.rule()?;
                 expected.source_sha256 = actual.source_sha256.clone();
                 if actor.key != current.key {
+                    if game.overlay.estimate_unmodeled && !skill.qualification.burn_fields_match(model) {
+                        assumptions.insert(format!("{} 的燃烧参数与实机不同，按已载入效果推演", skill.id));
+                    }
                     continue;
                 }
                 if supported_mode {
@@ -793,8 +865,17 @@ impl Bound {
                     expected.valid_modes.clear();
                 }
                 if expected != actual || !skill.qualification.burn_fields_match(model) {
-                    initial.skills.retain(|row| row.skill != skill.id);
-                    initial.unavailable.push(format!("{}：实机技能定义与预测数据不同", skill.id));
+                    if game.overlay.estimate_unmodeled {
+                        assumptions.insert(format!("{} 的实机技能参数与文件不同，选取使用实机条件，结算使用已载入规则", skill.id));
+                        let facts: Vec<_> = observation.actors.iter().map(Actor::facts).collect();
+                        let performer = facts.iter().find(|row| row.key == current.key).ok_or("Steam Hero acting facts absent")?;
+                        let gates = observation.skill_gates(skill, entry, &facts, history, history_raw)?;
+                        initial.skills.retain(|row| row.skill != skill.id);
+                        initial.skills.push(legal_actions::qualify(&actual, performer, &facts, &gates));
+                    } else {
+                        initial.skills.retain(|row| row.skill != skill.id);
+                        initial.unavailable.push(format!("{}：实机技能定义与预测数据不同", skill.id));
+                    }
                 } else if let Some(facts) = facts.as_ref() {
                     let performer = facts.iter().find(|row| row.key == current.key)
                         .ok_or("Steam Hero acting facts absent")?;
@@ -859,7 +940,8 @@ impl Bound {
     fn matrix_with_opening_snapshot(
         &self, state: &crate::battle_state::BattleState, game: &dd_data::combat::GameData, reuse_opening: bool,
     ) -> Result<QualificationMatrix, String> {
-        if reuse_opening && state.context.phase == state.source_runtime.phase
+        let new_battle = state.input_context.combat_teleport_destination.is_some();
+        if reuse_opening && !new_battle && state.context.phase == state.source_runtime.phase
             && state.context.round == state.source_runtime.round
             && state.context.cursor == state.source_runtime.cursor
             && state.rng.state("Rules")? == state.source_runtime.rules_seed
@@ -898,7 +980,7 @@ impl Bound {
             let observed = self
                 .observation
                 .actor(actor.key)
-                .filter(|obs| obs.class == actor.class);
+                .filter(|obs| obs.class == actor.class && (!new_battle || actor.hero.is_some()));
             let corpse = actor.is_corpse();
             let switching_captor = crate::captor011::steam_switching_captor(state, actor);
             let known_plain_mode = observed.is_none() && actor.key.side == Side::Monsters
@@ -907,7 +989,7 @@ impl Bound {
             let ordinary_monster = observed.is_none() && actor.key.side == Side::Monsters
                 && !corpse && actor.hero.is_none() && known_plain_mode
                 && (switching_captor || crate::monster_life::available(state)
-                    && (state.input_context.changed_monster_classes.contains(&actor.key)
+                    && (new_battle || state.input_context.changed_monster_classes.contains(&actor.key)
                         || !state.source_runtime.parties[1].slots.iter().flatten().any(|row| row.guid == actor.key.guid)));
             facts.push(ActorFacts {
                 key: actor.key,
@@ -949,7 +1031,7 @@ impl Bound {
         let mut matrix = legal_actions::matrix(performer, &facts, &[]);
         matrix.unavailable.clear();
         let source = state.game_sources.as_ref().ok_or("缺少原版数据标识")?;
-        let new_turn = (state.context.round, state.context.cursor)
+        let new_turn = new_battle || (state.context.round, state.context.cursor)
             > (state.source_runtime.round, state.source_runtime.cursor);
         if new_turn && (current_mode == 0 || supported_mode)
             && self.observation.pass_button.as_ref().is_some_and(|button| button.enabled)
@@ -987,7 +1069,7 @@ impl Bound {
                 }
                 expected.valid_modes.clear();
             }
-            if rule != expected || !skill.qualification.burn_fields_match(model) {
+            if !game.overlay.estimate_unmodeled && (rule != expected || !skill.qualification.burn_fields_match(model)) {
                 matrix
                     .unavailable
                     .push(format!("{}：实机技能定义与预测数据不同", model.id));
@@ -997,7 +1079,9 @@ impl Bound {
             let masks = unique_map(&native.blocking_masks)?;
             let mut gates = Gates::source_limits(&rule);
             gates.blocked = legal_actions::skill_blocking(Some(current_mode), Some(&masks), None).blocked;
-            if gates.blocked.known().is_none()
+            if resolver.individually_disabled(state, current, &model.id)? {
+                gates.blocked = Verdict::observed(true);
+            } else if gates.blocked.known().is_none()
                 && let Some(unblocked) = self.live_skill_unblocked(state, &resolver, current, &model.id)?
             {
                 gates.blocked = Verdict::observed(!unblocked);

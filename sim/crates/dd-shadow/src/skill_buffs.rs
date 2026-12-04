@@ -161,10 +161,13 @@ pub(crate) fn permanent_runtime_node(
         Some("virtued") if source == 4 => 9,
         Some("stress_above") if source == 16 => 7,
         Some("in_camp") if source == 16 => 19,
-        _ => return Err("无法预测: conditional runtime-only Buff".into()),
+        Some(rule) if game.overlay.steam_28385 => crate::steam_buff_registry::index(crate::steam_buff_registry::RULES, rule)?,
+        _ => return Err(format!("无法预测: conditional runtime-only Buff ({id}, source {source})")),
     };
-    if buff["is_false_rule"] != false || buff["remove_if_not_active"] != false {
-        return Err("无法预测: conditional runtime-only Buff".into());
+    let remove_inactive = buff["remove_if_not_active"].as_bool()
+        .ok_or("invalid runtime Buff removal flag")?;
+    if (!game.overlay.steam_28385 && buff["is_false_rule"] != false) || remove_inactive && (source != 9 || rule != 0) {
+        return Err(format!("无法预测: conditional runtime-only Buff ({id}, source {source})"));
     }
     let stat = match buff["stat_type"].as_str() {
         Some("combat_stat_add") => 2,
@@ -181,12 +184,13 @@ pub(crate) fn permanent_runtime_node(
         Some("stress_heal_percent") if matches!(source, 27 | 32) => 10,
         Some("resolve_check_percent") if matches!(source, 16 | 27) => 17,
         Some("food_consumption_percent") if source == 16 => 21,
+        Some(stat) if game.overlay.steam_28385 => crate::steam_buff_registry::index(crate::steam_buff_registry::STATS, stat)?,
         _ => return Err("无法预测: special runtime-only Buff stat".into()),
     };
     let amount = buff["amount"].as_f64().map(|value| value as f32)
         .filter(|value| value.is_finite()).ok_or("runtime Buff amount missing or nonfinite")?;
     let subtype = buff["stat_sub_type"].as_str().ok_or("runtime Buff subtype missing")?;
-    let (threshold, rule_text) = if matches!(source, 16 | 27) {
+    let (threshold, rule_text) = if game.overlay.steam_28385 || matches!(source, 16 | 27) {
         // Compare the authored rule parameters as well as the stat and amount.
         let data = &buff["rule_data"];
         let threshold = data["float"].as_f64().map(|value| value as f32)
@@ -198,17 +202,21 @@ pub(crate) fn permanent_runtime_node(
     };
     let mut node = stat_buff_node(stat, subtype, amount, -1, source, rule, rule_text);
     node.at_mut("ruledata_number")?.set(float(threshold))?;
+    // Death's Door sources own these rows' lifetime even for authored always rules.
+    node.at_mut("remove_if_not_active")?.set(Value::Bool(remove_inactive))?;
+    node.at_mut("is_false_rule")?.set(Value::Bool(buff["is_false_rule"] == true))?;
     node.name = guid.to_string();
     node.at_mut("id")?.set(Value::String(id.into()))?;
     node.at_mut("sourcedata_number")?.set(Value::Uint32(provider))?;
     Ok(node)
 }
-pub(crate) fn is_abyssal_once(skill: &Skill) -> bool {
-    let [effect] = skill.effects.as_slice() else { return false };
-    skill.id == "abyssal_artillery" && skill.target.multi && effect.apply_once
-        && matches!(effect.name.as_str(), "Abyssal Killer 1" | "Abyssal Killer 2"
-            | "Abyssal Killer 3" | "Abyssal Killer 4" | "Abyssal Killer 5")
-        && matches!(effect.conditions.as_slice(), [dd_data::combat::Condition::MonsterType(kind)] if kind == "eldritch")
+pub(crate) fn conditional_group_once(game: &GameData, skill: &Skill) -> Result<bool, String> {
+    let [effect] = skill.effects.as_slice() else { return Ok(false) };
+    if !skill.target.multi || !effect.apply_once || effect.target != dd_data::combat::EffectTarget::Performer
+        || !matches!(effect.conditions.as_slice(), [dd_data::combat::Condition::MonsterType(_) | dd_data::combat::Condition::Status(_)]) {
+        return Ok(false);
+    }
+    instant(game.effect_source(&effect.name)?)
 }
 
 fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>, String> {
@@ -235,6 +243,7 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         let stat = match (buff["stat_type"].as_str(), buff["stat_sub_type"].as_str()) {
             (Some("combat_stat_add"), Some("attack_rating" | "crit_chance")) => 2,
             (Some("combat_stat_multiply"), Some("damage_low" | "damage_high")) => 3,
+            (Some(stat), Some(_)) if game.overlay.steam_28385 => crate::steam_buff_registry::index(crate::steam_buff_registry::STATS, stat)?,
             _ => return Err("无法预测: named instant Buff stat".into()),
         };
         let rule = match buff["rule_type"].as_str() {
@@ -242,6 +251,7 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
             Some("target_is_vampire") => 30,
             Some("target_is_guarded") => 34,
             Some("is_stealthed") => 35,
+            Some(rule) if game.overlay.steam_28385 => crate::steam_buff_registry::index(crate::steam_buff_registry::RULES, rule)?,
             _ => return Err("无法预测: named instant Buff condition".into()),
         };
         let bool_field = |key, fallback| buff.get(key)
@@ -252,7 +262,7 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         let rule_data = &buff["rule_data"];
         if buff.keys().any(|key| !keys.contains(&key.as_str()))
             || rule_data.as_object().is_none_or(|fields| fields.len() != 2)
-            || rule_data["float"].as_f64() != Some(0.0) || rule_data["string"] != ""
+            || !game.overlay.steam_28385 && (rule_data["float"].as_f64() != Some(0.0) || rule_data["string"] != "")
             || remove_inactive && rule != 35
         {
             return Err("无法预测: alternate named instant Buff rule data".into());
@@ -275,7 +285,11 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
             return Err("无法预测: named instant Buff clock".into());
         }
         let subtype = buff["stat_sub_type"].as_str().ok_or("invalid named instant subtype")?;
-        let mut row = stat_buff_node(stat, subtype, amount, effective as i32, 2, rule, "");
+        let text = rule_data["string"].as_str().ok_or("invalid named instant Buff rule text")?;
+        let number = rule_data["float"].as_f64().map(|n| n as f32)
+            .filter(|n| n.is_finite()).ok_or("invalid named instant Buff rule number")?;
+        let mut row = stat_buff_node(stat, subtype, amount, effective as i32, 2, rule, text);
+        row.at_mut("ruledata_number")?.set(float(number))?;
         row.at_mut("id")?.set(Value::String(id.text.clone()))?;
         row.at_mut("duration_type")?.set(Value::String(clock.into()))?;
         row.at_mut("is_false_rule")?.set(Value::Bool(invert))?;
@@ -350,10 +364,10 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
             // Actor::ApplySkillInstantBuffs iterates the skill's effect
             // definitions once when refreshing source 2. The attack's
             // per-target result dispatch has its own apply_once gate.
-            let abyssal_refresh = is_abyssal_once(skill);
+            let conditional_group = conditional_group_once(game, skill)?;
             let group_mark = effect.name == "Damage Marked Target"
                 && matches!(effect.conditions.as_slice(), [dd_data::combat::Condition::Status(status)] if status == "tagged");
-            if (skill.target.multi && !abyssal_refresh && !group_mark)
+            if (skill.target.multi && !conditional_group && !group_mark && !game.overlay.steam_28385)
                 || !["true", "1"].contains(&text(r, "apply_once")?.to_ascii_lowercase().as_str())
             {
                 return Err("无法预测: once-only group instant Buff behavior not aligned".into());
@@ -770,11 +784,11 @@ pub(crate) fn invalidate_retained_at_start(state: &mut BattleState) -> Result<()
     // before launch/target validity and takes the same select(-1) branch.
     // Automatic counterattacks replace8e0 without selecting a Hero slot;
     // refresh its source2 above, then clear only pointer/current slot here.
-    if actor.definition.mechanics.riposte.as_ref().is_some_and(|r|&r.id==id){
+    if crate::riposte::class_skill(&actor).is_some_and(|r|&r.id==id){
         clear_retained_skill(state, actor.key);
         return Ok(());
     }
-    let skill=actor.definition.skills.iter().chain(actor.definition.mechanics.riposte.as_deref()).find(|s|&s.id==id).ok_or("无法预测: retained start-turn skill absent")?;
+    let skill=actor.definition.skills.iter().find(|s|&s.id==id).ok_or("无法预测: retained start-turn skill absent")?;
     // Steam phase 17 checks the front opponent's stealth cache before the
     // normal targeting predicate. A positive cache exits the entire retained
     // selection scan, even when a later opponent is a valid manual target.

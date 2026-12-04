@@ -48,6 +48,12 @@ pub(crate) fn ordinary_hero_round_mode(game:&GameData,class:&str,mode:u32)->Resu
     if row.params.iter().all(|p|["id","is_raid_default"].contains(&p.name.as_str())){
         return crate::turns::plain_hero_input_mode(game,class,mode);
     }
+    if game.overlay.estimate_unmodeled && row.params.iter().all(|p| matches!(p.name.as_str(),
+        "id" | "is_raid_default" | "bark_override_id" | "affliction_combat_skill_id"
+        | "battle_complete_combat_skill_id" | "battle_complete_move_skill_id"
+        | "stress_damage_per_turn" | "battle_start_effect_ids")) {
+        return Ok(());
+    }
     let expected=[("id","beast"),("bark_override_id","str_beast_bark"),
         ("affliction_combat_skill_id","transform"),("battle_complete_combat_skill_id","transform"),
         ("stress_damage_per_turn","6")];
@@ -92,6 +98,8 @@ impl ForcedModeSkill {
         let record = modes.next().filter(|_| modes.next().is_none())
             .ok_or("absent or ambiguous Hero mode skill record")?;
         let field = match event {
+            ModeSkillEvent::BattleVictory if record.param("battle_complete_combat_skill_id").is_none() =>
+                "battle_complete_move_skill_id",
             ModeSkillEvent::BattleVictory => "battle_complete_combat_skill_id",
             ModeSkillEvent::Affliction => "affliction_combat_skill_id",
         };
@@ -99,22 +107,27 @@ impl ForcedModeSkill {
             return Ok(None);
         }
         let id = dd_data::combat::text(record, field)?;
-        if !abomination_form(game, &actor.class, mode) || id != "transform" {
+        if !game.overlay.estimate_unmodeled && (!abomination_form(game, &actor.class, mode) || id != "transform") {
             return Err("无法预测: unsupported original forced Hero mode skill".into());
         }
         let mut skill = actor.definition.skills.iter().find(|skill| skill.id == id)
+            .or_else(|| actor.definition.mechanics.hero.forced.get(id))
             .ok_or("original forced mode skill missing from imported Hero")?.clone();
+        let move_definition = doc.records_keyed("combat_move_skill")
+            .any(|row| dd_data::combat::text(row, "id") == Ok(id));
         if !skill.target.friendly || skill.target.multi || skill.target.random
             || !skill.target.ranks.is_empty() || !skill.tactical.self_target_valid
             || skill.move_back != 0 || skill.move_forward != 0 || skill.heal.is_some()
-            || !bound.original_zero_heal_range(state, game, actor, id)?
+            || (!move_definition
+                && !bound.original_zero_heal_range(state, game, actor, id)?)
         {
             return Err("无法预测: unsupported original forced mode skill shape".into());
         }
         let old_mode = dd_data::combat::text(record, "id")?;
-        let effects = skill.tactical.mode_effects.iter().find(|(name, _)| name.as_str() == old_mode)
-            .ok_or("missing original forced skill mode effects")?;
-        skill.effects = effects.1.clone();
+        if let Some(effects) = skill.tactical.mode_effects.get(old_mode) {
+            if abomination_form(game, &actor.class, mode) { skill.effects.clear(); }
+            skill.effects.extend(effects.iter().cloned());
+        }
         // 47f573 writes the selected pointer directly. It does not call the
         // ordinary UI selection setter or write its two Hero slot indices.
         state.input_context.known_empty_selections.remove(&actor.key);
@@ -172,6 +185,15 @@ pub(crate) fn hero_input_stress(game:&GameData,class:&str,mode:u32)->Result<f32,
         return Ok(0.0);
     }
     ordinary_hero_round_mode(game,class,mode)?;
+    if game.overlay.estimate_unmodeled {
+        let row = game.hero_document(class)?.records_keyed("mode").find(|row|
+            dd_data::combat::text(row, "id").is_ok_and(|id| dd_data::dson013::hash(id) == mode))
+            .ok_or("missing active Hero mode")?;
+        let stress = row.param("stress_damage_per_turn").map(|_| dd_data::combat::text(row, "stress_damage_per_turn")
+            .and_then(crate::native_number::darkest)).transpose()?.unwrap_or(0.0);
+        if !stress.is_finite() || stress < 0.0 { return Err("invalid Hero mode stress".into()); }
+        return Ok(stress);
+    }
     if class!="abomination" || mode!=dd_data::dson013::hash("beast") {
         return Err("无法预测: Hero mode phase26 stress outside exact original record".into());
     }
@@ -188,6 +210,17 @@ pub(crate) fn plain_monster_mode(game: &GameData, class: &str, mode: u32) -> Res
     }
     let mut matching = rows.iter().filter(|row| monster_mode_id(row) == Some(mode));
     Ok(matching.next().is_some_and(plain_monster_mode_record) && matching.next().is_none())
+}
+
+pub(crate) fn steam_mode_with_targetability(
+    game: &GameData, class: &str, mode: u32,
+) -> Result<bool, String> {
+    let modes = crate::prepared_data::monster_modes(game, class)?;
+    let mut matching = modes.iter().filter(|row| monster_mode_id(row) == Some(mode));
+    Ok(matching.next().is_some_and(|row| {
+        crate::effects::flag(row, "is_targetable").is_ok()
+            && simple_mode(row, true).is_ok()
+    }) && matching.next().is_none())
 }
 
 pub(crate) fn monster_mode_id(row: &Record) -> Option<u32> {
@@ -249,6 +282,8 @@ pub fn apply(
     let stance = steam && target.key.side == Side::Heroes
         && duelist_stance(game, &target.class, destination_mode)?;
     let hero = target.key.side == Side::Heroes && (stance
+        || steam && game.overlay.estimate_unmodeled && target.hero.is_some()
+            && ordinary_hero_round_mode(game, &target.class, destination_mode).is_ok()
         || steam && abomination_form(game, &target.class, destination_mode)
         || state.input_context.boss_rules() && target.class == "abomination");
     // EffectGetTargetActors already checks native Hero death. Death's Door
@@ -354,4 +389,25 @@ pub fn apply(
         stress_after: None,
         buff: None,
     })
+}
+
+pub(crate) fn continuing_skill(
+    state: &BattleState, actor: &Actor, skill: &dd_data::combat::Skill,
+) -> Result<Option<dd_data::combat::Skill>, String> {
+    let stock_transform = actor.class == "abomination" && skill.id == "transform";
+    if state.steam_qualification.is_none() && !(state.input_context.boss_rules() && stock_transform) {
+        return Ok(None);
+    }
+    if skill.tactical.mode_effects.is_empty() {
+        return Ok(skill.tactical.continue_turn.then(|| skill.clone()));
+    }
+    let mode = state.properties.value(&actor.document, &format!("{}/current_mode_id", actor.actor_path))?;
+    let effects = skill.tactical.mode_effects.iter()
+        .find(|(id, _)| mode == &Value::Uint32(dd_data::dson013::hash(id)))
+        .map(|(_, effects)| effects);
+    let mut active = skill.clone();
+    if stock_transform { active.effects.clear(); }
+    if let Some(effects) = effects { active.effects.extend(effects.iter().cloned()); }
+    active.tactical.mode_effects.clear();
+    Ok(Some(active))
 }

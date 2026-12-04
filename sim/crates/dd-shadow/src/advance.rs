@@ -73,7 +73,7 @@ fn turn_effects_boundary(
             Err(reason) => Ok(TurnEffects::HeroDied(reason)),
         };
     }
-    if actor.side == Side::Monsters && state.hp(actor)? <= 0.0
+    if state.current_actor()?.hero.is_none() && actor.side == Side::Monsters && state.hp(actor)? <= 0.0
         && !crate::monster_life::awaits_death_skill(state, state.current_actor()?)
     {
         // Phase20 removes a dead actor. Its empty physical slot takes the
@@ -184,14 +184,29 @@ pub(crate) fn to_hero_with_policy(
             return Ok(None);
         }
         crate::turns::ready_ordinary_monster(state, game)?;
+        if continue_after_death && crate::lifecycle::has_fallen_heroes(state)? {
+            let removed = crate::lifecycle::settle_steam_hero_deaths(state, game, None)?;
+            if removed.contains(&actor) || state.context.phase == 0 {
+                durations.extend(crate::turns::finish_actor(state, game, actor)?);
+                continue;
+            }
+        }
         let order = (state.context.round, state.context.cursor);
-        let mut turn = crate::monster_combat::execute(state, game)?;
-        turn.route_order = order;
-        let death_stop = turn.death_stop.take();
-        durations.extend(turn.durations.iter().cloned());
-        monsters.push(turn);
-        if let Some(reason) = death_stop {
-            return if stop_on_death { Ok(Some(reason)) } else { Err(reason) };
+        loop {
+            let mut turn = crate::monster_combat::execute(state, game)?;
+            turn.route_order = order;
+            let death_stop = turn.death_stop.take();
+            durations.extend(turn.durations.iter().cloned());
+            monsters.push(turn);
+            if let Some(reason) = death_stop {
+                return if stop_on_death { Ok(Some(reason)) } else { Err(reason) };
+            }
+            // A continuing controlled skill returns to selection on the
+            // same slot, after turn-open DOT and control pressure have run.
+            if state.context.phase != 29 || (state.context.round, state.context.cursor) != order
+                || state.current_actor()?.key != actor {
+                break;
+            }
         }
     }
 }

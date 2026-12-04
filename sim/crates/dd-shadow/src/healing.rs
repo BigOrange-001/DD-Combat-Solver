@@ -97,11 +97,16 @@ fn apply_inner(
         rules.heal_buff_percent_min as f32,
         rules.heal_buff_percent_max as f32,
     );
-    let amount = ((percent * raw) + stats.flat).max(0.0).ceil();
+    // The native caller adds the receiving flat bonus only to positive
+    // incoming amounts, then adds the performer's flat bonus in either case.
+    let flat = (if raw > 0.0 { stats.received_flat } else { 0.0 }) + stats.flat;
+    let amount = ((percent * raw) + flat).max(0.0).ceil();
     let mut critical = false;
     let mut multiplier = 1.0;
     if stats.can_crit {
-        let source = Config::registered()?.heal(&stats.source)?;
+        let tables = Config::registered()?;
+        let source = if state.steam_qualification.is_some() { tables.steam_heal(&stats.source)? }
+            else { tables.heal(&stats.source)? };
         let roll = state
             .rng
             .draw(
@@ -118,7 +123,11 @@ fn apply_inner(
             )?
             .parse::<f32>()
             .map_err(|e| e.to_string())?;
-        critical = f32::from_bits(source.critical_chance_bits) > roll && amount > 0.0;
+        let chance = f32::from_bits(source.critical_chance_bits);
+        let chance = if chance > 0.0 {
+            ((chance + stats.critical_add) * (1.0 + stats.critical_multiplier)).clamp(0.0, 1.0)
+        } else { chance };
+        critical = chance > roll && amount > 0.0;
         if critical {
             if source.critical_multiplier_bits.is_empty() {
                 return Err("无法预测: critical heal has no original multiplier table".into());

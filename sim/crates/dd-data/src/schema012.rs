@@ -4,6 +4,11 @@
 use crate::{combat::Result, darkest::Document};
 use std::collections::BTreeSet;
 pub(crate) fn unit_fields(d: &Document) -> Result<()> {
+    unit_field_notes(d, false).map(|_| ())
+}
+
+pub(crate) fn unit_field_notes(d: &Document, allow_unknown: bool) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
     for r in &d.records {
         let fields: &[&str] = match r.key.as_str() {
             "display" => &["size"],
@@ -52,6 +57,9 @@ pub(crate) fn unit_fields(d: &Document) -> Result<()> {
                 "number_of_positive_quirks_max",
                 "number_of_positive_quirks_min",
                 "number_of_random_combat_skills",
+                // The official Musketeer adjusts the Stage Coach deck here.
+                "reduce_number_of_cards_in_deck_hero_class_id",
+                "reduce_number_of_cards_in_deck_amount",
                 "town_event_dependency",
             ],
             _ => continue,
@@ -59,6 +67,10 @@ pub(crate) fn unit_fields(d: &Document) -> Result<()> {
         let mut seen = BTreeSet::new();
         for p in &r.params {
             if !fields.contains(&p.name.as_str()) {
+                if allow_unknown {
+                    notes.push(format!("{}.{} 尚未建模，已载入该记录的其他属性", r.key, p.name));
+                    continue;
+                }
                 return Err(format!("unknown unit field {}.{}", r.key, p.name));
             }
             if !seen.insert(&p.name) {
@@ -66,7 +78,7 @@ pub(crate) fn unit_fields(d: &Document) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(notes)
 }
 pub(crate) fn quirk_fields(value: &serde_json::Value) -> Result<()> {
     let object = value

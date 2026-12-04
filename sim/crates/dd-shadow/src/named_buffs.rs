@@ -15,20 +15,21 @@ pub fn apply(
     actor: &Actor,
     target: &Actor,
 ) -> Result<Applied, String> {
-    apply_in_context(state, game, Some(skill), p, actor, target)
+    apply_in_context(state, game, Some(skill), p, actor, target, game.effect_source(&p.name)?)
 }
 
 pub(crate) fn apply_kill_equipment(
     state: &mut BattleState, game: &GameData, p: &Pending, actor: &Actor, target: &Actor,
 ) -> Result<Applied, String> {
-    apply_in_context(state, game, None, p, actor, target)
+    apply_in_context(state, game, None, p, actor, target, game.effect_source(&p.name)?)
 }
 
-fn apply_in_context(
+pub(crate) fn apply_in_context(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
-    p: &Pending, actor: &Actor, target: &Actor,
+    p: &Pending, actor: &Actor, target: &Actor, raw: &dd_data::darkest::Record,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
+    let ordinary = state.steam_qualification.is_some() && skill.is_some()
+        && matches!(dd_data::combat::text(raw, "target")?, "performer" | "target" | "performer_group" | "performer_group_other");
     let skill_id = skill.map_or("equipment kill event", |skill| skill.id.as_str());
     let friendly_skill = skill.is_some_and(|skill| skill.target.friendly);
     let farm_equipment = skill.is_none() && crate::trinket_events::farm_equipment_named_buff(raw)?;
@@ -51,6 +52,7 @@ fn apply_in_context(
         "duration",
         "buff_duration_type",
         "buff_is_clear_debuff_valid",
+        "crit_doesnt_apply_to_roll",
     ];
     let presentation=raw.param("curio_result_type").map(|_|dd_data::combat::text(raw,"curio_result_type")).transpose()?;
     let burn = state.steam_qualification.is_some() && raw.param("dotBurn").is_some();
@@ -61,7 +63,10 @@ fn apply_in_context(
         && crate::trinket_events::is_trigger(raw)?;
     let enemy_group = state.steam_qualification.is_some() && actor.key.side != target.key.side
         && dd_data::combat::text(raw, "target").ok() == Some("target_enemy_group");
-    let group = trinket_group || enemy_group;
+    let party_skill = state.steam_qualification.is_some() && skill.is_some()
+        && actor.key.side == Side::Heroes && target.key.side == Side::Heroes
+        && crate::effects::queued_party_buff(raw)?;
+    let group = trinket_group || enemy_group || party_skill;
     let block_guard=raw.param("buff_ids").is_some_and(|ids|ids.values.len()==1&&ids.values[0].text=="block_guard");
     // Missing curio text is an empty presentation string in the original,
     // not a guessed negative category. Its combat side/target gate is shared.
@@ -73,14 +78,14 @@ fn apply_in_context(
     let omitted_hostile=presentation.is_none()
         && raw.param("target").map(|_|dd_data::combat::text(raw,"target")).transpose()?==Some("target");
     let hostile = actor.key.side != target.key.side
-        && (presentation==Some("negative") || presentation.is_none()&&block_guard || omitted_hostile);
+        && (ordinary || presentation==Some("negative") || presentation.is_none()&&block_guard || omitted_hostile);
     let riposte_debuff = state.steam_qualification.is_some() && hostile
         && crate::trinket_events::riposte_crit_received(raw);
     let random_attack_debuff = state.steam_qualification.is_some() && hostile
         && raw.param("buff_ids").is_some_and(|ids| ids.values.iter().any(|id|
             game.buffs.get(&id.text).is_some_and(|buff| buff["stat_type"] == "random_target_attack_chance")));
     let effect_duration_type=raw.param("buff_duration_type").map(|_|dd_data::combat::text(raw,"buff_duration_type")).transpose()?;
-    if effect_duration_type.is_some_and(|t|!["after_turn","combat_end"].contains(&t)) {
+    if effect_duration_type.is_some_and(|t|!["after_turn","combat_end"].contains(&t) && !(ordinary && matches!(t,"before_turn" | "quest_end"))) {
         return Err("无法预测: named Buff effect duration event".into());
     }
     let omitted_self=presentation.is_none() && actor.key==target.key
@@ -159,15 +164,15 @@ fn apply_in_context(
             .eq(["LeperDEFVuln", "LeperDMGVuln"]))
         && crate::effects::flag(raw, "apply_once")? && crate::effects::flag(raw, "queue")?
         && crate::effects::flag(raw, "on_hit")? && crate::effects::flag(raw, "on_miss")?;
-    if (!friendly && !hostile && !monster_self && !self_debuff && !monster_ally && !group && !kill_equipment)
-        || (p.critical && monster_self && !state.input_context.boss_rules() && !skill_equipment)
-        || (monster_self
+    if (!ordinary && !friendly && !hostile && !monster_self && !self_debuff && !monster_ally && !group && !kill_equipment)
+        || (!ordinary && p.critical && monster_self && !state.input_context.boss_rules() && !skill_equipment)
+        || (!ordinary && monster_self
             && raw.param("curio_result_type").is_some()
             && dd_data::combat::text(raw, "curio_result_type")? != "positive")
         || raw
             .params
             .iter()
-            .any(|p| !allowed.contains(&p.name.as_str()) &&
+            .any(|p| !allowed.contains(&p.name.as_str()) && !(ordinary && p.name == "buff_source_type") &&
                 !(burn && matches!(p.name.as_str(), "dotBurn" | "dot_irresistible" | "can_apply_on_death"))
                 && !(trinket_group && p.name == "is_trigger_effect"))
     {
@@ -184,35 +189,20 @@ fn apply_in_context(
     let resolver = Resolver::new(game)?;
     let chance = if group || skill_equipment || kill_equipment {
         // 4c96ce's receiver resistance mask excludes these group selectors.
-        let modifier = match skill {
-            Some(skill) => resolver.effect_modifier(state, actor, target, skill, "effect_chance", &p.name)?,
-            None => resolver.stat_without_skill(state, actor, Some(target), "effect_chance", &p.name)?,
-        };
-        // Effect4d8444 initializes an omitted chance to 1. The Miller
-        // survivor Buff uses that default; its stat values can be negative.
-        let chance = if farm_equipment && raw.param("chance").is_none() {
-            1.0
-        } else {
-            number("chance")?
-        };
-        chance + modifier
+        p.chance_in_context(&resolver, state, actor, target, skill, raw)?
     } else if hostile {
         let skill = skill.ok_or("hostile named Buff skill absent")?;
         let mut chance = number("chance")?;
-        if riposte_debuff || random_attack_debuff {
-            chance += resolver.effect_modifier(state, actor, target, skill, "effect_chance", &p.name)?;
+        if ordinary || riposte_debuff || random_attack_debuff {
+            chance = p.chance_in_context(&resolver, state, actor, target, Some(skill), raw)?;
         }
         (chance + resolver.effect_modifier(state, actor, target, skill, "debuff_chance", "")?)
             - resolver.effect_resistance(state, actor, target, skill, "debuff")?
     } else {
-        if (monster_self || monster_ally) && raw.param("chance").is_none() {
-            1.0 //Original Effect4d8444 initializes chance to1, even if omitted.
-        } else {
-            number("chance")?
-        }
+        p.base_chance(raw)?
     };
-    if self_debuff && chance!=1.0{return Err("无法预测: nonguaranteed negative self named Buff chance".into())}
-    let shifted_roll=p.roll+if p.critical && (hostile||self_debuff||group||skill_equipment){game.rules.effect_crit_roll_mod as f32}else{0.0};
+    if !ordinary && self_debuff && chance!=1.0{return Err("无法预测: nonguaranteed negative self named Buff chance".into())}
+    let shifted_roll = crate::effects::adjusted_roll(game, raw, p)?;
     let accepted = if hostile && !group {
         // Native4b10a1 shifts the cached roll for critical hostile effects.
         // Stat kinds2/3/11/14/30 all keep their ordinary duration policy.
@@ -224,6 +214,10 @@ fn apply_in_context(
     if accepted {
         let override_duration=raw.param("duration").map(|_|number("duration")).transpose()?;
         let ids = raw.param("buff_ids").ok_or("named Buff ids missing")?;
+        let source = if ordinary && raw.param("buff_source_type").is_some() {
+            let name = dd_data::combat::text(raw, "buff_source_type")?;
+            crate::steam_buff_registry::index(crate::steam_buff_registry::SOURCES, name)?
+        } else { 1 };
         let weak_thing = state.input_context.boss_rules() && monster_self
             && matches!(p.name.as_str(), "Thing Dying Buffs 1" | "Thing Dying Buffs 3" | "Thing Dying Buffs 5")
             && actor.definition.mechanics.family == "thing"
@@ -246,6 +240,9 @@ fn apply_in_context(
                 .ok_or("无法预测: ambiguous named Buff definition")?;
             let burning_group = trinket_group && b["rule_type"] == "is_actor_status"
                 && b["rule_data"]["string"] == "burning";
+            let burning_target = party_skill && b["rule_type"] == "actorStatus"
+                && b["rule_data"]["string"] == "burning" && b["stat_type"] == "combat_stat_add"
+                && b["stat_sub_type"] == "crit_chance";
             let consume_on_riposte = kill_equipment
                 && crate::conditional_buffs::consumes_on_activation(game, &id.text)
                 && b["stat_type"] == "combat_stat_add" && b["stat_sub_type"] == "crit_chance"
@@ -259,14 +256,15 @@ fn apply_in_context(
                 (Some("combat_stat_add" | "hp_dot_heal" | "hp_dot_burn_amount_percent"),
                     Some("is_stealthed")) => b["remove_if_not_active"] == true,
                 (Some("combat_stat_add" | "crit_received_chance"), Some("is_actor_status")) => burning_group,
-                (Some("combat_stat_add"), Some("always")) => skill_equipment || kill_equipment || enemy_group,
+                (Some("combat_stat_add"), Some("actorStatus")) => burning_target,
+                (Some("combat_stat_add"), Some("always")) => skill_equipment || kill_equipment || enemy_group || party_skill,
                 (Some("stress_dmg_received_percent"), Some("always")) => farm_equipment,
                 (Some("combat_stat_add"), Some("riposte")) => consume_on_riposte,
                 (Some("crit_received_chance"), Some("always")) => riposte_debuff,
                 (Some("random_target_attack_chance"), Some("always")) => random_attack_debuff,
                 _ => false,
             };
-            if !steam_refresh && !checked_ordinary_duration {
+            if !ordinary && !steam_refresh && !checked_ordinary_duration {
                 resolver.require_unmodified_buff_duration(state, target)?;
                 resolver.require_unmodified_buff_duration(state, actor)?;
                 checked_ordinary_duration = true;
@@ -306,13 +304,13 @@ fn apply_in_context(
             if b.keys().any(|k| !allowed.contains(&k.as_str())
                 && !(duelist_touche && k == "description_tooltip_id")
                 && !(consume_on_riposte && (k == "consume_on_rule_active" || presentation_only(k)))
-                && !(ordinary_rank_override && presentation_only(k))
+                && !((ordinary_rank_override || ordinary) && presentation_only(k))
                 && !(enemy_group && k == "fx" && b[k].is_string())
                 && !(steam_refresh && matches!(k.as_str(),
                     "clear_buffs_on_rule_active" | "has_description" | "description_tooltip_id")))
                 || !b["remove_if_not_active"].is_boolean()
                 || !steam_refresh && b["remove_if_not_active"] != false
-                || b.get("is_false_rule") != Some(&serde_json::json!(false))
+                || (!ordinary && b["is_false_rule"] != false) || !b["is_false_rule"].is_boolean()
             {
                 return Err(format!("无法预测: named Buff conditional removal/inversion {}/{}", skill_id, id.text));
             }
@@ -325,6 +323,8 @@ fn apply_in_context(
                 Some("hp_dot_burn_amount_percent") if steam_refresh => 89,
                 Some("resistance") if hostile || grit_self && b["stat_sub_type"]=="death_blow"
                     || transform_blight && b["stat_sub_type"] == "poison"
+                    || monster_self && state.steam_qualification.is_some()
+                        && matches!(b["stat_sub_type"].as_str(), Some("stun" | "poison" | "bleed" | "debuff" | "move"))
                     || friendly && b["rule_type"] == "always" && b["amount"].as_f64().is_some_and(|n| n >= 0.0) => 11,
                 Some("stun_chance") if monster_self => 14,
                 Some("poison_chance") if cower_blight && b["stat_sub_type"] == "" && b["rule_type"] == "always" => 12,
@@ -347,12 +347,14 @@ fn apply_in_context(
                 Some("crit_received_chance") if bellow && b["stat_sub_type"] == ""
                     && b["rule_type"] == "is_actor_status" && b["rule_data"]["string"] == "tagged"
                     && b["amount"].as_f64() == Some(0.05) => 45,
-                _ => return Err("无法预测: named Buff stat operation".into()),
+                Some(stat) if ordinary => crate::steam_buff_registry::index(crate::steam_buff_registry::STATS, stat)?,
+                _ => return Err(format!("无法预测: named Buff stat operation {skill_id}/{}: {}", id.text, b["stat_type"])),
             };
             let rule = match b["rule_type"].as_str() {
                 Some("always") => 0,
                 Some("skill") => 26,
                 Some("actorStatus") if hostile && b["rule_data"] == serde_json::json!({"float":0,"string":"tagged"}) => 13,
+                Some("actorStatus") if burning_target => 13,
                 Some("in_rank") if friendly || steam_refresh => 16,
                 Some("is_stealthed") if steam_refresh => 35,
                 Some("riposte") if friendly || consume_on_riposte => 25,
@@ -361,6 +363,7 @@ fn apply_in_context(
                     && matches!(b["stat_sub_type"].as_str(), Some("damage_low" | "damage_high")) => 33,
                 Some("is_actor_status") if bellow && stat == 45 || burning_group && [2, 45].contains(&stat) => 42,
                 Some("hpbelow") if weak_thing && [2, 3].contains(&stat) => 4,
+                Some(rule) if ordinary => crate::steam_buff_registry::index(crate::steam_buff_registry::RULES, rule)?,
                 _ => return Err(format!("无法预测: named Buff condition {}/{} ({})", skill_id, id.text, b["rule_type"])),
             };
             let data = b["rule_data"]
@@ -372,7 +375,7 @@ fn apply_in_context(
                 16 => rule_number.fract() == 0.0 && (0.0..=3.0).contains(&rule_number),
                 _ => rule_number == 0.0,
             };
-            if data.len() != 2 || !valid_number {
+            if data.len() != 2 || !rule_number.is_finite() || !ordinary && !valid_number {
                 return Err("无法预测: named Buff numeric rule data".into());
             }
             let text = data["string"]
@@ -385,10 +388,10 @@ fn apply_in_context(
             let revenge_stat = revenge && rule == 0 && ((stat == 2 && id.text == "LeperDEFVuln"
                 && b["stat_sub_type"] == "defense_rating" && amount < 0.0)
                 || (stat == 28 && amount > 0.0));
-            if self_debuff && stat!=30 && !revenge_stat && !(self_exhaustion && [2,3].contains(&stat) && rule==0 && amount<0.0){
+            if !ordinary && self_debuff && stat!=30 && !revenge_stat && !(self_exhaustion && [2,3].contains(&stat) && rule==0 && amount<0.0){
                 return Err("无法预测: negative self named operation outside ordinary exhaustion".into());
             }
-            if monster_self && amount < 0.0 && !(monster_ally && stat == 11) && !skill_equipment {
+            if !ordinary && monster_self && amount < 0.0 && !(monster_ally && stat == 11) && !skill_equipment {
                 return Err("无法预测: negative self Monster named Buff resistance".into());
             }
             let sub = b["stat_sub_type"]
@@ -404,12 +407,12 @@ fn apply_in_context(
             };
             let base = override_duration.filter(|n|*n!=0.0)
                 .unwrap_or(if definition_duration>0{definition_duration as f32}else{3.0});
-            let duration = if steam_refresh {
+            let duration = if ordinary || steam_refresh {
                 // Steam stat types 2 and 45 both register a zero critical
                 // duration byte, so these burning modifiers only use the
                 // generic duration cache even when the skill crits.
                 // Stat 77 also has a zero critical-duration byte (77a80).
-                if p.critical && !burning_group && !skill_equipment && !riposte_debuff && !random_attack_debuff {
+                if !ordinary && p.critical && !burning_group && !burning_target && !skill_equipment && !riposte_debuff && !random_attack_debuff {
                     return Err("无法预测: critical duration for a conditional named Buff".into());
                 }
                 // 4c9864 and 4ca310 combine stat-36 specific duration
@@ -422,7 +425,10 @@ fn apply_in_context(
                     0.0
                 };
                 let attachment = resolver.attachment_duration_modifier(state, actor, target, skill, rule)?;
-                (base * ((1.0 + specific) + attachment)).round()
+                let critical = if ordinary && crate::steam_buff_registry::critical_duration(stat) {
+                    p.critical_multiplier.unwrap_or(1.0)
+                } else { 1.0 };
+                (base * ((critical + specific) + attachment)).round()
             } else {
                 base
             };
@@ -434,14 +440,19 @@ fn apply_in_context(
                 || duration.fract()!=0.0 || duration>=i32::MAX as f32 {
                 return Err("无法预测: named Buff effect duration".into());
             }
-            let mut row = stat_buff_node(stat, sub, amount, duration as i32, 1, rule, text);
+            let mut row = stat_buff_node(stat, sub, amount, duration as i32, source, rule, text);
             let rule_number = rule_number as f32;
             row.at_mut("ruledata_number")?.set(Value::Float32 { bits: rule_number.to_bits(), value: f64::from(rule_number) })?;
             row.at_mut("id")?.set(Value::String(id.text.clone()))?;
+            row.at_mut("is_false_rule")?.set(Value::Bool(b["is_false_rule"] == true))?;
+            if state.steam_qualification.is_some() && let Some(fx) = b.get("fx").and_then(|value| value.as_str()) {
+                row.at_mut("fx")?.set(Value::String(fx.into()))?;
+            }
             // Linux98b280 copies a non-sentinel Effect duration event over
             // the named template (Effect+430 -> Instance+50).
             let duration_type=effect_duration_type.unwrap_or(b.get("duration_type").map(|v|v.as_str().ok_or("invalid named Buff duration event")).transpose()?.unwrap_or("after_turn"));
             if !["after_turn","combat_end"].contains(&duration_type)
+                && !(ordinary && matches!(duration_type, "before_turn" | "quest_end"))
                 && !(steam_refresh && stat == 36 && duration_type == "before_turn")
                 && !(farm_equipment && duration_type == "quest_end")
             {

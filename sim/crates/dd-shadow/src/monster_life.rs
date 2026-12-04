@@ -43,7 +43,9 @@ impl Row {
 
 pub(crate) fn before(state:&BattleState,value:&Json)->Result<Context,String>{
     let input:Input=serde_json::from_value(value.clone()).map_err(|e|format!("无法预测: Monster death input {e}"))?;
-    let actors=state.actors.iter().filter(|a|a.key.side==Side::Monsters).collect::<Vec<_>>();
+    // The death receipt covers native Monsters. A controlled Hero can occupy
+    // their formation, but still has the Hero writer and death callbacks.
+    let actors=state.actors.iter().filter(|a|a.key.side==Side::Monsters && a.hero.is_none()).collect::<Vec<_>>();
     if ![1,2,3].contains(&input.schema)||!input.captured||input.monsters.len()!=actors.len()||actors.len()>32 {
         return Err("无法预测: Monster death input coverage/schema".into());
     }
@@ -78,6 +80,7 @@ pub(crate) fn before(state:&BattleState,value:&Json)->Result<Context,String>{
 }
 fn context(state:&BattleState)->Option<&Context>{state.input_context.private010.as_ref()?.death.as_ref()}
 pub(crate) fn available(state:&BattleState)->bool{context(state).is_some()}
+
 
 /// Monster::IsDead tests the class's CanDieFromDamage flag before HP.
 pub(crate) fn awaits_death_skill(state: &BattleState, actor: &Actor) -> bool {
@@ -249,7 +252,9 @@ pub(crate) fn dot_kind_replacement_disabled(game:&GameData,target:&Actor,kind:u3
 
 /// Monster5de9a0 writes both values for every nonnegative applied damage.
 pub(crate) fn damage(state:&mut BattleState,key:ActorKey,kind:u32,critical:bool)->Result<(),String>{
-    if key.side!=Side::Monsters{return Ok(())}
+    if key.side != Side::Monsters || state.actors.iter().any(|actor| actor.key == key && actor.hero.is_some()) {
+        return Ok(());
+    }
     state.input_context.monster_damage_written.insert(key,(kind,critical));
     if let Some(input)=state.input_context.private010.as_mut().and_then(|p|p.death.as_mut()){
         let row=input.actors.get_mut(&key).ok_or("无法预测: new Monster death input not initialized")?;
@@ -527,7 +532,7 @@ pub(crate) fn valid(state:&BattleState,game:&GameData,target:&Actor)->Result<boo
 }
 pub(crate) fn describe(state:&BattleState)->Json{
     let Some(input)=context(state)else{return Json::Null};
-    let rows=state.actors.iter().filter(|a|a.key.side==Side::Monsters).map(|actor|{
+    let rows=state.actors.iter().filter(|a|a.key.side==Side::Monsters && a.hero.is_none()).map(|actor|{
         match input.actors.get(&actor.key){Some(r)=>{
             let mut row=json!({"guid":actor.key.guid,
             "death_class_hash_150c":r.hash,"death_class_enabled_1510":u32::from(r.enabled),
@@ -622,12 +627,14 @@ pub(crate) fn begin_damage_death(
     state: &mut BattleState, game: &dd_data::combat::GameData, killer: ActorKey, victim: &Actor,
 ) -> Result<Option<crate::effects::Applied>, String> {
     let effect = crate::farm_wave::crystal_kill_heal(state, game, killer, victim)?;
-    dispatch_monster_death(state, victim)?;
+    dispatch_monster_death(state, game, victim)?;
     crate::loot::start_monster_death(state, game, victim);
     Ok(effect)
 }
 
-pub(crate) fn dispatch_monster_death(state: &mut BattleState, victim: &Actor) -> Result<(), String> {
+pub(crate) fn dispatch_monster_death(
+    state: &mut BattleState, game: &dd_data::combat::GameData, victim: &Actor,
+) -> Result<(), String> {
     if !state.input_context.steam_boss_rules {
         return Ok(());
     }
@@ -646,5 +653,12 @@ pub(crate) fn dispatch_monster_death(state: &mut BattleState, victim: &Actor) ->
         }
     }
     state.input_context.linked_deaths.extend(linked.map(|actor| actor.key));
-    crate::farm_wave::record_death(state, victim)
+    crate::farm_wave::record_death(state, victim)?;
+    // A dying captor releases an attached prisoner during the Monster
+    // death event. The release callback consumes its Rules draw here,
+    // before the attack settlement can try critical or killing-blow relief.
+    if crate::captor011::releases_attached_on_death(victim) {
+        crate::captor011::release_on_death(state, game, victim)?;
+    }
+    Ok(())
 }

@@ -17,16 +17,19 @@ use std::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputContext {
+    pub(crate) prediction_assumptions: BTreeSet<String>,
     /// Stop at the native phase-47 handoff before advancing initiative.
     pub(crate) stop_at_settlement: bool,
     pub(crate) steam_boss_rules: bool,
+    /// Set only during the native Death's Door entry effect callback.
+    pub(crate) deaths_door_entry_actor: Option<ActorKey>,
     pub(crate) monster_base_class_hashes: BTreeMap<String, u32>,
     pub(crate) linked_deaths: BTreeSet<ActorKey>,
     pub(crate) loot_death_started: BTreeSet<ActorKey>,
     pub(crate) planned_monster_targets: std::collections::VecDeque<ActorKey>,
     pub(crate) pending_monster_targets: Vec<ActorKey>,
-    pub(crate) teleport_destinations: Option<u32>,
-    pub(crate) combat_teleported: bool,
+    pub(crate) teleport_destinations: Option<Vec<String>>,
+    pub(crate) combat_teleport_destination: Option<String>,
     pub(crate) farm_wave: Option<crate::farm_wave::Wave>,
     pub(crate) farm_boss_search: Option<crate::farm_wave::BossSearch>,
     pub(crate) newly_detached_prisoner: Option<ActorKey>,
@@ -36,6 +39,8 @@ pub struct InputContext {
     pub(crate) auxiliary_rng: Option<dd_rng_exact::Minstd>,
     pub(crate) auxiliary_used: bool,
     pub(crate) recorded_locale: Option<String>,
+    /// The original client's active language for labels created after this decision.
+    pub(crate) active_localization: Option<String>,
     pub(crate) monster_user_target: Option<ActorKey>,
     pub(crate) tainted_well: Option<bool>,
     pub(crate) miasmal_orchard: Option<bool>,
@@ -399,7 +404,7 @@ pub fn import(capture: &mut Capture, path: &Path) -> Result<Value, String> {
         miasmal_orchard: None,
         stop_at_settlement: false,
         teleport_destinations: None,
-        combat_teleported: false,
+        combat_teleport_destination: None,
         uncertain_resumed_monster_guid_base: false,
         private010:capture.state.input_context.private010.clone(),
         pending_virtue: None,
@@ -511,6 +516,15 @@ pub(crate) fn record_use_for(
     actor: Option<ActorKey>,
     skill: &dd_data::combat::Skill,
 ) {
+    let actor = actor.map(|key| {
+        if state.input_context.steam_boss_rules && key.side == crate::battle_state::Side::Monsters
+            && state.actors.iter().any(|actor| actor.key == key && actor.hero.is_some())
+        {
+            ActorKey { side: crate::battle_state::Side::Heroes, guid: key.guid }
+        } else {
+            key
+        }
+    });
     if let Some(uses) = &mut state.input_context.hero_skill_uses {
         uses.push(SkillUse {
             round: state.context.round,

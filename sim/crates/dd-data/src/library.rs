@@ -86,6 +86,7 @@ fn json_library_uncached(
     let _span = crate::telemetry024c::scope("parse_json_library");
     let mut map = BTreeMap::new();
     let mut order = vec![];
+    let mut priorities = BTreeMap::new();
     let mut files = overlay.combat_files(prefix, suffix);
     files.sort_by_key(|p| (overlay.sources(p).into_iter().min(), p.clone()));
     for path in files {
@@ -98,6 +99,18 @@ fn json_library_uncached(
                 let id = value["id"]
                     .as_str()
                     .ok_or_else(|| format!("{path}: missing {array} id"))?;
+                let priority = overlay.mod_priority(&path);
+                if priority > 0 {
+                    let previous = priorities.entry(id.to_owned()).or_insert(0);
+                    if *previous > priority { continue; }
+                    if *previous < priority {
+                        *previous = priority;
+                        if let Some(entry) = map.get_mut(id) {
+                            *entry = value.clone();
+                            continue;
+                        }
+                    }
+                } else if priorities.contains_key(id) { continue; }
                 if !map.contains_key(id) {
                     order.push(id.to_owned());
                 }
@@ -146,18 +159,31 @@ pub fn effects(overlay: &Overlay) -> Result<Document> {
     effects_with_modes(overlay, true)
 }
 pub fn effects_with_modes(overlay: &Overlay, include_mode_effects: bool) -> Result<Document> {
+    Ok(effects_and_mod_names(overlay, include_mode_effects)?.0)
+}
+pub(crate) fn effects_and_mod_names(overlay: &Overlay, include_mode_effects: bool)
+    -> Result<(Document, std::collections::BTreeSet<String>)> {
     let mut result = Document {
         records: vec![],
         warnings: vec![],
     };
     let mut ids: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for path in overlay.combat_files("effects/", ".effects.darkest") {
+    let mut files = overlay.combat_files("effects/", ".effects.darkest");
+    // Choose mod definitions by effect name even when a mod supplies its own filename.
+    // Stock-only paths retain their original relative order and ambiguity handling.
+    files.sort_by_key(|path| std::cmp::Reverse(overlay.mod_priority(path)));
+    let mut priorities = BTreeMap::new();
+    for path in files {
+        let priority = overlay.mod_priority(&path);
         if !include_mode_effects && path.ends_with("/mode.effects.darkest") {
             continue;
         }
         for bytes in overlay.read_versions(&path)? {
             for record in parse_document(&bytes, &path)?.records {
                 let id = text(&record, "name")?.to_owned();
+                if priority > 0 {
+                    if *priorities.entry(id.clone()).or_insert(priority) > priority { continue; }
+                } else if priorities.contains_key(&id) { continue; }
                 let variants = ids.entry(id).or_default();
                 if !variants
                     .iter()
@@ -169,7 +195,7 @@ pub fn effects_with_modes(overlay: &Overlay, include_mode_effects: bool) -> Resu
             }
         }
     }
-    Ok(result)
+    Ok((result, priorities.into_keys().collect()))
 }
 pub fn units(overlay: &Overlay, heroes: bool) -> Result<BTreeMap<String, Vec<Document>>> {
     let mut units: BTreeMap<String, Vec<Document>> = BTreeMap::new();

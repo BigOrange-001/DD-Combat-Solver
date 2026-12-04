@@ -960,7 +960,7 @@ fn load_archive(root: &Path) -> Result<Archive, String> {
     })
 }
 
-pub(crate) fn teleport_destinations(map: &Document, raid: &Document) -> Result<u32, String> {
+pub(crate) fn teleport_destinations(map: &Document, raid: &Document) -> Result<Vec<String>, String> {
     let static_map = map.embedded("/base_root/map/static_dynamic/static_save")?;
     let areas = static_map.children("/base_root/areas")?;
     // RaidDisplay::Teleport asks for the current area's name plus "_dest".
@@ -970,21 +970,22 @@ pub(crate) fn teleport_destinations(map: &Document, raid: &Document) -> Result<u
         let source = std::str::from_utf8(&source).map_err(|error| error.to_string())?;
         let name = static_map.string(&format!("/base_root/areas/{source}/name"))?;
         let tag = format!("{name}_dest");
-        let count = areas.iter().filter(|area|
-            static_map.field(&format!("{}/tags/{tag}", area.path)).is_ok()).count() as u32;
-        if count != 0 {
-            return Ok(count);
+        let tagged = areas.iter().filter(|area|
+            static_map.field(&format!("{}/tags/{tag}", area.path)).is_ok())
+            .map(|area| area.name.clone()).collect::<Vec<_>>();
+        if !tagged.is_empty() {
+            return Ok(tagged);
         }
     }
-    let mut count = 0;
+    let mut visited = Vec::new();
     for area in areas {
         if static_map.u32(&format!("{}/kind", area.path))? == 0
             && map.u32(&format!("/base_root/map/static_dynamic/areas/{}/knowledge", area.name))? == 3
         {
-            count += 1;
+            visited.push(area.name.clone());
         }
     }
-    Ok(count)
+    Ok(visited)
 }
 
 pub(crate) fn install_battle<'a>(
@@ -1173,6 +1174,7 @@ impl Importer {
             true,
             controlled,
             profile.configured_region.as_deref(),
+            None,
         )?;
         state.district_light011 = profile.district.clone();
         state.town_activity011 = profile.town.clone();
@@ -1326,10 +1328,8 @@ pub(crate) fn settle_move_or_pass(
     }
     let gesture = if destination == rank {
         let resolver = crate::combat_stats::Resolver::new(game)?;
-        let amount = resolver.contextless_self_stress_amount(
-            state,
-            &actor,
-            game.rules.passed_turn_stress_dmg as f32,
+        let amount = resolver.contextless_stress_from(
+            state, &actor, &actor, game.rules.passed_turn_stress_dmg as f32, "pass",
         )?;
         if state.steam_qualification.is_some() && state.route_loot.is_some() {
             crate::resolve::add_contextless_pressure(state, game, &actor, amount)?;

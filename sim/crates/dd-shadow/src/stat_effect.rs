@@ -59,6 +59,7 @@ pub(crate) fn apply_inventory_stats(
     let threshold = resolver.effect_chance_without_skill(state, hero, hero, name, base)?;
     if raw.param("stress").is_some() {
         let pending = Pending {
+            resolved_chance: None, individual_roll: false,
             name: name.into(), performer: hero.key, target: hero.key, roll, critical: false,
             critical_multiplier: None,
         };
@@ -80,11 +81,17 @@ pub(crate) fn steam_monster_ally_buff(state: &BattleState, actor: &Actor, target
         && target.key.side == Side::Monsters
 }
 
-pub(crate) fn steam_hero_self_stats(
+pub(crate) fn steam_hero_positive_stats(
     state: &BattleState, actor: &Actor, target: &Actor, raw: &dd_data::darkest::Record,
 ) -> Result<bool, String> {
-    Ok(state.steam_qualification.is_some() && actor.hero.is_some()
-        && actor.key == target.key && dd_data::combat::text(raw, "target")? == "performer")
+    Ok(state.steam_qualification.is_some() && actor.hero.is_some() && target.hero.is_some()
+        && actor.key.side == target.key.side
+        && match dd_data::combat::text(raw, "target")? {
+            "performer" => actor.key == target.key,
+            "performer_group_other" => actor.key != target.key,
+            "target" | "performer_group" | "target_group" => true,
+            _ => false,
+        })
 }
 
 /// Ordinary positive Hero inline combat-stat Buffs. The generic template3
@@ -103,13 +110,13 @@ pub(crate) fn positive_stats_with_skill(
     let raw=game.effect_source(&p.name)?;
     let allowed=["name","target","curio_result_type","chance","combat_stat_buff",
         "duration","buff_duration_type","on_hit","on_miss","apply_once","queue",
-        "can_apply_on_death", "speed_rating"];
+        "can_apply_on_death", "speed_rating", "crit_doesnt_apply_to_roll"];
     let stats = INLINE_COMBAT_STATS;
     let text=|key:&str|dd_data::combat::text(raw,key);
     let number=|key:&str|crate::native_number::darkest(text(key)?);
     let target_kind=text("target")?;
-    let steam_self = steam_hero_self_stats(state, actor, target, raw)?;
-    let cure = state.input_context.stop_at_settlement && raw.param("cure").is_some()
+    let steam_friendly = steam_hero_positive_stats(state, actor, target, raw)?;
+    let cure = (steam_friendly || state.input_context.stop_at_settlement) && raw.param("cure").is_some()
         && actor.key == target.key && target_kind == "performer";
     // The Farm wave callback has already selected its target from the
     // authored base class before delivering the ordinary stat effect.
@@ -117,28 +124,31 @@ pub(crate) fn positive_stats_with_skill(
         && steam_monster_ally_buff(state, actor, target) && target_kind == "target"
         && text("spawn_target_actor_base_class_id")
             .is_ok_and(|family| crate::monster_ai::matches_base_class(state, target, family));
-    let tag = (state.input_context.stop_at_settlement || steam_monster_ally_buff(state, actor, target))
-        && raw.param("tag").is_some()
-        && actor.key.side == Side::Monsters && target.key.side == Side::Monsters;
+    let tag = raw.param("tag").is_some()
+        && (steam_friendly && target_kind == "performer" && actor.key == target.key
+            || (state.input_context.stop_at_settlement || steam_monster_ally_buff(state, actor, target))
+                && actor.key.side == Side::Monsters && target.key.side == Side::Monsters);
+    let kill_buff = crate::effects::hero_attack_self_effect(state, skill, actor, target, raw)?;
     let supported_side=(actor.key.side==Side::Heroes&&target.key.side==Side::Heroes)
         ||(actor.key.side==Side::Monsters&&target.key.side==Side::Monsters);
     if !supported_side
-        ||!(target_kind=="target"||(target_kind=="performer"&&p.performer==p.target))
+        || !(steam_friendly || target_kind == "target" || target_kind == "performer" && p.performer == p.target)
         || (text("curio_result_type").ok() != Some("positive")
             && !(raw.param("curio_result_type").is_none()
-                && (steam_self
+                && (steam_friendly
                     || (state.input_context.stop_at_settlement || steam_monster_ally_buff(state, actor, target))
                         && (actor.key.side == Side::Monsters
                             || actor.class == "abomination" && target_kind == "performer" && p.performer == p.target))))
         ||number("combat_stat_buff")?!=1.0
         ||raw.params.iter().any(|v|!allowed.contains(&v.name.as_str()) && !(cure && v.name == "cure")
             && !(tag && v.name == "tag")
+            && !(kill_buff && v.name == "requires_kill_target")
             && !(wave_spawn && v.name == "spawn_target_actor_base_class_id")
             && !stats.iter().any(|s|v.name==format!("{s}_add")||v.name==format!("{s}_multiply"))) {
         return Err(format!("无法预测: nonordinary performer stat Buff ({})", p.name));
     }
     let resolver = Resolver::new(game)?;
-    if !steam_self {
+    if !steam_friendly {
         resolver.require_unmodified_buff_duration(state, actor)?;
         if actor.key != target.key {
             resolver.require_unmodified_buff_duration(state, target)?;
@@ -148,11 +158,9 @@ pub(crate) fn positive_stats_with_skill(
         && actor.key == target.key && actor.definition.mechanics.family == "statue_head";
     let mut threshold = if head_prep && raw.param("chance").is_none() { 1.0 } else { number("chance")? };
     let mut roll = p.roll;
-    if steam_self && let Some(skill) = skill {
-        threshold = resolver.effect_chance(state, actor, target, skill, &p.name, threshold)?;
-        if p.critical {
-            roll += game.rules.effect_crit_roll_mod as f32;
-        }
+    if steam_friendly && let Some(skill) = skill {
+        threshold = p.chance_in_context(&resolver, state, actor, target, Some(skill), raw)?;
+        roll = crate::effects::adjusted_roll(game, raw, p)?;
     }
     let accepted = threshold > roll;
     // Windows72490 registers both native stat kinds2/3 with the critical
@@ -165,7 +173,7 @@ pub(crate) fn positive_stats_with_skill(
             };
             crate::native_number::darkest(&value.text)
         }).transpose()?.unwrap_or(4.0);
-    let duration = if steam_self {
+    let duration = if steam_friendly {
         let modifier = resolver.attachment_duration_modifier(state, actor, target, skill, 0)?;
         (duration * (1.0 + modifier)).round()
     } else {
@@ -176,16 +184,21 @@ pub(crate) fn positive_stats_with_skill(
     }
     let duration_type=if raw.param("buff_duration_type").is_some(){text("buff_duration_type")?}else{"after_turn"};
     if !["after_turn","combat_end"].contains(&duration_type){return Err("无法预测: performer stat Buff duration event".into())}
+    if cure && number("cure")? != 1.0 {
+        return Err("无法预测: unaligned cure operation".into());
+    }
+    if cure && steam_friendly {
+        let skill = skill.ok_or("无法预测: compound stat and cure effect without skill")?;
+        crate::effects::cure_poison_and_bleed(state, game, skill, p, actor, target, number("chance")?)?;
+    }
     let mut rows=vec![];
+    let mut mark = None;
     if accepted {
         if tag {
-            crate::status_effect::apply(state, game,
-                skill.ok_or("无法预测: compound stat effect without skill")?, p, actor, target)?;
+            mark = crate::status_effect::apply(state, game,
+                skill.ok_or("无法预测: compound stat effect without skill")?, p, actor, target)?.buff;
         }
-        if cure {
-            if number("cure")? != 1.0 {
-                return Err("无法预测: unaligned cure operation".into());
-            }
+        if cure && !steam_friendly {
             let group = state.properties.subtree(&target.document, &format!("{}/buff_group", target.actor_path))?;
             if group.children()?.iter().any(|row| {
                 matches!(row.at("stat_type").and_then(|field| field.value()),
@@ -196,9 +209,63 @@ pub(crate) fn positive_stats_with_skill(
         }
         rows = inline_stat_rows(raw, duration as i32, duration_type, true)?;
     }
-    let buff=crate::buffs::append_rows(state,target,rows)?.into_iter().next();
+    let buff=crate::buffs::append_rows(state,target,rows)?.into_iter().next().or(mark);
     Ok(Applied{name:p.name.clone(),target:p.target,cached_roll:p.roll,threshold,accepted,
         stress_before:None,stress_after:None,buff})
+}
+
+/// Steam builds a typed Buff from the effect fields before the same attachment
+/// path used by named Buffs. Its subtype is copied even for flat stat kinds.
+pub(crate) fn steam_typed_buff(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    performer: &Actor, target: &Actor, raw: &Record,
+) -> Result<Applied, String> {
+    let allowed = ["name", "target", "chance", "curio_result_type", "buff_type", "buff_amount",
+        "buff_sub_type", "duration", "buff_source_type", "buff_duration_type", "buff_is_clear_debuff_valid",
+        "queue", "on_hit", "on_miss", "apply_once", "can_apply_on_death", "can_apply_on_corpse",
+        "crit_doesnt_apply_to_roll"];
+    if raw.params.iter().any(|param| !allowed.contains(&param.name.as_str())) {
+        return Err("unsupported compound inline Buff".into());
+    }
+    let text = |field| dd_data::combat::text(raw, field);
+    let number = |field| crate::native_number::darkest(text(field)?);
+    let stat = crate::steam_buff_registry::index(crate::steam_buff_registry::STATS, text("buff_type")?)?;
+    let amount = number("buff_amount")?;
+    let subtype = text("buff_sub_type").unwrap_or("");
+    let resolver = Resolver::new(game)?;
+    let opposing = performer.key.side != target.key.side;
+    let base = if raw.param("chance").is_some() { number("chance")? } else { 1.0 };
+    let mut threshold = resolver.effect_chance(state, performer, target, skill, &p.name, base)?;
+    if opposing {
+        threshold = (threshold + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
+            - resolver.effect_resistance(state, performer, target, skill, "debuff")?;
+    }
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
+    let accepted = !target.is_corpse() && if opposing { threshold >= roll } else { threshold > roll };
+    let mut first = None;
+    if accepted {
+        let duration = raw.param("duration").map(|_| number("duration")).transpose()?.unwrap_or(3.0);
+        let base = if duration == 0.0 { 3.0 } else { duration };
+        let critical = if crate::steam_buff_registry::critical_duration(stat) { p.critical_multiplier.unwrap_or(1.0) } else { 1.0 };
+        let modifier = resolver.attachment_duration_modifier(state, performer, target, Some(skill), 0)?;
+        let duration = if base < 0.0 { -1.0 } else { (base * (critical + modifier)).round() };
+        if !duration.is_finite() || duration >= i32::MAX as f32 || !amount.is_finite() {
+            return Err("invalid Steam inline Buff values".into());
+        }
+        let source = raw.param("buff_source_type").map(|_| crate::steam_buff_registry::index(
+            crate::steam_buff_registry::SOURCES, text("buff_source_type")?)).transpose()?.unwrap_or(1);
+        let mut row = stat_buff_node(stat, subtype, amount, duration as i32, source, 0, "");
+        if raw.param("buff_duration_type").is_some() {
+            row.at_mut("duration_type")?.set(crate::native_schema::Value::String(text("buff_duration_type")?.into()))?;
+        }
+        if raw.param("buff_is_clear_debuff_valid").is_some() {
+            row.at_mut("is_clear_debuff_valid")?.set(crate::native_schema::Value::Bool(crate::effects::flag(raw,"buff_is_clear_debuff_valid")?))?;
+        }
+        first = crate::buffs::append_rows(state, target, vec![row])?.into_iter().next();
+        crate::conditional_buffs::refresh(state, target, None)?;
+    }
+    Ok(Applied { name: p.name.clone(), target: target.key, cached_roll: roll, threshold, accepted,
+        stress_before: None, stress_after: None, buff: first })
 }
 
 ///Original42's positive inline hp_heal_received_percent, not a named Buff.

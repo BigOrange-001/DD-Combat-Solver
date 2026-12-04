@@ -4,6 +4,7 @@ use crate::{
     battle_state::{ActorKey, BattleState, Side},
     combat_rolls::RollBatch,
     combat_stats::Resolver,
+    monster_ai::Choice,
     native_schema::Value,
 };
 use dd_data::combat::GameData;
@@ -13,6 +14,212 @@ pub struct Action {
     pub skill: String,
     pub selected: ActorKey,
     pub target: ActorKey,
+}
+
+pub(crate) fn before_action(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+    let actor = state.current_actor()?.clone();
+    let path = format!("{}/controlling_actor_guid", actor.actor_path);
+    let Value::Uint32(guid) = *state.properties.value(&actor.document, &path)? else {
+        return Err("invalid controlled Hero provider".into());
+    };
+    let controller = state
+        .actors
+        .iter()
+        .find(|source| source.key.side == Side::Monsters && source.hero.is_none() && source.key.guid == guid)
+        .ok_or("controlled Hero provider absent")?;
+    let Some(raw) = controller.definition.mechanics.boss.controller_stress.filter(|&n| n > 0) else {
+        return Ok(());
+    };
+    let amount = Resolver::new(game)?.contextless_stress_from(state, controller, &actor, raw as f32, "control")?;
+    crate::resolve::add_contextless_pressure(state, game, &actor, amount)?;
+    let pending = crate::resolve::prepare_timeline(state, game)?;
+    crate::resolve::finish_timeline_with(state, game, None, pending)?;
+    Ok(())
+}
+
+pub(crate) fn pass(state: &mut BattleState, game: &GameData, actor: &crate::battle_state::Actor) -> Result<(), String> {
+    let amount = Resolver::new(game)?.contextless_stress_from(state, actor, actor, game.rules.passed_turn_stress_dmg as f32, "pass")?;
+    crate::resolve::add_contextless_pressure(state, game, actor, amount)?;
+    let pending = crate::resolve::prepare_timeline(state, game)?;
+    crate::resolve::finish_timeline_with(state, game, None, pending)?;
+    Ok(())
+}
+
+pub(crate) fn select_steam(state: &mut BattleState, game: &GameData) -> Result<Option<Choice>, String> {
+    let actor = state.current_actor()?.clone();
+    let hero = actor.hero.as_ref().ok_or("controlled selection without Hero interface")?;
+    let doc = game.hero_document(&actor.class)?;
+    let mut skills = Vec::new();
+    for slot in &hero.skills {
+        let skill = actor.definition.skills.iter().find(|skill| skill.id == slot.id)
+            .ok_or("equipped controlled skill absent")?;
+        if !crate::monster_ai::mode_allows(state, &actor, skill)? {
+            continue;
+        }
+        let rank = slot.trained_rank.to_string();
+        let raw = doc.records_keyed("combat_skill").find(|row| {
+            dd_data::combat::text(row, "id").ok() == Some(skill.id.as_str())
+                && dd_data::combat::text(row, "level").ok() == Some(rank.as_str())
+        }).ok_or("original controlled skill definition absent")?;
+        if raw.param("ai_valid").is_some() {
+            match dd_data::combat::text(raw, "ai_valid")? {
+                flag if flag.eq_ignore_ascii_case("false") => continue,
+                flag if flag.eq_ignore_ascii_case("true") => (),
+                _ => return Err("invalid controlled AI usability flag".into()),
+            }
+        }
+        if !skill_targets(state, game, &actor, skill)?.is_empty()
+            && crate::monster_eligibility::battle_valid(state, game, &actor, skill)?
+        {
+            skills.push(skill);
+        }
+    }
+    let movement = move_candidates(state, game, &actor)?;
+    if skills.is_empty() {
+        return if movement.is_none_or(|movement| movement.keys.is_empty()) {
+            Ok(None)
+        } else {
+            choose_move(state, game, &actor)
+        };
+    }
+    let skill = skills[select(state, skills.len(), "controlled Hero skill")?];
+    crate::skill_buffs::refresh_for_actor(state, game, skill, &actor)?;
+    crate::action_context::selected(state, actor.key, skill);
+    let targets = skill_targets(state, game, &actor, skill)?;
+    let target = targets[select(state, targets.len(), "controlled Hero target")?];
+    Ok(Some(Choice {
+        actor: actor.key,
+        skill: skill.id.clone(),
+        target,
+        additional_targets: Vec::new(),
+        skill_weights: skills.iter().map(|skill| (skill.id.clone(), 1.0)).collect(),
+        skill_desires_skipped: false,
+        target_weights: targets.into_iter().map(|target| (target, 1.0)).collect(),
+        complete_decision: false,
+    }))
+}
+
+fn skill_targets(
+    state: &mut BattleState, game: &GameData, actor: &crate::battle_state::Actor, skill: &dd_data::combat::Skill,
+) -> Result<Vec<ActorKey>, String> {
+    let candidates = crate::monster_ai::targets(state, game, actor, skill)?;
+    random_target_gate(state, game, actor, candidates, skill.target.random)
+}
+
+fn random_target_gate(
+    state: &mut BattleState, game: &GameData, actor: &crate::battle_state::Actor,
+    candidates: Vec<ActorKey>, forced: bool,
+) -> Result<Vec<ActorKey>, String> {
+    let mut targets = Vec::with_capacity(candidates.len());
+    let resolver = Resolver::new(game)?;
+    let mut chance = None;
+    for key in candidates {
+        let target = state.actors.iter().find(|target| target.key == key).ok_or("controlled target absent")?;
+        if target.hero.is_none() {
+            // Every qualified native Monster candidate takes this Battle
+            // roll, including when the attack-randomization chance is zero.
+            // The native Hero interface has no MonsterClass to gate.
+            let can_be_random_target = target.definition.mechanics.lifecycle.random_targetable;
+            let threshold = match chance {
+                Some(chance) => chance,
+                None => {
+                    let value = resolver.contextless_modifier(state, actor, "random_target_attack_chance")?;
+                    chance = Some(value);
+                    value
+                }
+            };
+            let roll = state.rng.draw("Battle", "controlled target random gate", Call::Uniform)?
+                .parse::<f32>()?;
+            if (threshold > roll || forced) && !can_be_random_target {
+                continue;
+            }
+        }
+        targets.push(key);
+    }
+    Ok(targets)
+}
+
+struct MoveCandidates {
+    keys: Vec<ActorKey>,
+    launch_mask: u32,
+    override_launch: bool,
+}
+
+fn move_candidates(
+    state: &mut BattleState, game: &GameData, actor: &crate::battle_state::Actor,
+) -> Result<Option<MoveCandidates>, String> {
+    let resolver = Resolver::new(game)?;
+    let doc = game.hero_document(&actor.class)?;
+    let Some(movement) = doc.records_keyed("combat_move_skill").next() else { return Ok(None); };
+    let launch = dd_data::combat::text(movement, "launch")?;
+    let launch_mask = launch.bytes().filter(|rank| (b'1'..=b'4').contains(rank))
+        .fold(0, |mask, rank| mask | (1 << (rank - b'1')));
+    let override_launch = resolver.route_rank_overrides(state, actor)?.launch.known()
+        .ok_or("controlled Move launch override unavailable")?;
+    let mobile = |actor: &crate::battle_state::Actor| -> Result<bool, String> {
+        Ok(!actor.immobilized.ok_or("无法预测: controlled Move immobilization unavailable")?
+            && !resolver.has_buff_stat(state, actor, "immobilize")?)
+    };
+    if (!override_launch && actor.formation_mask & launch_mask == 0)
+        || !mobile(actor)?
+    {
+        return Ok(None);
+    }
+
+    let from = actor.formation_mask.trailing_zeros() as usize;
+    let mut candidates = Vec::new();
+    for ally in state.actors.iter().filter(|ally| ally.key.side == actor.key.side && ally.key != actor.key) {
+        let to = ally.formation_mask.trailing_zeros() as usize;
+        if to == from || to > from + actor.definition.move_back || from > to + actor.definition.move_forward
+            || !mobile(ally)?
+        {
+            continue;
+        }
+        candidates.push(ally.key);
+    }
+    let keys = random_target_gate(state, game, actor, candidates, false)?;
+    Ok(Some(MoveCandidates { keys, launch_mask, override_launch }))
+}
+
+fn choose_move(state: &mut BattleState, game: &GameData, actor: &crate::battle_state::Actor) -> Result<Option<Choice>, String> {
+    let Some(MoveCandidates { keys, launch_mask, override_launch }) = move_candidates(state, game, actor)? else {
+        return Ok(None);
+    };
+    let mut targets = Vec::new();
+    for key in keys {
+        let ally = state.actors.iter().find(|ally| ally.key == key).ok_or("controlled Move target absent")?;
+        let mut weight = u32::from(override_launch || ally.formation_mask & launch_mask != 0);
+        let hero = actor.hero.as_ref().ok_or("controlled Move performer has no Hero skills")?;
+        for equipped in &hero.skills {
+            let skill = actor.definition.skills.iter().find(|skill| skill.id == equipped.id)
+                .ok_or("equipped controlled Move score skill absent")?;
+            if (override_launch || skill.launch.iter().any(|&rank| ally.formation_mask & (1 << (rank - 1)) != 0))
+                && crate::monster_ai::mode_allows(state, actor, skill)?
+                && crate::monster_eligibility::battle_valid(state, game, actor, skill)?
+            {
+                weight += 1;
+            }
+        }
+        targets.push((key, weight as f32));
+    }
+    let Some(&(last, _)) = targets.last() else { return Ok(None); };
+    let sample = state.rng.draw("Rules", "controlled Hero Move target", Call::Uniform)?.parse::<f32>()?;
+    let want = sample * targets.iter().map(|&(_, weight)| weight).sum::<f32>();
+    let mut cumulative = 0.0;
+    let target = targets.iter().find_map(|&(target, weight)| {
+        cumulative += weight;
+        (cumulative > want).then_some(target)
+    }).unwrap_or(last);
+    Ok(Some(Choice {
+        actor: actor.key,
+        skill: "move".into(),
+        target,
+        additional_targets: Vec::new(),
+        skill_weights: Vec::new(),
+        skill_desires_skipped: false,
+        target_weights: targets,
+        complete_decision: false,
+    }))
 }
 
 pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Action, String> {
@@ -62,7 +269,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Action, Strin
     let stress_path = format!("{}/m_Stress", actor.path);
     let before = state.properties.float(&actor.document, &stress_path)?;
     let amount =
-        resolver.monster_stress_amount(state, &controller, &actor, neutral, stress as f32)?;
+        resolver.skill_stress_from(state, &controller, &actor, neutral, stress as f32, "control")?;
     if before + amount >= 100.0 {
         return Err("无法预测: control pressure reaches resolve".into());
     }
@@ -294,4 +501,16 @@ pub(crate) fn round_start(state: &mut BattleState, _game: &GameData) -> Result<(
         crate::live_decision011::return_controlled_hero(state, hero)?;
     }
     Ok(())
+}
+
+pub(crate) fn remove_fallen(state: &mut BattleState, key: ActorKey) -> Result<(), String> {
+    let mut enemies = crate::reinforcements::enemy_rows(state)?;
+    let index = enemies.iter().position(|(actor, _)| actor.key == key && actor.hero.is_some())
+        .ok_or("fallen controlled Hero absent")?;
+    enemies.remove(index);
+    let mut root = state.properties.subtree("battle-heroes", "/base_root")?;
+    // The live control importer binds one native controlled snapshot.
+    root.children_mut()?.retain(|node| node.name != "controlled_hero_snapshots");
+    state.properties.replace_subtree("battle-heroes", "/base_root", root)?;
+    crate::reinforcements::store_enemies(state, enemies)
 }

@@ -18,6 +18,12 @@ pub struct Layer {
     pub mode: bool,
     pub folder_override: bool,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModLayer {
+    pub root: PathBuf,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Overlay {
     pub(crate) cache024c: std::sync::Arc<crate::cache024c::Cache>,
@@ -25,15 +31,25 @@ pub struct Overlay {
     pub config: ContentConfig,
     pub is_new_game_plus: bool,
     pub layers: Vec<Layer>,
+    pub mod_layers: Vec<ModLayer>,
+    pub estimate_unmodeled: bool,
+    pub steam_28385: bool,
     /// All relative paths and sources, including ignored extensions and files
     /// shadowed by a mode. Inventory does not read file contents.
     pub paths: BTreeMap<String, Vec<usize>>,
     pub unknown_extensions: BTreeMap<String, usize>,
 }
-pub(crate) fn combat_inventory_path(path: &str) -> bool {
+pub fn combat_inventory_path(path: &str) -> bool {
     path.starts_with("inventory/") && !path.contains("..") && !path.contains('\\')
         && [".inventory.items.darkest", ".inventory.system_configs.darkest", ".inventory.extra_stack_limits.darkest"]
             .iter().any(|suffix| path.ends_with(suffix))
+}
+
+pub fn prediction_source_path(path: &str) -> bool {
+    combat_path(path) || combat_inventory_path(path) || plot_quest_path(path)
+        || crate::initial013::source_path(path)
+        || matches!(path, "campaign/roster/roster.variables.json" | "campaign/quest/quest.types.json")
+        || (path.starts_with("campaign/town/districts/") && path.ends_with(".json"))
 }
 
 pub fn combat_path(path: &str) -> bool {
@@ -179,6 +195,9 @@ impl Overlay {
             is_new_game_plus,
             config,
             layers,
+            mod_layers: Vec::new(),
+            estimate_unmodeled: false,
+            steam_28385: false,
             paths: BTreeMap::new(),
             unknown_extensions: BTreeMap::new(),
         };
@@ -188,6 +207,29 @@ impl Overlay {
         }
         Ok(overlay)
     }
+    pub fn mount_mods(&mut self, mods: &[ModLayer]) -> Result<()> {
+        if self.frozen004.is_some() || !self.mod_layers.is_empty() {
+            return Err("combat sources already mounted".into());
+        }
+        for entry in mods {
+            let index = self.layers.len();
+            let id = format!("mod:{index}");
+            self.layers.push(Layer {
+                id: id.clone(), package: id, root: entry.root.clone(),
+                mode: false, folder_override: false,
+            });
+            for path in &entry.files {
+                if !prediction_source_path(path)
+                    || !Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                    return Err(format!("invalid combat mod path {path}"));
+                }
+                self.paths.insert(path.clone(), vec![index]);
+            }
+        }
+        self.mod_layers = mods.to_vec();
+        Ok(())
+    }
+
     /// 017 adds the shared Courtyard CSV scope that lives above its feature directory.
     /// This is a separate enabled-content view: legacy combat/map/town inventories stay frozen.
     pub fn campaign_view(&self) -> Result<Self> {
@@ -282,6 +324,13 @@ impl Overlay {
             }
         }
         Ok(())
+    }
+    /// Zero for stock/DLC, positive in enabled mod priority order.
+    pub(crate) fn mod_priority(&self, path: &str) -> usize {
+        if self.mod_layers.is_empty() { return 0; }
+        self.paths.get(path).and_then(|rows| rows.last())
+            .and_then(|&i| self.layers[i].id.strip_prefix("mod:"))
+            .and_then(|value| value.parse::<usize>().ok()).unwrap_or(0)
     }
     pub fn sources(&self, relative: &str) -> Vec<usize> {
         let all = self.paths.get(relative).map(Vec::as_slice).unwrap_or(&[]);

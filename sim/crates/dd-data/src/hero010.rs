@@ -136,6 +136,7 @@ pub fn parse(g: &GameData, d: &Document) -> Result<HeroRules> {
                 "bark_override_id",
                 "affliction_combat_skill_id",
                 "battle_complete_combat_skill_id",
+                "battle_complete_move_skill_id",
                 "stress_damage_per_turn",
                 "battle_start_effect_ids",
             ],
@@ -160,10 +161,9 @@ pub fn parse(g: &GameData, d: &Document) -> Result<HeroRules> {
                 .param("affliction_combat_skill_id")
                 .map(|_| text(r, "affliction_combat_skill_id").map(str::to_owned))
                 .transpose()?,
-            end_skill: r
-                .param("battle_complete_combat_skill_id")
-                .map(|_| text(r, "battle_complete_combat_skill_id").map(str::to_owned))
-                .transpose()?,
+            end_skill: ["battle_complete_combat_skill_id", "battle_complete_move_skill_id"]
+                .into_iter().find(|key| r.param(key).is_some())
+                .map(|key| text(r, key).map(str::to_owned)).transpose()?,
             start: effects(g, r, "battle_start_effect_ids")?,
         });
     }

@@ -11,6 +11,22 @@ use std::sync::Arc;
 pub fn all_enemies_dead(state: &BattleState) -> Result<bool, String> {
     let mut seen = false;
     for actor in state.actors.iter().filter(|a| a.key.side == Side::Monsters) {
+        if state.input_context.steam_boss_rules && actor.hero.is_some() {
+            if !crate::lifecycle::hero_is_dead(state, actor)? {
+                let path = format!("{}/controlling_actor_guid", actor.actor_path);
+                let Value::Uint32(guid) = *state.properties.value(&actor.document, &path)? else {
+                    return Err("invalid controlled Hero provider at victory gate".into());
+                };
+                if let Some(controller) = state.actors.iter().find(|source| {
+                    source.key.side == Side::Monsters && source.hero.is_none() && source.key.guid == guid
+                }) {
+                    if !crate::monster_life::is_dead_for_death_reaction(state, controller)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            continue;
+        }
         seen = true;
         if !actor.is_corpse() && (state.hp(actor.key)? > 0.0
             || crate::monster_life::awaits_death_skill(state, actor))

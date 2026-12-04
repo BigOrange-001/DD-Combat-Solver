@@ -112,8 +112,11 @@ pub(crate) fn finish_turn(state: &mut BattleState, game: &GameData, actor: &Acto
                     .map(|target| target.key).collect(),
                 selector => return Err(format!("无法预测: ActorDot stage target {selector}")),
             };
-            for target in targets {
+            let individual = raw.param("individual_target_actor_rolls").is_some()
+                && crate::effects::flag(raw, "individual_target_actor_rolls")?;
+            for (index, target) in targets.into_iter().enumerate() {
                 crate::effects::apply_with_stream(state, game, skill, &Pending {
+                    resolved_chance: None, individual_roll: individual && index > 0,
                     name: effect.name.clone(), performer: actor.key, target, roll,
                     critical: false, critical_multiplier: None,
                 }, "Rules")?;

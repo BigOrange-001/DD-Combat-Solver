@@ -786,12 +786,13 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                           and playback.stage != "manual_item" and not playback.manual_boss_target)
                         combat_speed.update(server.settings["combat_speed"], root if can_accelerate else None)
                         if rejection is not None and settled:
-                            playback.mismatch = {
-                                "reason": "playback_checkpoint", "expected": expected_checkpoints,
-                                "actual": rejection.get("actual"), "turn": hero_turn,
-                                "detail": rejection.get("reason"),
-                            }
-                            message = f'{rejection.get("reason") or "当前行动点校验未通过"}，自动执行已暂停。'
+                            difference = playback.checkpoint_difference(
+                                hero_turn, rejection.get("actual"), expected_checkpoints, rejection.get("reason"))
+                            if difference["reason"] == "inventory_changed":
+                                message = "战斗补给数量已变化，正在按当前背包重新规划。"
+                            else:
+                                playback.mismatch = difference
+                                message = f'{rejection.get("reason") or "当前行动点校验未通过"}，自动执行已暂停。'
                         else:
                             message = None if phase is None else playback.tick(
                                 memory, hud, root, phase, now, sample if decision else None, checkpoint_plan)
@@ -805,7 +806,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         combat_speed.restore()
                         if message == "已执行路线的最后一步。" and playback.root == root:
                             finished_route = playback.route
-                        if message not in ("已执行路线的最后一步。", "已停止自动执行。"):
+                        if message not in ("已执行路线的最后一步。", "已停止自动执行。", "战斗补给数量已变化，正在按当前背包重新规划。"):
                             record_route_failure(
                                 failure_log, "playback", pid=memory.pid, sequence=sequence,
                                 reason=message, route=playback.rank, step=playback.index + 1,
@@ -820,18 +821,24 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 report = {"utc": datetime.now(timezone.utc).isoformat(),
                                           **playback.mismatch}
                                 diagnostic.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+                                slots = [diagnostic.with_name(f"auto-mismatch-{index}.zip")
+                                         for index in range(4)]
+                                for slot in slots:
+                                    no_redirect(slot)
+                                oldest = min(slots, key=lambda slot: slot.stat().st_mtime_ns
+                                             if slot.exists() else 0)
                                 record_playback_sample(
                                     diagnostic.with_suffix(".zip"), playback.last_action_sample,
                                     sample if decision else None, profile, report,
-                                    decision[1] if decision else None,
-                                    rotate_to=diagnostic.with_name(f"auto-mismatch-{sequence % 4}.zip"),
+                                    decision[1] if decision else None, rotate_to=oldest,
                                     before_profile=playback.last_action_profile,
                                 )
                             except (OSError, ValueError, storage_budget.StorageLimitError) as error:
                                 print(f"无法保存自动执行对拍摘要：{error}", file=sys.stderr, flush=True)
                         hud.cancel_action()
-                        if rejection is not None:
-                            halted = decision or candidate
+                        if rejection is not None or playback.mismatch is not None:
+                            # Stop issuing commands, then search again from the observed state.
+                            halted = completed = previous_published = None
                             if pending is not None and requested_playback is playback:
                                 cancel.touch(exist_ok=True)
                         playback = None

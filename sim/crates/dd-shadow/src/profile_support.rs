@@ -139,7 +139,7 @@ pub fn heroes(
     upgrades: &Upgrades,
     game: &GameData,
 ) -> Result<Vec<Hero>, String> {
-    heroes_inner(doc, roster, upgrades, game, None, "/base_root/hero_snapshots")
+    heroes_inner(doc, roster, upgrades, game, None, "/base_root/hero_snapshots", None)
 }
 /// New captures carry the actual Party GUID order, including heroes without
 /// an initiative entry. Never recover their identity by sorting initiative.
@@ -150,10 +150,21 @@ pub fn heroes_for_party(
     game: &GameData,
     party: &[u32],
 ) -> Result<Vec<Hero>, String> {
+    heroes_for_observed_party(doc, roster, upgrades, game, party, None)
+}
+
+pub(crate) fn heroes_for_observed_party(
+    doc: &Document,
+    roster: &[Identity],
+    upgrades: &Upgrades,
+    game: &GameData,
+    party: &[u32],
+    steam: Option<&crate::steam_qualification::Observation>,
+) -> Result<Vec<Hero>, String> {
     if doc.children("/base_root/hero_snapshots")?.len() != party.len() {
         return Err("无法预测: Hero snapshot/explicit Party GUID count differs".into());
     }
-    heroes_inner(doc, roster, upgrades, game, Some(party), "/base_root/hero_snapshots")
+    heroes_inner(doc, roster, upgrades, game, Some(party), "/base_root/hero_snapshots", steam)
 }
 pub(crate) fn detached_heroes_for_roster(
     doc: &Document,
@@ -166,7 +177,7 @@ pub(crate) fn detached_heroes_for_roster(
     if doc.children(path)?.len() != detached.len() {
         return Err("无法预测: detached snapshot/roster GUID count differs".into());
     }
-    heroes_inner(doc, roster, upgrades, game, Some(detached), path)
+    heroes_inner(doc, roster, upgrades, game, Some(detached), path, None)
 }
 fn heroes_inner(
     doc: &Document,
@@ -175,6 +186,7 @@ fn heroes_inner(
     game: &GameData,
     party: Option<&[u32]>,
     path: &str,
+    steam: Option<&crate::steam_qualification::Observation>,
 ) -> Result<Vec<Hero>, String> {
     let mut initiative = BTreeSet::new();
     for row in doc.children("/base_root/battle/initiative/heroes")? {
@@ -231,7 +243,14 @@ fn heroes_inner(
             if levels.iter().copied().ne(0..levels.len() as i32) {
                 return Err("无法预测: non-contiguous original skill definitions".into());
             }
-            let rank = upgrades.skill_rank(guid, &class, &skill.name, levels.len())?;
+            let rank = upgrades.skill_rank(guid, &class, &skill.name, levels.len()).or_else(|error| {
+                // A live Steam observation reads the equipped skill's rank
+                // directly from the same Hero slot. Keep the saved bytes and
+                // preserve the regular rank comparison when a purchase exists.
+                steam.and_then(|observation| observation.equipped_rank(guid, &class, &skill.name))
+                    .filter(|rank| levels.len() <= 10 && levels.contains(rank))
+                    .ok_or(error)
+            })?;
             skills.push(Skill {
                 id: skill.name.clone(),
                 serialized_placeholder: placeholder,

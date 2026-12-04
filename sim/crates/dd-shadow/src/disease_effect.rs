@@ -235,8 +235,9 @@ fn insert_disease(
 
     // The active passives are projected from quirk membership. The native
     // constructor allocates their IDs before sampling the evolution timer.
-    let mut fields = vec![Node::primitive("is_locked", Value::Bool(false))];
-    if definition.get("evolution_duration_min").is_some() {
+    let evolution_duration = if definition.get("evolution_duration_min").is_some()
+        || definition.get("evolution_duration_max").is_some()
+    {
         let duration = |key: &str| -> Result<i32, String> {
             definition[key].as_i64().and_then(|n| i32::try_from(n).ok())
                 .filter(|n| *n >= 0).ok_or_else(|| format!("invalid disease {key}"))
@@ -247,8 +248,14 @@ fn insert_disease(
             .ok_or("invalid disease evolution range")?;
         let offset = state.rng.draw("Rules", format_args!("{disease}: evolution duration"), Call::IntN(range))?
             .parse::<i32>()?;
-        fields.push(Node::primitive("evolution_duration_remaining", Value::Int32(minimum + offset)));
-    }
+        minimum + offset
+    } else {
+        0
+    };
+    let fields = vec![
+        Node::primitive("is_locked", Value::Bool(false)),
+        Node::primitive("evolution_duration_remaining", Value::Int32(evolution_duration)),
+    ];
     let size = slot_size(definition)?;
     let mut index = quirks.children()?.len();
     for (at, node) in quirks.children()?.iter().enumerate() {
@@ -375,18 +382,101 @@ pub(crate) fn remove_steam_curse(
 ) -> Result<(), String> {
     let path = format!("{}/quirks", hero.path);
     let mut quirks = state.properties.subtree(&hero.document, &path)?;
+    remove_tagged(state, resolver, hero, &path, &mut quirks, "vampire").map(|_| ())
+}
+
+fn remove_tagged(
+    state: &mut BattleState, resolver: &Resolver<'_>, hero: &Actor, path: &str, quirks: &mut Node, tag: &str,
+) -> Result<bool, String> {
+    let mut removed = false;
     let mut i = 0;
     while i < quirks.children()?.len() {
         let id = &quirks.children()?[i].name;
-        if resolver.quirk_has_tag(id, "vampire")? {
+        if resolver.quirk_has_tag(id, tag)? {
+            removed = true;
             quirks.children_mut()?.remove(i);
-            state.properties.replace_subtree(&hero.document, &path, quirks.clone())?;
+            state.properties.replace_subtree(&hero.document, path, quirks.clone())?;
             clamp_hero_hp_to_derived_maximum(state, resolver, hero)?;
         } else {
             i += 1;
         }
     }
-    Ok(())
+    Ok(removed)
+}
+
+pub(crate) fn recovery_effect(
+    state: &mut BattleState, game: &GameData, target: &Actor, pending: &Pending, raw: &dd_data::darkest::Record,
+) -> Result<Applied, String> {
+    let threshold = pending.base_chance(raw)?;
+    let roll = crate::effects::adjusted_roll(game, raw, pending)?;
+    let mut result = Applied { name: pending.name.clone(), target: target.key, cached_roll: roll,
+        threshold, accepted: false, stress_before: None, stress_after: None, buff: None };
+    if threshold <= roll { return Ok(result); }
+    let enabled = |field| -> Result<bool, String> {
+        Ok(raw.param(field).is_some() && crate::native_number::darkest(dd_data::combat::text(raw, field)?)? > 0.0)
+    };
+    let resolver = Resolver::new(game)?;
+    if target.hero.is_some() {
+        let path = |field: &str| format!("{}/{field}", target.path);
+        if enabled("clearvirtue")? && matches!(state.properties.value(&target.document, &path("virtue_type_id"))?,
+            Value::String(id) if !id.is_empty()) {
+            crate::buffs::remove_matching(state, target, |row| Ok(row.at("source")?.value()? == &Value::Uint32(4)))?;
+            state.properties.set(&target.document, &path("virtue_type_id"), Value::String(String::new()))?;
+            result.accepted = true;
+        }
+        if raw.param("cure_quirk_tags").is_some() {
+            let quirks_path = path("quirks");
+            let mut quirks = state.properties.subtree(&target.document, &quirks_path)?;
+            result.accepted |= remove_tagged(state, &resolver, target, &quirks_path, &mut quirks,
+                dd_data::combat::text(raw, "cure_quirk_tags")?)?;
+        }
+        if enabled("cure_mortality")? {
+            let removed = crate::buffs::remove_matching(state, target, |row| {
+                Ok(matches!(row.at("source")?.value()?, Value::Uint32(18 | 19)))
+            })?;
+            let visited = state.properties.value(&target.document, &path("visited_deaths_door"))? == &Value::Bool(true);
+            let heart = state.properties.value(&target.document, &path("has_had_heart_attack"))? == &Value::Bool(true);
+            let attached = state.hp(target.key)? > 0.0 && (visited || heart)
+                && crate::death_door::recovery_debuffs_enabled(state.properties.value("persist.game.json",
+                    crate::death_door::RECOVERY_DEBUFFS_OPTION)?)?
+                && !(if heart { &target.definition.mechanics.heart_recovery } else { &target.definition.mechanics.recovery }).is_empty();
+            if removed || attached {
+                for field in ["visited_deaths_door", "has_had_heart_attack"] {
+                    state.properties.set(&target.document, &path(field), Value::Bool(false))?;
+                }
+                result.accepted = true;
+            }
+        }
+        if enabled("cure_disease")? {
+            let quirks_path = path("quirks");
+            let mut quirks = state.properties.subtree(&target.document, &quirks_path)?;
+            let mut candidates = Vec::new();
+            for (index, row) in quirks.children()?.iter().enumerate() {
+                if resolver.quirk_definition(&row.name)?["is_disease"] == true { candidates.push(index); }
+            }
+            if !candidates.is_empty() {
+                let index = state.rng.draw("Rules", "cure disease selection", Call::IntN(candidates.len() as u32))?
+                    .parse::<u32>()? as usize;
+                quirks.children_mut()?.remove(candidates[index]);
+                state.properties.replace_subtree(&target.document, &quirks_path, quirks)?;
+                clamp_hero_hp_to_derived_maximum(state, &resolver, target)?;
+                result.accepted = true;
+            }
+        }
+    }
+    if enabled("uncontrol")? {
+        let path = format!("{}/controlling_actor_guid", target.actor_path);
+        if state.properties.value(&target.document, &path)? != &Value::Uint32(0) {
+            if target.hero.is_some() && target.key.side == Side::Monsters {
+                crate::live_decision011::return_controlled_hero(state, target.key)?;
+            } else {
+                state.properties.set(&target.document, &path, Value::Uint32(0))?;
+                state.properties.set(&target.document, &format!("{}/controlling_duration", target.actor_path), Value::Uint32(0))?;
+            }
+            result.accepted = true;
+        }
+    }
+    Ok(result)
 }
 
 fn draw_resistance(state: &mut BattleState, result: &Applied) -> Result<f32, String> {

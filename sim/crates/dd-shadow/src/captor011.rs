@@ -94,7 +94,7 @@ pub fn capture(
                     Node::primitive("prisoner_hero_roster_guid", Value::Uint32(target.key.guid)),
                     Node::primitive(
                         "was_prisoner_overstressed_when_captured",
-                        Value::Bool(state.steam_qualification.is_some() && crate::resolve::has_pending(state, target.key)),
+                        Value::Bool(prisoner_overstressed_at_capture(state, target)?),
                     ),
                 ],
             ),
@@ -228,12 +228,17 @@ pub(crate) fn capture_detached(
         let old_hp = state.hp(actor.key)?;
         let max_captor_hp = class_hp(state, game, &next)?;
         let new_hp = if empty.reset_hp { max_captor_hp } else { old_hp.min(max_captor_hp) };
-        let name = crate::native_localization::monster_name(state, game, &empty.full)?;
+        if steam {
+            install_captor_class(state, game, &actor, next.clone(), new_hp)?;
+        }
         let mut row = state.properties.subtree(&actor.document, &actor.path)?;
-        row.at_mut("monster_class")?.set(Value::String(empty.full.clone()))?;
-        row.at_mut("actor/name")?.set(Value::String(name))?;
-        row.at_mut("actor/current_hp")?.set(float(new_hp))?;
-        row.at_mut("actor/performing_turn")?.set(Value::Uint32(0))?;
+        if !steam {
+            let name = crate::native_localization::monster_name(state, game, &empty.full)?;
+            row.at_mut("monster_class")?.set(Value::String(empty.full.clone()))?;
+            row.at_mut("actor/name")?.set(Value::String(name))?;
+            row.at_mut("actor/current_hp")?.set(float(new_hp))?;
+            row.at_mut("actor/performing_turn")?.set(Value::Uint32(0))?;
+        }
         let children = row.children_mut()?;
         children.retain(|child| child.name != "previous_monster_class_hp");
         let brain = children.iter().position(|child| child.name == "monster_brain")
@@ -242,15 +247,24 @@ pub(crate) fn capture_detached(
             Node::primitive("did_remove_hero_from_party", Value::Bool(true)),
             Node::primitive("prisoner_hero_roster_guid", Value::Uint32(target.key.guid)),
             Node::primitive("was_prisoner_overstressed_when_captured",
-                Value::Bool(steam && crate::resolve::has_pending(state, target.key))),
+                Value::Bool(prisoner_overstressed_at_capture(state, target)?)),
         ]));
-        let stored_hp = if empty.count_damage { old_hp - new_hp } else { old_hp };
+        let stored_hp = if empty.count_damage {
+            let remaining = old_hp - new_hp;
+            // The live class switch retains at least 1 HP for the empty form
+            // even when the occupied form received all of its current HP.
+            if steam { remaining.max(1.0) } else { remaining }
+        } else {
+            old_hp
+        };
         children.insert(brain + 1, Node::primitive("previous_monster_class_hp", float(stored_hp)));
         state.properties.replace_subtree(&actor.document, &actor.path, row)?;
-        let actor = Arc::make_mut(&mut state.actors).iter_mut().find(|entry| entry.key == actor.key)
-            .ok_or("captor disappeared during class switch")?;
-        actor.class = empty.full.clone();
-        actor.definition = next;
+        if !steam {
+            let actor = Arc::make_mut(&mut state.actors).iter_mut().find(|entry| entry.key == actor.key)
+                .ok_or("captor disappeared during class switch")?;
+            actor.class = empty.full.clone();
+            actor.definition = next;
+        }
         if state.input_context.steam_boss_rules {
             preserve_prisoner(state, game, target, &empty.full, max_hp, hp, stress)?;
         }
@@ -320,6 +334,15 @@ fn prisoner_traits(state: &BattleState, hero: &Actor) -> Result<(u32, u32), Stri
         read("virtue_type_id", crate::resolve::supports_virtue)?,
         read("affliction_type_id", crate::resolve::steam_affliction)?,
     ))
+}
+
+fn prisoner_overstressed_at_capture(state: &BattleState, hero: &Actor) -> Result<bool, String> {
+    if state.steam_qualification.is_none() {
+        return Ok(false);
+    }
+    // Capture tests the captive's recorded virtue and affliction IDs.
+    let (virtue, affliction) = prisoner_traits(state, hero)?;
+    Ok(virtue != 0 || affliction != 0)
 }
 
 fn actor_family(class: &str) -> &str {
@@ -720,7 +743,9 @@ fn release_detached(
     body.at_mut("actor/name")?.set(Value::String(crate::native_localization::monster_name(state, game, &full.empty)?))?;
     let maximum = class_hp(state, game, &next)?;
     let restored_hp = if state.input_context.steam_boss_rules && full.add_hp && full.previous_hp {
-        (previous_hp + full_hp).min(maximum)
+        // The saved previous form retains overkill. Only its positive HP
+        // can be credited back to the empty form.
+        (previous_hp + full_hp.max(0.0)).min(maximum)
     } else if state.input_context.steam_boss_rules && full.reset_hp && !full.previous_hp {
         maximum
     } else {
@@ -757,6 +782,19 @@ pub(crate) fn steam_switching_captor(state: &BattleState, actor: &Actor) -> bool
         && matches!(actor.definition.mechanics.family.as_str(),
             "cauldron_empty" | "cauldron_full" | "pyre_empty" | "pyre_full"
                 | "drowned_anchor" | "drowned_anchored")
+}
+
+pub(crate) fn has_native_class_switch(state: &BattleState, captor: &Actor, monster: &serde_json::Value) -> bool {
+    if !steam_switching_captor(state, captor) {
+        return false;
+    }
+    let boss = &captor.definition.mechanics.boss;
+    // Occupied classes record their captive. A released captor retains
+    // the old form's HP; a newly spawned empty captor initializes it to zero.
+    boss.full.is_some()
+        && monster["prisoner_hero_roster_guid"].as_u64().is_some_and(|guid| guid != 0)
+        || boss.empty.is_some()
+            && monster["previous_monster_class_hp"].as_f64().is_some_and(|hp| hp != 0.0)
 }
 
 pub(crate) fn release_prisoner_on_captor_death(state: &mut BattleState, game: &GameData, captor: &Actor) -> Result<(), String> {
@@ -860,7 +898,7 @@ fn upkeep_captor(
         }
         let dead = crate::lifecycle::hero_is_dead(state, &target)?;
         if !dead && full.stress > 0 {
-            let amount = Resolver::new(game)?.contextless_stress_amount(state, captor, &target, full.stress as f32)?;
+            let amount = Resolver::new(game)?.contextless_stress_from(state, captor, &target, full.stress as f32, "capture")?;
             crate::resolve::add_contextless_pressure(state, game, &target, amount)?;
         }
         if dead || full.release_on_door && crate::monster_life::at_deaths_door(state, &target)? {
@@ -896,7 +934,7 @@ fn upkeep_captor(
         .draw("Rules", "captor per-turn stress effect", Call::Uniform)?;
     let resolver = Resolver::new(game)?;
     let amount =
-        resolver.monster_stress_amount(state, captor, &target, neutral, full.stress as f32)?;
+        resolver.skill_stress_from(state, captor, &target, neutral, full.stress as f32, "capture")?;
     let path = format!("{}/m_Stress", target.path);
     let stress = state.properties.float(&target.document, &path)? + amount;
     if !stress.is_finite() || stress >= 100.0 {
@@ -905,10 +943,9 @@ fn upkeep_captor(
     state
         .properties
         .set(&target.document, &path, float(stress))?;
-    let mut stats = resolver.monster_effect_healing(state, &owner, neutral, true)?;
+    let stats = resolver.monster_effect_healing(state, &owner, neutral, true, "companion")?;
     // Companion recovery still tests the native critical gate, using
     // HealSource 10 (zero critical chance).
-    stats.source = "companion".into();
     let amount = (stats.maximum_hp * companion.heal as f32).ceil() as i32;
     crate::healing::apply(
         state,
@@ -997,31 +1034,30 @@ pub(crate) fn settle_companions(state: &mut BattleState, game: &GameData) -> Res
     Ok(())
 }
 
-/// 5ff8d0 refreshes the recipient's companion family Buff group and
-/// heals the recipient once for that family, even if several allies match.
+/// Companion healing removes Buffs from missing providers, then checks the first living
+/// match in party order and heals the recipient once for that family.
 fn settle_companion(
     state: &mut BattleState, game: &GameData, owner: &Actor, companion: &dd_data::special::Companion,
 ) -> Result<(), String> {
-    let mut present = false;
+    let mut providers = Vec::new();
     for member in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters
         && actor.key != owner.key && actor.hero.is_none()
-        && actor.definition.mechanics.family == companion.family)
+        && crate::monster_ai::matches_base_class(state, actor, &companion.family))
     {
         if !crate::monster_life::is_dead_for_death_reaction(state, member)? {
-            present = true;
-            break;
+            providers.push(Value::Uint32(member.key.guid));
         }
     }
-    let provider = dd_data::dson013::hash(&companion.family);
     crate::buffs::remove_status(state, game, owner, |row| {
         Ok(is_companion_row(row)
-            && (!present || row.at("sourcedata_number")?.value()? != &Value::Uint32(provider)))
+            && !providers.contains(row.at("sourcedata_number")?.value()?))
     })?;
-    if !present {
+    let Some(&Value::Uint32(provider)) = providers.first() else {
         return Ok(());
-    }
+    };
     let existing = state.live_runtime_buffs.get(&owner.key)
-        .is_some_and(|rows| rows.iter().any(is_companion_row));
+        .is_some_and(|rows| rows.iter().any(|row| is_companion_row(row)
+            && row.at("sourcedata_number").and_then(Node::value) == Ok(&Value::Uint32(provider))));
     if !existing && !companion.buffs.is_empty() {
         let count = format!("{}/buff_group_next_guid", owner.actor_path);
         let Value::Uint32(mut guid) = *state.properties.value(&owner.document, &count)? else {
@@ -1038,8 +1074,7 @@ fn settle_companion(
     }
     if companion.heal > 0.0 {
         let resolver = Resolver::new(game)?;
-        let mut stats = resolver.companion_healing(state, owner)?;
-        stats.source = "companion".into();
+        let stats = resolver.companion_healing(state, owner)?;
         let amount = stats.maximum_hp * companion.heal as f32;
         crate::healing::apply_amount(state, &game.rules, owner, stats, amount, "captor companion healing")?;
     }
@@ -1084,7 +1119,11 @@ fn captor_immobilization(
     state: &mut BattleState, game: &GameData, name: &str, source: &Actor, target: &Actor, roll: f32,
 ) -> Result<(), String> {
     let raw = game.effect_source(name)?;
+    // The configured capture/release effect enters the ordinary Effect
+    // callback. A captive with a resolved trait takes the Battle block check.
+    crate::effects::trait_acceptance(state, raw, target, "Battle")?;
     let pending = Pending {
+        resolved_chance: None, individual_roll: false,
         name: name.to_owned(), performer: source.key, target: target.key,
         roll, critical: false, critical_multiplier: None,
     };

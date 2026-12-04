@@ -10,7 +10,7 @@ from threading import Condition, Lock
 import time
 from urllib.parse import unquote, urlsplit
 
-from route_names_zh import combat_names
+from route_names_zh import active_mod_roots, combat_names, mod_names
 from run_bootstrap import no_redirect
 
 ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
@@ -115,6 +115,9 @@ class RouteServer(ThreadingHTTPServer):
                  request_frame=None, wake_controls=None, allow_auto=False):
         self.settings_path = settings_path
         self.game_root = game_root
+        self.applied_mods = ()
+        self.mod_roots = ()
+        self.mod_labels = {}
         self.combat_names_script = (
             "globalThis.DD_COMBAT_NAMES = " + json.dumps(combat_names(game_root)) + ";"
         ).encode("utf-8")
@@ -196,10 +199,19 @@ class RouteServer(ThreadingHTTPServer):
             pass
 
     def publish(self, status, reason=None, data=None):
+        if data is not None and "applied_mods" in data:
+            mods = tuple(tuple(row) for row in data["applied_mods"])
+            if mods != self.applied_mods:
+                roots = active_mod_roots(self.game_root, mods)
+                labels = mod_names(roots)
+                with self.lock:
+                    self.mod_roots, self.mod_labels, self.applied_mods = roots, labels, mods
         with self.lock:
             value = {"schema": "dd-solver-plan/0", "status": status, "status_reason": reason,
                      "routes": [], "check": {"last": None},
                      "auto": {"available": False}}
+            if self.mod_labels:
+                value["mod_labels"] = self.mod_labels
             if self.confirm_display:
                 value["confirm_display"] = True
             if data is not None:
@@ -335,9 +347,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(json.dumps(plan, ensure_ascii=False).encode(),
                                   "application/json; charset=utf-8", etag)
         if endpoint and endpoint.startswith("game/") and endpoint.lower().endswith(".png"):
-            path = (self.server.game_root / endpoint[5:]).resolve()
-            if path.is_relative_to(self.server.game_root) and path.is_file():
-                return self.send_data(path.read_bytes(), "image/png")
+            for root in (*reversed(self.server.mod_roots), self.server.game_root):
+                path = (root / endpoint[5:]).resolve()
+                if path.is_relative_to(root) and path.is_file():
+                    return self.send_data(path.read_bytes(), "image/png")
         self.send_error(404)
 
     def do_POST(self):

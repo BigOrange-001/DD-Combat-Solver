@@ -218,9 +218,16 @@ fn observed_monster_names(state: &BattleState) -> Result<Vec<(String, String)>, 
 }
 
 pub(crate) fn bind_steam_farm_locale(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+    if let Some(locale) = locale_from_monster_names(state, game)? {
+        state.input_context.recorded_locale = Some(locale);
+    }
+    Ok(())
+}
+
+pub(crate) fn locale_from_monster_names(state: &BattleState, game: &GameData) -> Result<Option<String>, String> {
     let observed = observed_monster_names(state)?;
     if observed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let labels = prepare(game)?;
     let mut matching = labels.cultures.iter().filter(|(_, culture)| {
@@ -229,13 +236,22 @@ pub(crate) fn bind_steam_farm_locale(state: &mut BattleState, game: &GameData) -
     if let Some((name, _)) = matching.next()
         && matching.next().is_none()
     {
-        state.input_context.recorded_locale = Some(name.clone());
+        return Ok(Some(name.clone()));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn monster_name(state: &BattleState, game: &GameData, class: &str) -> Result<String, String> {
     let labels = prepare(game)?;
+    if let Some(locale) = &state.input_context.active_localization {
+        // A loaded raid can retain names rendered by an earlier client language.
+        // Original constructors use the current language for each new label.
+        return labels.cultures.get(locale)
+            .ok_or("无法预测: original active localization not installed")?
+            .get(class)
+            .ok_or("无法预测: localization definition not prepared")?
+            .clone();
+    }
     let observed = observed_monster_names(state)?;
     if observed.is_empty() && state.input_context.recorded_locale.is_none() {
         return Err("无法预测: absent locale evidence".into());

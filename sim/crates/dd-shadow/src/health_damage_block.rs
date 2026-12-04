@@ -44,10 +44,12 @@ pub(crate) fn consume(
     if rounded_damage <= 0.0 || matches!(damage_kind, 5 | 7 | 8 | 19) {
         return Ok(false);
     }
-    if target.hero.is_none() {
-        return Err("无法预测: Monster health damage block needs its native death predicate".into());
-    }
-    if crate::lifecycle::hero_is_dead(state, target)? {
+    let dead = if target.hero.is_some() {
+        crate::lifecycle::hero_is_dead(state, target)?
+    } else {
+        crate::monster_life::guard_is_dead(state, target)?
+    };
+    if dead {
         return Ok(false);
     }
     // The authored single-player grants use clock 7, with no countdown.

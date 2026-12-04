@@ -161,7 +161,9 @@ impl Supply {
             let effect = game.effect_source(self.id())?;
             let roll = state.rng.draw("Rules", self.id(), Call::Uniform)?.parse::<f32>()?;
             crate::effects::trait_acceptance(state, effect, &hero, "Rules")?;
-            crate::effects::apply_health_damage_blocks(state, game, &hero, effect, roll)?;
+            let base = crate::native_number::darkest(dd_data::combat::text(effect, "chance")?)?;
+            let threshold = Resolver::new(game)?.effect_chance_without_skill(state, &hero, &hero, self.id(), base)?;
+            crate::effects::apply_health_damage_blocks(state, game, &hero, effect, roll, threshold)?;
             return self.consume(state, &hero, slot);
         }
         if matches!(self, Self::ShardDust) {
@@ -346,6 +348,7 @@ fn shard_dust(state: &mut BattleState, game: &GameData, hero: &Actor) -> Result<
         .collect::<Result<Vec<_>, _>>()?;
     let roll = state.rng.draw("Rules", name, Call::Uniform)?.parse::<f32>()?;
     let pending = crate::effects::Pending {
+        resolved_chance: None, individual_roll: false,
         name: name.into(), performer: hero.key, target: hero.key, roll, critical: false,
         critical_multiplier: None,
     };
