@@ -44,7 +44,7 @@ impl Buff {
         let known = match self.stat_type.as_str() {
             "stress_on_miss" if self.stat_sub_type == "STRESS_AMOUNT" => true,
             "stress_dmg_received_percent" if self.stat_sub_type == "mode" => true,
-            "hp_heal_received_percent" if self.stat_sub_type == "eat" => true,
+            "hp_heal_received_percent" if ["eat", "damage_heal", "dot"].contains(&self.stat_sub_type.as_str()) => true,
             "damage_reflect_percent" if self.stat_sub_type == "reflected_dmg" => true,
             "disable_combat_skill_attribute" => {
                 ["heal", "guard"].contains(&self.stat_sub_type.as_str())
@@ -102,6 +102,9 @@ impl Buff {
             | "quirk_evolution_death_immune" => self.stat_sub_type.is_empty(),
 
             "crit_received_chance" => self.stat_sub_type.is_empty(),
+            // This survives as a real Buff instance, including class auras,
+            // even though its statistic is only consumed by the upgrade UI.
+            "upgrade_discount" => self.rule_type == "always" && !self.is_false_rule,
             "stealth" | "ignore_stealth" => {
                 self.stat_sub_type.is_empty()
                     && self.rule_type == "always"

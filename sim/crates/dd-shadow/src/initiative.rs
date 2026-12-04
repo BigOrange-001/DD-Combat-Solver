@@ -367,6 +367,7 @@ pub(crate) fn append_steam_rolled_turn(
 
 pub(crate) fn add_effect_turns(
     state: &mut BattleState, game: &GameData, target: &crate::battle_state::Actor, count: u32,
+    instant_source: bool,
 ) -> Result<(), String> {
     let bound = u32::try_from(game.rules.initiative_base).map_err(|_| "invalid initiative base")?;
     if count as usize > 32usize.saturating_sub(state.queue.len()) {
@@ -375,7 +376,15 @@ pub(crate) fn add_effect_turns(
     for _ in 0..count {
         let roll = state.rng.draw("Battle", "effect-granted ordinary initiative", Call::IntN(bound))?
             .parse::<u32>().map_err(|error| error.to_string())?;
-        append_steam_rolled_turn(state, game, target.key, false, roll)?;
+        if instant_source {
+            let speed = Resolver::new(game)?.initiative_speed(state, target)?;
+            let priority_bits = (roll as f32 + speed * f32::from_bits(0x3f8020c5)).to_bits();
+            let mut raw = vec![0; 24];
+            raw[8..12].copy_from_slice(&priority_bits.to_le_bytes());
+            state.queue.push(QueueSlot { actor: Some(target.key), priority_bits, is_bonus: 0, skill_override: 0, raw });
+        } else {
+            append_steam_rolled_turn(state, game, target.key, false, roll)?;
+        }
     }
     sort_remaining_initiative(state, true)
 }
@@ -477,7 +486,9 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
                     && mechanics.lifecycle.aura_allies.is_empty()
                     && mechanics.lifecycle.spawn.is_empty()
                     && mechanics.lifecycle.wave_spawn.is_empty()));
-        if dead || (actor.definition.size != 1 && !ordinary_large
+        let passive_zero_rank = steam && actor.hero.is_none() && actor.definition.size == 0
+            && actor.formation_mask == 0 && mechanics.lifecycle.turns == 0;
+        if dead || (actor.definition.size != 1 && !ordinary_large && !passive_zero_rank
             && !(boss && actor.key.side == Side::Monsters && (2..=4).contains(&actor.definition.size))) {
             return Err("无法预测: end-of-round death/corpse/large-actor hooks".into());
         }
@@ -488,7 +499,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             && !corpse
             && !boss
             && ((actor.definition.mechanics.lifecycle.turns != 1
-                && !(steam && actor.definition.mechanics.lifecycle.turns > 1))
+                && !steam)
                 || actor
                     .definition
                     .mechanics
@@ -626,7 +637,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
     // upkeep before phase 9 builds the next round's initiatives.
     let upkeep = next.actors.iter().filter(|actor| actor.key.side == Side::Monsters
         && actor.hero.is_none() && (actor.is_corpse() || expires.contains(&actor.key)
-            || steam && boss && actor.definition.mechanics.lifecycle.turns == 0))
+            || steam && actor.definition.mechanics.lifecycle.turns == 0))
         .map(|actor| actor.key).collect::<Vec<_>>();
     let mut dead = Vec::new();
     let mut zero_turn_monster_died = false;

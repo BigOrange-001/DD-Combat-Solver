@@ -67,7 +67,7 @@ fn class_spawn_node(
     let crystal = state.input_context.boss_rules()
         && matches!(class, "corpse_crystal_A" | "corpse_crystal_B" | "corpse_crystal_C");
     if definition.hero
-        || !(1..=4).contains(&definition.size)
+        || definition.size > 4 || definition.size == 0 && !steam_stall
         || class.starts_with("corpse_") && !crystal
         || doc.records.iter().any(|r| {
             ![
@@ -306,6 +306,9 @@ fn class_spawn_node(
         for effect in &spawn.values {
             let raw = game.effect_source(&effect.text)?;
             let steam = state.steam_qualification.is_some();
+            if steam && runtime_spawn_effect(raw) {
+                continue;
+            }
             let rows = birth_effect_rows(state, game, class, raw, steam)?;
             // 5a54a0 runs the class-spawn list in order. A target with no
             // family selector is the newborn Actor. Each application gets
@@ -342,6 +345,34 @@ fn class_spawn_node(
         .at_mut("buff_group_next_guid")?
         .set(Value::Uint32(buff_guid))?;
     Ok(row)
+}
+
+fn runtime_spawn_effect(raw: &dd_data::darkest::Record) -> bool {
+    raw.param("kill_enemy_types").is_some() || raw.param("tag").is_some()
+}
+
+pub(crate) fn plan_spawn_effects(
+    state: &mut BattleState, game: &GameData, key: crate::battle_state::ActorKey,
+    out: &mut Vec<crate::effects::Pending>,
+) -> Result<(), String> {
+    let newborn = state.actors.iter().find(|actor| actor.key == key).ok_or("spawned Monster absent")?;
+    let definition = newborn.definition.clone();
+    for effect in &definition.mechanics.lifecycle.spawn {
+        let raw = game.effect_source(&effect.name)?;
+        if !runtime_spawn_effect(raw) {
+            continue;
+        }
+        let scope = dd_data::combat::text(raw, "target")?;
+        if !matches!(scope, "target" | "performer") && !crate::effect_dispatch::party_scope(scope) {
+            return Err(format!("无法预测: spawn effect target {scope}"));
+        }
+        let roll = state.rng.draw("Battle", "spawn effect opportunity", Call::Uniform)?.parse::<f32>()?;
+        out.push(crate::effects::Pending {
+            name: effect.name.clone(), resolved_chance: None, individual_roll: false,
+            performer: key, target: key, roll, critical: false, critical_multiplier: None,
+        });
+    }
+    Ok(())
 }
 
 fn birth_effect_rows(
@@ -898,7 +929,11 @@ pub(crate) fn death_phase(
         if crate::native_number::darkest(text(raw, "chance")?)? > roll {
             let count = text(raw, "summon_count")?.parse::<usize>().map_err(|error| error.to_string())?;
             if !(1..=4).contains(&count) { return Err("invalid phase summon count".into()); }
-            crate::reinforcements::summon_many(state, game, actor.key, raw, count)?;
+            let mut callbacks = Vec::new();
+            crate::reinforcements::summon_many(state, game, actor.key, raw, count, &mut callbacks)?;
+            if !callbacks.is_empty() {
+                return Err("无法预测: spawn callback requires a combat skill context".into());
+            }
         }
     }
     Ok(())

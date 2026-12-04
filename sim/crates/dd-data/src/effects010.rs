@@ -43,6 +43,7 @@ pub(super) fn disease(r: &Record, name: &str) -> Result<Effect> {
         "on_hit",
         "on_miss",
         "crit_doesnt_apply_to_roll",
+        "has_description",
     ];
     if r.params.iter().any(|p| !keys.contains(&p.name.as_str())) || text(r, "target")? != "target" {
         return Err("unsupported disease shape".into());
@@ -102,7 +103,7 @@ pub(super) fn rank_burn(r: &Record, name: &str) -> Result<Effect> {
         can_apply_on_death: false,
     })
 }
-pub(super) fn special(r: &Record, name: &str) -> Result<Effect> {
+pub(super) fn special(r: &Record, name: &str, steam: bool) -> Result<Effect> {
     let keys = [
         "name",
         "item",
@@ -137,6 +138,7 @@ pub(super) fn special(r: &Record, name: &str) -> Result<Effect> {
             "",
         ]
         .contains(&mode)
+            && !(steam && !mode.chars().any(char::is_control))
         {
             return Err("unknown mode".into());
         }

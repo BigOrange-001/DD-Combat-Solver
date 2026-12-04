@@ -144,7 +144,11 @@ pub fn heal(
         if !steam {
             return Err("无法预测: self Hero effect heal recovery/critical stress not aligned".into());
         }
-        crate::death_door::recover(state, game, target)?;
+        if simple_hero_heal && healed.critical_stress_roll.is_some() && crate::effects::flag(raw, "queue")? {
+            crate::death_door::recover_from_queued_critical_heal(state, game, target)?;
+        } else {
+            crate::death_door::recover(state, game, target)?;
+        }
     }
     if steam && hero_self {
         crate::hp_reaction011::cleanup_actor(state, game, target)?;
@@ -172,7 +176,8 @@ pub fn heal(
             && skill.effects.first().is_some_and(|effect| effect.name == p.name)
             && skill.effects.iter().skip(1).all(|effect| game.effect_source(&effect.name)
                 .and_then(|raw| crate::effects::flag(raw, "queue")) == Ok(true));
-        if !(ordinary_judgement || immediate_self_heal || percent_heal) {
+        if !(ordinary_judgement || immediate_self_heal || percent_heal
+            || simple_hero_heal && crate::effects::flag(raw, "queue")?) {
             return Err(format!("无法预测: {} {} critical effect heal stress not aligned", skill.id, p.name));
         }
         let stress = crate::effects::self_stress_heal_without_skill(

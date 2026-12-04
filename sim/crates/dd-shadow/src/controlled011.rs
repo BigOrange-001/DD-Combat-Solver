@@ -169,6 +169,12 @@ fn move_candidates(
     let from = actor.formation_mask.trailing_zeros() as usize;
     let mut candidates = Vec::new();
     for ally in state.actors.iter().filter(|ally| ally.key.side == actor.key.side && ally.key != actor.key) {
+        if ally.formation_mask == 0 && ally.hero.is_none() && ally.definition.size == 0 {
+            // Native candidate admission rolls for passive party members
+            // before the movement rank test removes their vacant slots.
+            candidates.push(ally.key);
+            continue;
+        }
         let to = ally.formation_mask.trailing_zeros() as usize;
         if to == from || to > from + actor.definition.move_back || from > to + actor.definition.move_forward
             || !mobile(ally)?
@@ -177,7 +183,8 @@ fn move_candidates(
         }
         candidates.push(ally.key);
     }
-    let keys = random_target_gate(state, game, actor, candidates, false)?;
+    let mut keys = random_target_gate(state, game, actor, candidates, false)?;
+    keys.retain(|key| state.actors.iter().any(|ally| ally.key == *key && ally.formation_mask != 0));
     Ok(Some(MoveCandidates { keys, launch_mask, override_launch }))
 }
 

@@ -273,7 +273,14 @@ pub(super) fn effect(g: &GameData, r: &Record, name: &str) -> Result<Effect> {
     });
     Ok(e)
 }
+#[cfg(test)]
 pub(super) fn spec(g: &GameData, d: &Document, turns: u8) -> Result<LifeSpec> {
+    spec_with_notes(g, d, turns, &mut Vec::new())
+}
+
+pub(super) fn spec_with_notes(
+    g: &GameData, d: &Document, turns: u8, notes: &mut Vec<String>,
+) -> Result<LifeSpec> {
     let mut spec = LifeSpec {
         turns,
         ..LifeSpec::default()
@@ -290,7 +297,7 @@ pub(super) fn spec(g: &GameData, d: &Document, turns: u8) -> Result<LifeSpec> {
         known(r, &["effects", "wave_effects"])?;
         if r.param("effects").is_some() {
             for id in ids(r, "effects")? {
-                spec.spawn.push(g.effect(&id)?);
+                spec.spawn.extend(g.referenced_effect("生成附效", &id, notes)?);
             }
         }
         if r.param("wave_effects").is_some() {
@@ -314,7 +321,8 @@ pub(super) fn spec(g: &GameData, d: &Document, turns: u8) -> Result<LifeSpec> {
             }
         }
     }
-    if let Some(r) = d.records_keyed("battle_modifier").next() {
+    let modifier = super::boss_parser::battle_modifier(d, g.overlay.steam_28385)?;
+    if let Some(r) = modifier.as_ref() {
         for (key, hero) in [
             ("living_other_enemy_buffs", false),
             ("living_hero_buff_instance_ids", true),
@@ -354,60 +362,20 @@ pub(super) fn spec(g: &GameData, d: &Document, turns: u8) -> Result<LifeSpec> {
     if let Some(r) = d.records_keyed("death_class").next()
         && text(r, "type").ok() != Some("corpse")
     {
-        known(
-            r,
-            &[
-                "monster_class_id",
-                "random_monster_class_ids",
-                "random_monster_class_chances",
-                "is_valid_on_crit",
-                "is_valid_on_bleed_dot",
-                "is_valid_on_blight_dot",
-                "is_valid_on_burn_dot",
-                "reset_scale_anim",
-                "on_change_sfx",
-                "can_die_from_damage",
-                "carry_over_hp_min_percent",
-                "change_class_effects",
-                "use_previous_monster_hp",
-                "clear_monster_brain_cooldowns",
-                "type",
-            ],
-        )?;
-        if r.param("type").is_some() && text(r, "type")? != "baron" {
-            return Err("unknown non-corpse death class type".into());
-        }
-        for key in [
-            "is_valid_on_bleed_dot",
-            "is_valid_on_blight_dot",
-            "is_valid_on_burn_dot",
-        ] {
-            if r.param(key).is_some() && !flag(r, key, false)? {
-                return Err("selective death-source replacement belongs to task 011".into());
+        if g.overlay.steam_28385
+            && r.param("can_die_from_damage").is_some()
+            && r.params.iter().all(|p| matches!(p.name.as_str(),
+                "can_die_from_damage" | "is_valid_on_crit" | "is_valid_on_bleed_dot"
+                | "is_valid_on_blight_dot" | "is_valid_on_burn_dot"))
+        {
+            // The actor can override ordinary HP death without registering
+            // a replacement class. Keep the gate in BossSpec, not death_change.
+            for param in &r.params {
+                flag(r, &param.name, false)?;
             }
+        } else {
+            read_death_change(r, &mut spec)?;
         }
-        for key in ["reset_scale_anim", "on_change_sfx"] {
-            if r.param(key).is_some() {
-                flag(r, key, false)?;
-            }
-        }
-        spec.death_change = Some(ChangeSpec {
-            choices: choice(
-                r,
-                if r.param("monster_class_id").is_some() {
-                    "monster_class_id"
-                } else {
-                    "random_monster_class_ids"
-                },
-                "random_monster_class_chances",
-                None,
-            )?,
-            reset_hp: !flag(r, "use_previous_monster_hp", false)?,
-            reset_buffs: true,
-            clear_initiative: true,
-            clear_cooldowns: flag(r, "clear_monster_brain_cooldowns", true)?,
-        });
-        spec.death_on_crit = flag(r, "is_valid_on_crit", true)?;
     }
     if spec.role == EntityRole::Corpse && spec.lifetime.is_none() {
         return Err("corpse entity requires original lifetime".into());
@@ -419,4 +387,62 @@ pub(super) fn spec(g: &GameData, d: &Document, turns: u8) -> Result<LifeSpec> {
         }
     }
     Ok(spec)
+}
+
+fn read_death_change(r: &Record, spec: &mut LifeSpec) -> Result<()> {
+    known(
+        r,
+        &[
+            "monster_class_id",
+            "random_monster_class_ids",
+            "random_monster_class_chances",
+            "is_valid_on_crit",
+            "is_valid_on_bleed_dot",
+            "is_valid_on_blight_dot",
+            "is_valid_on_burn_dot",
+            "reset_scale_anim",
+            "on_change_sfx",
+            "can_die_from_damage",
+            "carry_over_hp_min_percent",
+            "change_class_effects",
+            "use_previous_monster_hp",
+            "clear_monster_brain_cooldowns",
+            "type",
+        ],
+    )?;
+    if r.param("type").is_some() && text(r, "type")? != "baron" {
+        return Err("unknown non-corpse death class type".into());
+    }
+    for key in [
+        "is_valid_on_bleed_dot",
+        "is_valid_on_blight_dot",
+        "is_valid_on_burn_dot",
+    ] {
+        if r.param(key).is_some() && !flag(r, key, false)? {
+            return Err("selective death-source replacement belongs to task 011".into());
+        }
+    }
+    for key in ["reset_scale_anim", "on_change_sfx"] {
+        if r.param(key).is_some() {
+            flag(r, key, false)?;
+        }
+    }
+    spec.death_change = Some(ChangeSpec {
+        choices: choice(
+            r,
+            if r.param("monster_class_id").is_some() {
+                "monster_class_id"
+            } else {
+                "random_monster_class_ids"
+            },
+            "random_monster_class_chances",
+            None,
+        )?,
+        reset_hp: !flag(r, "use_previous_monster_hp", false)?,
+        reset_buffs: true,
+        clear_initiative: true,
+        clear_cooldowns: flag(r, "clear_monster_brain_cooldowns", true)?,
+    });
+    spec.death_on_crit = flag(r, "is_valid_on_crit", true)?;
+    Ok(())
 }

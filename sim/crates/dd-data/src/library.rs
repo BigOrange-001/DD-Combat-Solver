@@ -222,7 +222,11 @@ pub fn units(overlay: &Overlay, heroes: bool) -> Result<BTreeMap<String, Vec<Doc
     ) {
         let (_, id) = unit_path(&path, heroes)?;
         for bytes in overlay.read_versions(&path)? {
-            let d = parse_document(&bytes, &path)?;
+            let mut d = parse_document(&bytes, &path)?;
+            if overlay.steam_28385 && !heroes {
+                // A parameterless declaration installs no replacement target.
+                d.records.retain(|row| row.key != "death_class" || !row.params.is_empty());
+            }
             let variants = units.entry(id.to_owned()).or_default();
             if !variants.iter().any(|old| same_document(old, &d)) {
                 variants.push(d);

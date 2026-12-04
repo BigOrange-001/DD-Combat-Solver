@@ -854,6 +854,7 @@ fn execute(
                 }
             }
             let mut reliefs = reliefs.into_iter().peekable();
+            next.input_context.queued_critical_recoveries = Some(Vec::new());
             for index in 0..=deferred.len() {
                 while let Some((_, key, roll)) = reliefs.next_if(|relief| relief.0 == index) {
                     effects.push(crate::effects::self_stress_heal_without_skill(
@@ -875,6 +876,7 @@ fn execute(
             if reliefs.next().is_some() {
                 return Err("无法预测: immediate heal relief outside the effect FIFO".into());
             }
+            crate::death_door::settle_queued_critical_recoveries(&mut next, game)?;
             if refusal_effect || mode_skill.is_some() && next.steam_qualification.is_some()
                 && crate::resolve::has_pending_resolves(&next)
             {
@@ -972,6 +974,42 @@ fn execute(
             });
             let result = &results.last().unwrap().result;
             effect_rolls.push(EffectRoll::attack(*target, result));
+        }
+        if next.steam_qualification.is_some() {
+            for result in results.iter().filter(|result| result.result.hit) {
+                let Some(defender) = next.actors.iter().find(|unit| unit.key == result.target).cloned() else { continue; };
+                if defender.hero.is_some() || defender.class == "ancestor_pod_D" && next.input_context.boss_rules() {
+                    continue;
+                }
+                for effect in &defender.definition.mechanics.boss.reactions.hit_performer {
+                    let raw = game.effect_source(&effect.name)?;
+                    let scope = dd_data::combat::text(raw, "target")?;
+                    if !matches!(scope, "target" | "performer" | "global")
+                        && !crate::effect_dispatch::party_scope(scope)
+                        && !dd_data::combat::steam_adjacent_target(scope)
+                        && !dd_data::combat::steam_random_effect_target(scope)
+                    {
+                        return Err(format!("无法预测: defender hit reaction target {scope}"));
+                    }
+                    let roll = next.rng.draw("Rules", "defender hit reaction", dd_rng_exact::trace::Call::Uniform)?
+                        .parse::<f32>()?;
+                    let mut recipients = Vec::new();
+                    crate::effect_dispatch::for_each_recipient(&next, scope, defender.key, actor.key, |target| {
+                        recipients.push(target);
+                    });
+                    for target in recipients {
+                        let pending = crate::effects::Pending {
+                            resolved_chance: None, individual_roll: false, name: effect.name.clone(),
+                            performer: defender.key, target, roll, critical: false, critical_multiplier: None,
+                        };
+                        if effect.execution.queued {
+                            queued_hit_reactions.push(pending);
+                        } else {
+                            effects.push(crate::effects::apply_with_stream(&mut next, game, skill, &pending, "Rules")?);
+                        }
+                    }
+                }
+            }
         }
         let result_phase = crate::effect_dispatch::apply_hero_results(
             &mut next, game, skill, actor.key, &effect_rolls, does_damage,
@@ -1354,7 +1392,7 @@ fn execute(
                     if pending.name == "clear_corpses" {
                         effects.extend(crate::effects::clear_corpse_group(&mut next, game, skill, pending)?);
                     } else {
-                        effects.push(crate::effects::apply(&mut next,game,skill,pending)?);
+                        effects.extend(crate::effects::apply_hero_party_effect(&mut next, game, skill, pending)?);
                     }
                 }
             }
@@ -1467,6 +1505,7 @@ fn execute(
         };
         let mut reactive_equipment = crate::trinket_events::ReactiveEquipment::default();
         let mut hit_healing = Vec::new();
+        next.input_context.queued_critical_recoveries = Some(Vec::new());
         for deferred in deferred {
             let (origin, pending) = match deferred {
                 DeferredAttack::Counter(index, pending) => {
@@ -1489,7 +1528,7 @@ fn execute(
             {
                 deferred_healing.push((origin, pending));
             } else {
-                effects.push(crate::effects::apply(&mut next, game, &origin, &pending)?);
+                effects.extend(crate::effects::apply_hero_party_effect(&mut next, game, &origin, &pending)?);
             }
         }
         if results.iter().any(|r| r.result.critical) {
@@ -1498,6 +1537,7 @@ fn execute(
         for (origin, pending) in deferred_healing {
             effects.push(crate::effects::apply(&mut next, game, &origin, &pending)?);
         }
+        crate::death_door::settle_queued_critical_recoveries(&mut next, game)?;
         if let Some((performer, target)) = ally_comment {
             let roll = next.rng.draw("Battle", "BarkStress cached reaction effect", dd_rng_exact::trace::Call::Uniform)?
                 .parse::<f32>()?;
@@ -1576,10 +1616,18 @@ fn execute(
                 return Ok(());
             }
         }
-        let victory_deaths = if result_kills.is_empty() {
+        let mut settled_deaths = next.input_context.settled_result_deaths
+            .difference(&state.input_context.settled_result_deaths).peekable();
+        let victory_deaths = if result_kills.is_empty() && settled_deaths.peek().is_none() {
             Cow::Borrowed(dead.as_slice())
         } else {
-            Cow::Owned(result_kills.iter().chain(&dead).copied().collect::<Vec<_>>())
+            let mut kills = result_kills;
+            for key in settled_deaths.chain(&dead) {
+                if !kills.contains(key) {
+                    kills.push(*key);
+                }
+            }
+            Cow::Owned(kills)
         };
         if crate::victory::try_finish(&mut next, game, &victory_deaths)? {
             complete_decision = true;

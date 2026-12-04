@@ -36,10 +36,8 @@ pub fn monster(game: &GameData, class: &str) -> Result<Arc<dd_data::combat::Blue
             .map(|id| (id.clone(), game.monster(id).map(Arc::new)))
             .collect::<BTreeMap<_, _>>())
     })?;
-    table
-        .get(class)
-        .ok_or_else(|| format!("missing monster {class}"))?
-        .clone()
+    table.get(class)
+        .ok_or_else(|| format!("missing monster {class}"))?.clone()
 }
 pub fn monster_modes(
     game: &GameData,

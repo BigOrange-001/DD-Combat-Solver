@@ -80,9 +80,9 @@ pub(crate) fn store_enemies_at_current_ranks(
 
 fn store_enemy_rows(state: &mut BattleState, mut enemies: Vec<(Actor, Node)>, rerank: bool) -> Result<(), String> {
     if enemies.iter().map(|(a, _)| usize::from(a.definition.size)).sum::<usize>() > 4
-        || enemies.iter().any(|(a, _)| a.definition.size == 0
-            || !state.input_context.stop_at_settlement && state.steam_qualification.is_none()
-                && a.definition.size != 1)
+        || state.steam_qualification.is_none()
+            && enemies.iter().any(|(a, _)| a.definition.size == 0
+                || !state.input_context.stop_at_settlement && a.definition.size != 1)
     {
         return Err("无法预测: ordinary summon party width/layout".into());
     }
@@ -232,6 +232,7 @@ pub(crate) fn corpse_bonus_summon(
 pub(crate) fn skill_summon(
     state: &mut BattleState, game: &GameData, skill: &dd_data::combat::Skill,
     pending: &crate::effects::Pending,
+    spawn_effects: &mut Vec<crate::effects::Pending>,
 ) -> Result<crate::effects::Applied, String> {
     let effect = game.effect_source(&pending.name)?;
     let allowed = ["name", "target", "chance", "summon_count", "summon_can_spawn_loot",
@@ -254,15 +255,18 @@ pub(crate) fn skill_summon(
             .and_then(|_| actor.class.strip_prefix("collector_").map(str::to_owned)));
     let ectoplasm = state.actors.iter().find(|actor| actor.key == pending.performer)
         .is_some_and(|actor| ectoplasm_summon(state, actor, skill));
-    let general_summon = state.input_context.boss_rules()
+    let steam_hero = state.steam_qualification.is_some()
+        && pending.performer.side == Side::Heroes;
+    let general_summon = steam_hero || state.input_context.boss_rules()
         && (effect.param("summon_limits").is_some()
             || (summon_count > 1 && effect.param("summon_ranks").is_none())
             || effect.param("summon_ranks").is_some_and(|rank| rank.values.iter().any(|value| value.text.len() > 1)));
-    if pending.performer != pending.target || pending.target.side != Side::Monsters
+    if pending.performer != pending.target || (!steam_hero && pending.target.side != Side::Monsters)
         || text("target")? != "performer" || !(1..=4).contains(&summon_count)
         || (summon_count != 1 && !repeated_front && !tentacle_wave && !general_summon && !cocoon_refill)
         || effect.params.iter().any(|param| !allowed.contains(&param.name.as_str())
             && !((collector.is_some() || general_summon) && param.name == "summon_limits")
+            && !(steam_hero && param.name == "queue")
             && !(cocoon_refill && ["set_monster_class_reset_scale", "queue"].contains(&param.name.as_str())))
     {
         return Err("无法预测: special skill summon flags or initiative".into());
@@ -290,7 +294,7 @@ pub(crate) fn skill_summon(
             }
         }
     } else if accepted && general_summon && !tentacle_wave {
-        summon_many(state, game, pending.performer, effect, summon_count)?;
+        summon_many(state, game, pending.performer, effect, summon_count, spawn_effects)?;
     } else if accepted && tentacle_wave {
         let classes = &effect.param("summon_monsters").ok_or("summon class table absent")?.values;
         let [class] = classes.as_slice() else {
@@ -539,6 +543,7 @@ fn skill_spawn(
 pub(crate) fn summon_many(
     state: &mut BattleState, game: &GameData, performer: ActorKey,
     raw: &dd_data::darkest::Record, count: usize,
+    spawn_effects: &mut Vec<crate::effects::Pending>,
 ) -> Result<(), String> {
     let column = |name| raw.param(name).map(|param| param.values.as_slice());
     let classes = column("summon_monsters").ok_or("summon class table missing")?;
@@ -579,7 +584,12 @@ pub(crate) fn summon_many(
             for (at, (actor, _)) in actors.iter().enumerate() {
                 let accepts_rank = explicit.is_none_or(|ranks| ranks.bytes()
                     .any(|rank| usize::from(rank.saturating_sub(b'0')) == offset + 1));
-                if accepts_rank && actor.class.starts_with("corpse_") && size <= usize::from(actor.definition.size) {
+                let replaceable = actor.is_corpse()
+                    || state.steam_qualification.is_some()
+                        && actor.hero.is_none() && actor.definition.mechanics.lifecycle.can_be_summon_rank;
+                if accepts_rank && size > 0 && replaceable
+                    && width - usize::from(actor.definition.size) + size <= 4
+                {
                     insertion = if explicit.is_some() { at } else { 0 };
                     replace = true;
                     available = true;
@@ -637,6 +647,11 @@ pub(crate) fn summon_many(
                     rank += usize::from(actors.get(insertion).ok_or("ranked summon has no legal compacted rank")?.0.definition.size);
                     insertion += 1;
                 }
+            } else if state.steam_qualification.is_some() {
+                let index = actors.iter().position(|(actor, _)| {
+                    actor.is_corpse() || actor.hero.is_none() && actor.definition.mechanics.lifecycle.can_be_summon_rank
+                }).ok_or("summon replacement candidate disappeared")?;
+                remove_summon_body(state, &mut actors, index);
             } else {
                 remove_one_summon_rank(state, game, &mut actors, false)?;
             }
@@ -649,10 +664,23 @@ pub(crate) fn summon_many(
             (true, 1) => Some(roll_summon_initiative(state, game)?),
             (true, _) => return Err("无法预测: summoned class with multiple initiatives".into()),
         };
-        let spawned = skill_spawn(state, game, performer, class, loot)?;
+        let mut spawned = skill_spawn(state, game, performer, class, loot)?;
         let key = spawned.0.key;
+        let deferred_ranks = state.steam_qualification.is_some() && performer.side == Side::Heroes;
+        if deferred_ranks {
+            let prefix: usize = actors[..insertion].iter().map(|(actor, _)| usize::from(actor.definition.size)).sum();
+            spawned.0.formation_mask = ((1 << spawned.0.definition.size) - 1) << prefix;
+        }
         actors.insert(insertion, spawned);
-        store_enemies(state, actors)?;
+        if deferred_ranks {
+            store_enemies_at_current_ranks(state, actors)?;
+            state.input_context.replacement_ranks_dirty = true;
+        } else {
+            store_enemies(state, actors)?;
+        }
+        if state.steam_qualification.is_some() {
+            crate::monster_spawn::plan_spawn_effects(state, game, key, spawn_effects)?;
+        }
         if let Some(roll) = initiative {
             add_summon_initiative_for(state, game, key, roll)?;
         } else if roll_requested && state.steam_qualification.is_some() {

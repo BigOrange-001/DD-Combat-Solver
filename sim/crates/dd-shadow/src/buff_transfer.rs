@@ -82,10 +82,9 @@ pub(crate) fn apply_effect(
             })?;
         }
         if raw.param("steal_buff_source_type").is_some() {
-            let source = match text(raw, "steal_buff_source_type")? {
-                "bsrc_skill" => 1,
-                other => return Err(format!("无法预测: native stolen Buff source {other}")),
-            };
+            let source = crate::steam_buff_registry::index(
+                crate::steam_buff_registry::SOURCES, text(raw, "steal_buff_source_type")?,
+            )?;
             transfer(state, game, target, performer, |row| {
                 Ok(row.at("source")?.value()? == &Value::Uint32(source))
             })?;
@@ -106,7 +105,16 @@ fn transfer(
     let mut selected = Vec::new();
     for row in group.children()? {
         if matches(row)? {
-            selected.push(row.clone());
+            selected.push((row.clone(), false));
+        }
+    }
+    if state.input_context.steam_recovery_rows_observed
+        && let Some(rows) = state.live_runtime_buffs.get(&donor.key)
+    {
+        for row in rows {
+            if matches!(row.at("source")?.value()?, Value::Uint32(18 | 19)) && matches(row)? {
+                selected.push((row.clone(), true));
+            }
         }
     }
     if selected.is_empty() {
@@ -119,9 +127,21 @@ fn transfer(
     // through the recipient's virtual append, then runs source removal.
     // This carries the native duration, source data and origin unchanged,
     // while the new owner allocates its next Buff GUID.
-    for row in selected {
+    selected.sort_by_key(|(row, _)| row.name.parse::<u32>().unwrap_or(u32::MAX));
+    for (mut row, runtime) in selected {
         let affects_party = row.at("target")?.value()? == &Value::Uint32(1);
-        buffs::append_rows(state, recipient, vec![row])?;
+        if runtime {
+            let counter = format!("{}/buff_group_next_guid", recipient.actor_path);
+            let Value::Uint32(guid) = *state.properties.value(&recipient.document, &counter)? else {
+                return Err("invalid recovery Buff allocator".into());
+            };
+            row.name = guid.to_string();
+            state.properties.set(&recipient.document, &counter,
+                Value::Uint32(guid.checked_add(1).ok_or("recovery Buff GUID overflow")?))?;
+            state.live_runtime_buffs.entry(recipient.key).or_default().push(row);
+        } else {
+            buffs::append_rows(state, recipient, vec![row])?;
+        }
         buffs::refresh_after_status_change(state, game, recipient, affects_party)?;
     }
     buffs::remove_status(state, game, donor, matches)?;

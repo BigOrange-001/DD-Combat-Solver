@@ -85,8 +85,7 @@ pub(crate) fn apply_hero_results(
                 let result = crate::effects::apply(state, game, skill, &pending)?;
                 if let Some(victim) = victim.filter(|_| result.accepted) {
                     if victim.hero.is_none() {
-                        crate::lifecycle::clear_monster_effect_kills(state, game, &[target])?;
-                        crate::monster_life::remove_result_linked_deaths(state)?;
+                        clear_hero_effect_kill(state, game, &victim)?;
                         if !state.actors.iter().any(|actor| actor.key == target) {
                             crate::lifecycle::killing_blow_against(state, game, skill, source, &victim)?;
                         }
@@ -95,7 +94,6 @@ pub(crate) fn apply_hero_results(
                         {
                             return Err("无法预测: scripted result kill and direct damage on a retained corpse".into());
                         }
-                        state.input_context.settled_result_deaths.insert(target);
                     } else {
                         crate::lifecycle::killing_blow_relief(state, game, skill, source)?;
                     }
@@ -108,13 +106,22 @@ pub(crate) fn apply_hero_results(
     Ok(staged)
 }
 
+pub(crate) fn clear_hero_effect_kill(
+    state: &mut BattleState, game: &GameData, victim: &crate::battle_state::Actor,
+) -> Result<(), String> {
+    crate::lifecycle::clear_monster_effect_kills(state, game, &[victim.key])?;
+    crate::monster_life::remove_result_linked_deaths(state)?;
+    state.input_context.settled_result_deaths.insert(victim.key);
+    Ok(())
+}
+
 pub(crate) fn result_target_removed(state: &BattleState, target: ActorKey) -> bool {
     (state.input_context.settled_result_deaths.contains(&target)
         || !state.input_context.settled_result_deaths.is_empty() && state.input_context.linked_deaths.contains(&target))
         && !state.actors.iter().any(|actor| actor.key == target)
 }
 
-fn for_each_recipient(
+pub(crate) fn for_each_recipient(
     state: &BattleState, scope: &str, performer: ActorKey, target: ActorKey, visit: impl FnMut(ActorKey),
 ) {
     let mut visit = visit;
@@ -136,6 +143,17 @@ fn for_each_recipient(
         "performer_adjacent_random" | "target_hero_random" | "target_enemy_random" => visit(performer),
         _ => unreachable!(),
     }
+}
+
+pub(crate) fn skill_reenumerates_party(state: &BattleState, game: &GameData, skill: &Skill, performer: ActorKey) -> bool {
+    state.steam_qualification.is_some() && performer.side == Side::Heroes && !skill.target.friendly
+        && skill.effects.iter().any(|effect| {
+            game.effect_source(&effect.name).is_ok_and(|raw| raw.param("summon_monsters").is_some())
+        })
+}
+
+pub(crate) fn party_scope(scope: &str) -> bool {
+    matches!(scope, "performer_group" | "performer_group_other" | "target_group" | "target_enemy_group")
 }
 
 fn adjacent_targets(
@@ -184,7 +202,12 @@ pub(crate) fn random_target(
         }
     };
     if candidates.is_empty() { return Ok(None); }
-    let roll = state.rng.draw("Rules", "random effect recipient", Call::IntN(candidates.len() as u32))?;
+    let draw = if matches!(scope, "target_hero_random" | "target_enemy_random") {
+        Call::IntRange(0, candidates.len() as i32 - 1)
+    } else {
+        Call::IntN(candidates.len() as u32)
+    };
+    let roll = state.rng.draw("Rules", "random effect recipient", draw)?;
     let index = roll.parse::<u32>()? as usize;
     candidates.get(index).copied().map(Some).ok_or_else(|| "Random effect index outside target party".into())
 }
@@ -245,7 +268,7 @@ pub(crate) fn ordinary(
         let raw = game.effect_source(&effect.name)?;
         let individual = raw.param("individual_target_actor_rolls").is_some() && flag(raw, "individual_target_actor_rolls")?;
         let mut index = 0;
-        for_each_recipient(state, scope, performer, roll.target, |target| {
+        let mut append = |target| {
             let individual_roll = individual && index > 0;
             index += 1;
             if result_target_removed(state, target) {
@@ -256,7 +279,12 @@ pub(crate) fn ordinary(
                 name: effect.name.clone(), performer, target, roll: roll.roll,
                 critical: roll.critical, critical_multiplier: roll.critical_multiplier,
             });
-        });
+        };
+        if party_scope(scope) && skill_reenumerates_party(state, game, skill, performer) {
+            append(roll.target);
+        } else {
+            for_each_recipient(state, scope, performer, roll.target, append);
+        }
     }
     Ok(Some(result))
 }
