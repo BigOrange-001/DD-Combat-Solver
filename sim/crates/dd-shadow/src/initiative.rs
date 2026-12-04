@@ -457,8 +457,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
                 && actor.key.side == Side::Monsters && actor.hero.is_some()
                 && matches!(duration, Value::Uint32(1 | 2))
                 && matches!(control, Value::Uint32(guid) if *guid != 0 && state.actors.iter().any(|source|
-                    source.hero.is_none() && source.key.side == Side::Monsters && source.key.guid == *guid
-                    && source.definition.mechanics.boss.controller_stress.is_some()));
+                    source.hero.is_none() && source.key.side == Side::Monsters && source.key.guid == *guid));
             if !supported {
                 return Err("无法预测: controlled actor round hook".into());
             }
@@ -699,9 +698,9 @@ fn roll_queue(
         let mut raw = match next.queue.iter().find(|q| q.actor == Some(actor.key)) {
             Some(previous) => previous.raw.clone(),
             None if opening_rolls.is_some() => vec![0; 24],
-            // These summons first join initiative on the following round.
-            None if next.steam_qualification.is_some()
-                && actor.definition.mechanics.family == "shambler_tentacle"
+            // Steam constructs a new slot for living Monsters whose old
+            // slots were cleared by a class change, as it does for summons.
+            None if steam && actor.hero.is_none()
                 || crate::reinforcements::collector_head(next, actor)
                 || crate::reinforcements::steam_ectoplasm(next, actor) || boss => vec![0; 24],
             None => return Err("无法预测: initiative actor absent from imported queue".into()),

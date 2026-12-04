@@ -188,10 +188,16 @@ pub(super) fn parse(g: &GameData, r: &Record, name: &str) -> Result<Effect> {
             result.conditions.push(c);
         }
     }
-    if r.param("dot_irresistible").is_some()
-        && (r.param("dotBurn").is_none() || !flag(r, "dot_irresistible", false)?)
-    {
-        return Err("only explicitly irresistible Burn is supported".into());
+    if r.param("dot_irresistible").is_some() {
+        let supported = if r.param("dotBurn").is_some() {
+            flag(r, "dot_irresistible", false)?
+        } else {
+            g.overlay.steam_28385
+                && (r.param("dotBleed").is_some() || r.param("dotPoison").is_some())
+        };
+        if !supported {
+            return Err("unsupported irresistible DOT context".into());
+        }
     }
     if enemy_group {
         result.target = EffectTarget::Enemies;

@@ -558,7 +558,7 @@ fn count_gate(state: &BattleState, game: &GameData, d: &Desire, performing: u32)
                 && !crate::guarding::is_guarding(state, actor.key)? {
                 unguarded += 1;
             }
-            if actor.hero.is_some() && state.input_context.boss_rules() {
+            if actor.hero.is_some() && (state.input_context.boss_rules() || state.steam_qualification.is_some()) {
                 monster_size += actor.formation_mask.count_ones();
                 continue;
             }
@@ -737,7 +737,7 @@ fn ally_gate(state: &BattleState, game: &GameData, performer: &Actor, d: &Desire
     let needs_count=d.data.predicates.keys().any(|k|matches!(k.as_str(),"monsters_min"|"monsters_max"));
     let mut count=0u32;
     for other in state.actors.iter().filter(|a|a.key.side==Side::Monsters
-        && !(state.input_context.boss_rules() && a.hero.is_some())) {
+        && !(a.hero.is_some() && (state.input_context.boss_rules() || state.steam_qualification.is_some()))) {
         if needs_count {
             // e02844 gates both count and size with Class+fb2. The count
             // itself increments once; it is not formation-mask popcount.

@@ -125,11 +125,11 @@ pub(crate) fn unattributed_kill(state: &BattleState, target: &Actor) -> Result<b
     let value = |field| state.properties.value(&target.document, &format!("{}/{field}", target.actor_path));
     let kind = value("damage_type")?;
     let source = value("damage_source_type")?;
-    // The phase 36 reflection and 60a717 Burn callbacks pass no actor
-    // or data to the damage writer, so neither credits a Hero kill.
+    // Reflection, Burn and flat effect damage can write no actor identity.
     Ok(value("damage_source_data")? == &Value::Uint32(0)
         && matches!((kind, source),
-            (Value::Uint32(16), Value::Uint32(12)) | (Value::Uint32(19), Value::Uint32(0))))
+            (Value::Uint32(16), Value::Uint32(12)) | (Value::Uint32(19), Value::Uint32(0))
+                | (Value::Uint32(14), Value::Uint32(10))))
 }
 
 pub(crate) fn has_fallen_heroes(state: &BattleState) -> Result<bool, String> {
@@ -321,6 +321,11 @@ pub(crate) fn credit_monster_deaths(
     let mut properties = state.properties.clone();
     let mut equipment = Vec::new();
     for key in dead.iter().filter(|key| !no_credit.contains(key)) {
+        if state.input_context.settled_result_deaths.contains(key) {
+            // The scripted death and any corpse conversion already ran at
+            // Result time. The terminal scan must not credit the corpse.
+            continue;
+        }
         let victim = state.actors.iter().find(|actor| actor.key == *key)
             .ok_or("original death credit victim absent")?.clone();
         if unattributed_kill(state, &victim)? {
@@ -394,10 +399,16 @@ pub fn killing_blow(
         .find(|a| a.key == target)
         .cloned()
         .ok_or("native dead target absent")?;
-    if target.side != Side::Monsters || performer.side != Side::Heroes {
+    killing_blow_against(state, game, skill, performer, &victim)
+}
+
+pub(crate) fn killing_blow_against(
+    state: &mut BattleState, game: &GameData, skill: &Skill, performer: ActorKey, victim: &Actor,
+) -> Result<(), String> {
+    if victim.key.side != Side::Monsters || performer.side != Side::Heroes {
         return Err("无法预测: nonordinary killing-blow source/target".into());
     }
-    if crate::captor011::steam_death_release_captor(state, &victim) {
+    if crate::captor011::steam_death_release_captor(state, victim) {
         // Breaking an occupied captor releases its prisoner and switches
         // class before the ordinary killing-blow relief gate.
         return Ok(());
@@ -424,6 +435,12 @@ pub fn killing_blow(
     if !enabled {
         return Ok(());
     }
+    killing_blow_relief(state, game, skill, performer)
+}
+
+pub(crate) fn killing_blow_relief(
+    state: &mut BattleState, game: &GameData, skill: &Skill, performer: ActorKey,
+) -> Result<(), String> {
     let rules = game.overlay.json("shared/rules.json")?;
     let number = |key: &str| -> Result<f32, String> {
         let n = rules
@@ -798,6 +815,8 @@ fn clear_after_damage_with_credit_policy(
         // cleared corpse leaves the physical list. Its old mask is retained.
         let mut omitted = BTreeSet::new();
         if state.steam_qualification.is_some() {
+            omitted.extend(dead.iter().copied()
+                .filter(|key| state.input_context.compacted_attack_deaths.contains(key)));
             for actor in enemies.iter().filter(|actor| actor.is_corpse()
                 && dead.contains(&actor.key) && no_credit.contains(&actor.key))
             {

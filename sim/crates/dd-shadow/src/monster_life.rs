@@ -632,12 +632,41 @@ pub(crate) fn begin_damage_death(
     Ok(effect)
 }
 
-pub(crate) fn dispatch_monster_death(
-    state: &mut BattleState, game: &dd_data::combat::GameData, victim: &Actor,
-) -> Result<(), String> {
-    if !state.input_context.steam_boss_rules {
+pub(crate) fn append_effect_deaths(state: &mut BattleState, dead: &mut Vec<ActorKey>) -> Result<(), String> {
+    for key in std::mem::take(&mut state.input_context.monster_effect_deaths) {
+        let Some(actor) = state.actors.iter().find(|actor| actor.key == key) else { continue; };
+        if !actor.is_corpse() && !dead.contains(&key) && is_dead_for_death_reaction(state, actor)? {
+            dead.push(key);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_result_linked_deaths(state: &mut BattleState) -> Result<(), String> {
+    if state.input_context.linked_deaths.is_empty() {
         return Ok(());
     }
+    let mut rows = crate::reinforcements::enemy_rows(state)?;
+    let mut removed = false;
+    for index in (0..rows.len()).rev() {
+        let actor = &rows[index].0;
+        if !state.input_context.linked_deaths.contains(&actor.key) {
+            continue;
+        }
+        if actor.hero.is_some() || crate::captor011::releases_attached_on_death(actor) {
+            return Err("无法预测: result death with a controlled or captive-linked actor".into());
+        }
+        crate::reinforcements::remove_summon_body(state, &mut rows, index);
+        removed = true;
+    }
+    if removed {
+        crate::reinforcements::store_enemies(state, rows)?;
+        crate::initiative::save_queue_side(state, Side::Monsters)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn mark_linked_deaths(state: &mut BattleState, victim: &Actor) {
     let family = crate::monster_ai::base_class_hash(state, victim);
     let linked = state.actors.iter().filter(|actor| {
         actor.key.side == Side::Monsters && actor.hero.is_none() && actor.key != victim.key
@@ -653,6 +682,15 @@ pub(crate) fn dispatch_monster_death(
         }
     }
     state.input_context.linked_deaths.extend(linked.map(|actor| actor.key));
+}
+
+pub(crate) fn dispatch_monster_death(
+    state: &mut BattleState, game: &dd_data::combat::GameData, victim: &Actor,
+) -> Result<(), String> {
+    if !state.input_context.steam_boss_rules {
+        return Ok(());
+    }
+    mark_linked_deaths(state, victim);
     crate::farm_wave::record_death(state, victim)?;
     // A dying captor releases an attached prisoner during the Monster
     // death event. The release callback consumes its Rules draw here,

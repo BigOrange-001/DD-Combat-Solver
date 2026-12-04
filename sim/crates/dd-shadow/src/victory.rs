@@ -35,7 +35,7 @@ pub fn all_enemies_dead(state: &BattleState) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    Ok(seen)
+    Ok(seen || !state.input_context.settled_result_deaths.is_empty())
 }
 
 fn defeated_master(state: &BattleState, actor: &crate::battle_state::Actor) -> Result<bool, String> {

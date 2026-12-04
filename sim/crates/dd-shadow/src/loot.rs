@@ -441,7 +441,10 @@ fn death_codes(
     let mut codes = vec![];
     let mut deferred = Vec::new();
     let keys = if state.steam_qualification.is_some() && state.route_loot.is_some() {
-        if dead.iter().any(|key| !state.actors.iter().any(|actor| actor.key == *key)) {
+        if dead.iter().any(|key| !state.actors.iter().any(|actor| actor.key == *key)
+            && !(state.input_context.settled_result_deaths.contains(key)
+                && state.input_context.loot_death_started.contains(key)))
+        {
             return Err("loot victim absent".into());
         }
         // 5a7689–5a7a36 scans the remaining enemy array in reverse.

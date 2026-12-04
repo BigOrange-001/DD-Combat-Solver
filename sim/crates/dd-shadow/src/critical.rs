@@ -654,12 +654,11 @@ pub fn class_effects_for_actor(
     Ok(applied)
 }
 
-///5a6b70 checks the main Hero result's critical flag and samples Rules once
-///even when the subsequent bark is not displayed. The callback is absent
-///from an incoming Monster turn with a critical Riposte.
+/// The main Hero result samples the critical bark gate once, including when
+/// the Hero acts for the opposing party. A standalone Riposte does not enter it.
 pub(crate) fn hero_critical_feedback(state: &mut BattleState) -> Result<(), String> {
     state
         .rng
-        .draw("Rules", "Hero critical bark gate (5a6bcc)", Call::Uniform)?;
+        .draw("Rules", "Hero critical bark gate", Call::Uniform)?;
     Ok(())
 }

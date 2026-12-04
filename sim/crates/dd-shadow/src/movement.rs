@@ -27,11 +27,14 @@ pub(crate) fn queue_forced_move(state: &mut BattleState, actor: &Actor, desired:
 /// 5c3104 drains the effect queue before 5c312a / 5c3179 commit the two
 /// parties. Pending ranks are per actor and a later successful effect wins.
 pub(crate) fn settle_forced_moves(state: &mut BattleState, game: &GameData) -> Result<(), String> {
-    let Some(mut requests) = state.input_context.forced_move_targets.take() else {
-        return Ok(());
-    };
-    for side in [Side::Heroes, Side::Monsters] {
-        settle_party_requests(state, game, side, &mut requests)?;
+    if let Some(mut requests) = state.input_context.forced_move_targets.take() {
+        for side in [Side::Heroes, Side::Monsters] {
+            settle_party_requests(state, game, side, &mut requests)?;
+        }
+    }
+    if std::mem::take(&mut state.input_context.replacement_ranks_dirty) {
+        let rows = crate::reinforcements::enemy_rows(state)?;
+        crate::reinforcements::store_enemies(state, rows)?;
     }
     Ok(())
 }
@@ -534,6 +537,27 @@ pub(crate) fn monster_to_rank(state: &mut BattleState, game: &GameData, current:
     store_monster_order(state, enemies, &native, &[], None)
 }
 
+pub(crate) fn compact_attack_deaths(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+    let enemies: Vec<_> = state.actors.iter().filter(|actor| actor.key.side == Side::Monsters)
+        .cloned().collect();
+    let mut omitted = BTreeSet::new();
+    for actor in &enemies {
+        if actor.hero.is_none() && state.input_context.monster_damage_written.contains_key(&actor.key)
+            && state.hp(actor.key)? <= 0.0
+            && !crate::monster_life::pending_death_counts_for_rerank(state, game, actor)?
+        {
+            omitted.insert(actor.key);
+        }
+    }
+    if !omitted.is_empty() {
+        // TargetData still addresses the original bodies. Only their formation
+        // changes before the next per-target effects, not the physical list.
+        store_monster_order(state, enemies, &omitted, &[], None)?;
+        state.input_context.compacted_attack_deaths.extend(omitted);
+    }
+    Ok(())
+}
+
 fn validate_monster_movement(
     state: &BattleState, game: &GameData, enemies: &[&Actor], movers: &[ActorKey],
 ) -> Result<BTreeSet<ActorKey>, String> {
@@ -678,8 +702,10 @@ fn store_monster_order(
     properties.replace_subtree("battle-heroes", path, group)?;
     let mut rank = 0;
     for (i, actor) in enemies.iter_mut().enumerate() {
-        actor.path = format!("{path}/{i}/data");
-        actor.actor_path = format!("{}/actor", actor.path);
+        if actor.hero.is_none() {
+            actor.path = format!("{path}/{i}/data");
+            actor.actor_path = format!("{}/actor", actor.path);
+        }
         // acb760's physical ordering does not query liveness. acc9c0 then
         // calls SetRanks/clears rank history only for counting actors. A
         // noncounted pending death keeps its old mask and consumes no width.

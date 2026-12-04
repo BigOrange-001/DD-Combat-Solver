@@ -68,7 +68,17 @@ pub fn allocate_monster_guid(state: &mut BattleState) -> Result<GuidAllocation, 
     })
 }
 
-pub(crate) fn store_enemies(state: &mut BattleState, mut enemies: Vec<(Actor, Node)>) -> Result<(), String> {
+pub(crate) fn store_enemies(state: &mut BattleState, enemies: Vec<(Actor, Node)>) -> Result<(), String> {
+    store_enemy_rows(state, enemies, true)
+}
+
+pub(crate) fn store_enemies_at_current_ranks(
+    state: &mut BattleState, enemies: Vec<(Actor, Node)>,
+) -> Result<(), String> {
+    store_enemy_rows(state, enemies, false)
+}
+
+fn store_enemy_rows(state: &mut BattleState, mut enemies: Vec<(Actor, Node)>, rerank: bool) -> Result<(), String> {
     if enemies.iter().map(|(a, _)| usize::from(a.definition.size)).sum::<usize>() > 4
         || enemies.iter().any(|(a, _)| a.definition.size == 0
             || !state.input_context.stop_at_settlement && state.steam_qualification.is_none()
@@ -84,13 +94,15 @@ pub(crate) fn store_enemies(state: &mut BattleState, mut enemies: Vec<(Actor, No
         row.name = index.to_string();
         let rank = ((1 << actor.definition.size) - 1) << preceding;
         preceding += actor.definition.size;
-        if actor.formation_mask != rank && actor.hero.is_none() {
+        if rerank && actor.formation_mask != rank && actor.hero.is_none() {
             for field in ["rounds_in_ranks", "check_round_ranks"] {
                 row.at_mut(&format!("data/actor/{field}"))?
                     .set(Value::Uint32(0))?;
             }
         }
-        actor.formation_mask = rank;
+        if rerank {
+            actor.formation_mask = rank;
+        }
         if actor.hero.is_none() {
             if state.steam_qualification.is_some()
                 && state.actors.iter().any(|before| before.key == actor.key && before.class != actor.class)
@@ -121,7 +133,10 @@ pub(crate) fn store_enemies(state: &mut BattleState, mut enemies: Vec<(Actor, No
     {
         state.input_context.active_monster_skill = None;
     }
-    crate::movement::after_rerank(state, &before, Side::Monsters)
+    if rerank {
+        crate::movement::after_rerank(state, &before, Side::Monsters)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn steam_spawn_row(state: &mut BattleState, game: &GameData, class: &str) -> Result<(Actor, Node), String> {

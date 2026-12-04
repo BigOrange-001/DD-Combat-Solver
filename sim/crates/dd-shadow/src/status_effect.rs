@@ -93,6 +93,7 @@ pub(crate) fn apply_record(
             .params
             .iter()
             .any(|v| !allowed.contains(&v.name.as_str()) &&
+                !(steam_target && raw.param("tag").is_some() && v.name == "apply_with_result") &&
                 !(compound_tag && ["combat_stat_buff", "defense_rating_add", "protection_rating_add"].contains(&v.name.as_str())))
         || [
             raw.param("tag").is_some(),
