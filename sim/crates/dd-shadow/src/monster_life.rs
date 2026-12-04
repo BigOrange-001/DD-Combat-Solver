@@ -288,6 +288,9 @@ pub(crate) fn corpse_class(state:&mut BattleState,key:ActorKey)->Result<(),Strin
         //5dfeb0 installs the ordinary inert corpse definition: no next
         //death class. Last damage/critical and Actor's block byte survive.
         row.hash=0;row.enabled=false;
+        if let Some(flags) = &mut row.flags {
+            flags.override_is_dead = false;
+        }
     }
     Ok(())
 }

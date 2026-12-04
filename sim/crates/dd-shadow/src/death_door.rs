@@ -295,7 +295,7 @@ fn flagellant_entry_heal(state: &mut BattleState, game: &GameData, source: &Acto
             crate::effects::self_stress_heal_without_skill(state, game, target.key, "crit_heal_stress_heal", roll)?;
         }
         if target.hero.is_some() && heal.recovery_unavailable {
-            recover_with_stream(state, game, target, "Rules")?;
+            recover_with_stream(state, game, target, "Rules", false)?;
         }
         crate::hp_reaction011::cleanup_actor(state, game, target)?;
     }
@@ -883,10 +883,27 @@ fn roll_survival(
 }
 
 pub fn recover(state: &mut BattleState, game: &GameData, target: &Actor) -> Result<(), String> {
-    recover_with_stream(state, game, target, "Battle")
+    recover_with_stream(state, game, target, "Battle", false)
 }
 
-fn recover_with_stream(state: &mut BattleState, game: &GameData, target: &Actor, stream: &str) -> Result<(), String> {
+pub(crate) fn recover_from_queued_critical_heal(
+    state: &mut BattleState, game: &GameData, target: &Actor,
+) -> Result<(), String> {
+    recover_with_stream(state, game, target, "Battle", true)
+}
+
+pub(crate) fn settle_queued_critical_recoveries(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+    for (key, heart) in state.input_context.queued_critical_recoveries.take().unwrap_or_default() {
+        if let Some(target) = state.actors.iter().find(|actor| actor.key == key).cloned() {
+            attach_recovery_buffs(state, game, &target, heart)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_with_stream(
+    state: &mut BattleState, game: &GameData, target: &Actor, stream: &str, queued_critical: bool,
+) -> Result<(), String> {
     if (target.key.side != Side::Heroes && !(steam_route(state) && target.hero.is_some()))
         || target.hero_skill_rank_override != Some(0)
         || crate::lifecycle::hero_is_dead(state, target)?
@@ -910,6 +927,27 @@ fn recover_with_stream(state: &mut BattleState, game: &GameData, target: &Actor,
         );
     }
     crate::lifecycle::hero_deathblows_survived(state, target.key)?;
+    state.properties.set(
+        &target.document,
+        &format!("{}/dd_test_survived", target.path),
+        Value::Uint32(0),
+    )?;
+    if queued_critical && state.input_context.steam_recovery_rows_observed
+        && let Some(recoveries) = state.input_context.queued_critical_recoveries.as_mut()
+    {
+        recoveries.push((target.key, heart));
+    } else {
+        attach_recovery_buffs(state, game, target, heart)?;
+    }
+    // The recovery bark gate runs at healing time, including when a
+    // queued critical heal attaches the recovery Buffs after the FIFO.
+    state.rng.draw(stream, "death-door recovery bark gate", Call::Uniform)?.parse::<f32>()?;
+    Ok(())
+}
+
+fn attach_recovery_buffs(
+    state: &mut BattleState, game: &GameData, target: &Actor, heart: bool,
+) -> Result<(), String> {
     let enabled = recovery_debuffs_enabled(state.properties.value("persist.game.json", RECOVERY_DEBUFFS_OPTION)?)?;
     let mut count = 0u32;
     if enabled {
@@ -938,29 +976,26 @@ fn recover_with_stream(state: &mut BattleState, game: &GameData, target: &Actor,
             .ok_or("无法预测: recovery Buff GUID overflow")?,
         _ => return Err("无法预测: recovery Buff GUID type".into()),
     };
-    // Steam 483f33 dispatches Hero+1c8 to 4a1230, which clears the
-    // single-player count. SaveHero5d1c4e binds it to dd_test_survived.
-    state.properties.set(
-        &target.document,
-        &format!("{}/dd_test_survived", target.path),
-        Value::Uint32(0),
-    )?;
     //46cab0 appends permanent source18 rows with duration-1; these rows are
     //not serialized. The existing positive-HP Resolver reconstructs the same
     //class list. Their GUID allocations are still saved and must advance.
     state
         .properties
         .set(&target.document, &guid_path, Value::Uint32(next))?;
-    //46d77f always tests the supplied stream. Only the subsequent
-    //750f10 display selection uses2a35ce8, outside the registered battle state.
-    let _bark = state
-        .rng
-        .draw(
-            stream,
-            "death-door recovery bark gate (46d77f;0.2)",
-            Call::Uniform,
-        )?
-        .parse::<f32>()?
-        < f32::from_bits(0x3e4ccccd);
+    if state.input_context.steam_recovery_rows_observed {
+        let mut added = Vec::new();
+        if enabled {
+            let doc = game.hero_document(&target.class)?;
+            let field = if heart { "recovery_heart_attack_buffs" } else { "recovery_buffs" };
+            let ids = &doc.records_keyed("deaths_door").next()
+                .and_then(|record| record.param(field)).ok_or("missing original recovery Buff list")?.values;
+            for (id, guid) in ids.iter().zip(next - count..next) {
+                added.push(crate::skill_buffs::permanent_runtime_node(game, &id.text, guid, if heart { 19 } else { 18 }, 0)?);
+            }
+        }
+        let buffs = state.live_runtime_buffs.entry(target.key).or_default();
+        buffs.retain(|row| row.at("source").and_then(|source| source.value()) != Ok(&Value::Uint32(9)));
+        buffs.extend(added);
+    }
     Ok(())
 }

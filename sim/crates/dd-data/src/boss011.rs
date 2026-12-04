@@ -1,6 +1,6 @@
 use super::*;
 use crate::special::{BossSpec, Form, Shifter};
-pub(super) fn parse(g: &GameData, d: &Document) -> Result<BossSpec> {
+pub(super) fn parse_with_notes(g: &GameData, d: &Document, notes: &mut Vec<String>) -> Result<BossSpec> {
     let mut spec = BossSpec::default();
     for r in d.records_keyed("tag") {
         known(r, &["id"])?;
@@ -52,10 +52,15 @@ pub(super) fn parse(g: &GameData, d: &Document) -> Result<BossSpec> {
             .map_err(|_| "invalid shape frequency")?;
         spec.shifter = Some(Shifter { forms, frequency });
     }
-    more(g, d, &mut spec)?;
+    more(g, d, &mut spec, notes)?;
     spec.validate()?;
     Ok(spec)
 }
+#[cfg(test)]
+fn parse(g: &GameData, d: &Document) -> Result<BossSpec> {
+    parse_with_notes(g, d, &mut Vec::new())
+}
+
 fn known(r: &Record, allowed: &[&str]) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     if r.params.iter().any(|p| !seen.insert(&p.name)) {
@@ -75,7 +80,32 @@ fn words(r: &Record, k: &str) -> Vec<String> {
 fn effects(g: &GameData, r: &Record, k: &str) -> Result<Vec<Effect>> {
     words(r, k).iter().map(|s| g.effect(s)).collect()
 }
-fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
+/// Scalar settings must agree across continuation rows. The authored
+/// aura lists can span several rows and stay in file order.
+pub(super) fn battle_modifier(d: &Document, continuations: bool) -> Result<Option<Record>> {
+    let mut rows = d.records_keyed("battle_modifier");
+    let Some(first) = rows.next() else { return Ok(None) };
+    let mut combined = first.clone();
+    if !continuations {
+        return Ok(Some(combined));
+    }
+    for row in rows {
+        for param in &row.params {
+            let Some(previous) = combined.params.iter_mut().find(|entry| entry.name == param.name) else {
+                combined.params.push(param.clone());
+                continue;
+            };
+            if matches!(param.name.as_str(), "living_other_enemy_buffs" | "living_hero_buff_instance_ids") {
+                previous.values.extend(param.values.iter().cloned());
+            } else if previous != param {
+                return Err(format!("conflicting battle_modifier field .{}", param.name));
+            }
+        }
+    }
+    Ok(Some(combined))
+}
+
+fn more(g: &GameData, d: &Document, s: &mut BossSpec, notes: &mut Vec<String>) -> Result<()> {
     use crate::special::*;
     if let Some(r) = d.records_keyed("wave_spawning").next() {
         known(r, &["prefers_front"])?;
@@ -96,7 +126,7 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
         "tutorial",
         "mash_modifier",
     ] {
-        if d.records_keyed(key).count() > 1 {
+        if d.records_keyed(key).count() > 1 && !(g.overlay.steam_28385 && key == "skill_reaction") {
             return Err(format!("ambiguous boss record {key}"));
         }
     }
@@ -123,7 +153,8 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
             keep_rank_clock: flag(r, "keep_rounds_in_ranks", false)?,
         });
     }
-    if let Some(r) = d.records_keyed("battle_modifier").next() {
+    let modifier = battle_modifier(d, g.overlay.steam_28385)?;
+    if let Some(r) = modifier.as_ref() {
         known(
             r,
             &[
@@ -148,8 +179,17 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
                 "does_count_as_guardable_for_monster_brain",
                 "does_count_towards_stall_penalty",
                 "can_relieve_stress_from_crit",
+                "ignore_hp_scale",
+                "remove_on_retreat",
             ],
         )?;
+        flag(r, "ignore_hp_scale", false)?;
+        if flag(r, "remove_on_retreat", false)? {
+            if !g.overlay.estimate_unmodeled {
+                return Err("monster removal on retreat is not modeled".into());
+            }
+            notes.push("怪物定义了撤退时移除，撤退结算待核对".into());
+        }
         let blocked = words(r, "disabled_act_out_combat_start_turn_types");
         if blocked.iter().any(|s| s != "retreat_from_combat") {
             return Err("unsupported disabled act out type".into());
@@ -254,7 +294,7 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
             heal: number(r, "heal_per_turn_percent")?,
         });
     }
-    if let Some(r) = d.records_keyed("skill_reaction").next() {
+    for r in d.records_keyed("skill_reaction") {
         known(
             r,
             &[
@@ -263,11 +303,15 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
                 "was_killed_by_hero_effects",
             ],
         )?;
-        s.reactions = Reactions {
-            hit_performer: effects(g, r, "was_hit_performer_effects")?,
-            killed_others: effects(g, r, "was_killed_other_monsters_effects")?,
-            killed_by_hero: effects(g, r, "was_killed_by_hero_effects")?,
-        };
+        for (field, queue) in [
+            ("was_hit_performer_effects", &mut s.reactions.hit_performer),
+            ("was_killed_other_monsters_effects", &mut s.reactions.killed_others),
+            ("was_killed_by_hero_effects", &mut s.reactions.killed_by_hero),
+        ] {
+            for name in words(r, field) {
+                queue.extend(g.referenced_effect(field, &name, notes)?);
+            }
+        }
     }
     if let Some(r) = d.records_keyed("death_damage").next() {
         known(r, &["target_base_class_id", "target_damage"])?;
@@ -328,7 +372,9 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec) -> Result<()> {
             return Err("invalid death carry HP minimum".into());
         }
         s.death.previous_hp = flag(r, "use_previous_monster_hp", false)?;
-        s.death.change_effects = effects(g, r, "change_class_effects")?;
+        s.death.change_effects = words(r, "change_class_effects").iter()
+            .map(|name| g.referenced_effect("死亡换类附效", name, notes))
+            .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     }
     Ok(())
 }

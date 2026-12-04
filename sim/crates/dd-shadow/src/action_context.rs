@@ -23,6 +23,8 @@ pub struct InputContext {
     pub(crate) steam_boss_rules: bool,
     /// Set only during the native Death's Door entry effect callback.
     pub(crate) deaths_door_entry_actor: Option<ActorKey>,
+    pub(crate) steam_recovery_rows_observed: bool,
+    pub(crate) queued_critical_recoveries: Option<Vec<(ActorKey, bool)>>,
     pub(crate) monster_base_class_hashes: BTreeMap<String, u32>,
     pub(crate) linked_deaths: BTreeSet<ActorKey>,
     pub(crate) monster_effect_deaths: Vec<ActorKey>,

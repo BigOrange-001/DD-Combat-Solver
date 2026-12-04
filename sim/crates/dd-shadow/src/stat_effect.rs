@@ -131,6 +131,7 @@ pub(crate) fn positive_stats_with_skill(
     let kill_buff = crate::effects::hero_attack_self_effect(state, skill, actor, target, raw)?;
     let supported_side=(actor.key.side==Side::Heroes&&target.key.side==Side::Heroes)
         ||(actor.key.side==Side::Monsters&&target.key.side==Side::Monsters);
+    let combat_curio = steam_friendly && raw.param("curio").is_some() && number("curio")? == 1.0;
     if !supported_side
         || !(steam_friendly || target_kind == "target" || target_kind == "performer" && p.performer == p.target)
         || (text("curio_result_type").ok() != Some("positive")
@@ -141,6 +142,7 @@ pub(crate) fn positive_stats_with_skill(
                             || actor.class == "abomination" && target_kind == "performer" && p.performer == p.target))))
         ||number("combat_stat_buff")?!=1.0
         ||raw.params.iter().any(|v|!allowed.contains(&v.name.as_str()) && !(cure && v.name == "cure")
+            && !(combat_curio && v.name == "curio")
             && !(tag && v.name == "tag")
             && !(kill_buff && v.name == "requires_kill_target")
             && !(wave_spawn && v.name == "spawn_target_actor_base_class_id")
@@ -207,7 +209,12 @@ pub(crate) fn positive_stats_with_skill(
                 return Err("无法预测: positive self stat effect with active cure targets".into());
             }
         }
-        rows = inline_stat_rows(raw, duration as i32, duration_type, true)?;
+        rows = inline_stat_rows(raw, if combat_curio { -1 } else { duration as i32 }, duration_type, true)?;
+        if combat_curio {
+            for row in &mut rows {
+                row.at_mut("source")?.set(crate::native_schema::Value::Uint32(11))?;
+            }
+        }
     }
     let buff=crate::buffs::append_rows(state,target,rows)?.into_iter().next().or(mark);
     Ok(Applied{name:p.name.clone(),target:p.target,cached_roll:p.roll,threshold,accepted,
@@ -442,11 +449,15 @@ pub fn apply(
     // Original combat Buff application does not read the curio presentation
     // string. Do not invent "negative" as its default; admit only the new
     // all-negative inline scope when that optional string was omitted.
+    let values=stats.iter().flat_map(|stat|[format!("{stat}_add"),format!("{stat}_multiply")])
+        .filter(|key|raw.param(key).is_some()).map(|key|number(&key)).collect::<Result<Vec<_>,_>>()?;
     let omitted_negative=if raw.param("curio_result_type").is_none(){
-        let values=stats.iter().flat_map(|stat|[format!("{stat}_add"),format!("{stat}_multiply")])
-            .filter(|key|raw.param(key).is_some()).map(|key|number(&key)).collect::<Result<Vec<_>,_>>()?;
         !values.is_empty() && values.iter().all(|n|n.is_finite()&&*n<=0.0) && values.iter().any(|n|*n<0.0)
     }else{false};
+    let hostile_positive = state.steam_qualification.is_some() && raw.param("debuff").is_none()
+        && dd_data::combat::text(raw, "target")? == "target" && !values.is_empty()
+        && values.iter().all(|&value| value >= 0.0) && values.iter().any(|&value| value > 0.0)
+        && dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative");
     let tag = state.input_context.stop_at_settlement && raw.param("tag").is_some()
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes;
     let steam = state.steam_qualification.is_some();
@@ -459,7 +470,7 @@ pub fn apply(
     if (!self_debuff && (performer.key.side == target.key.side
         || dd_data::combat::text(raw,"target")?!="target"))
         || dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative")
-            && !omitted_negative && !legacy_hostile
+            && !omitted_negative && !legacy_hostile && !hostile_positive
         || number("combat_stat_buff")? != 1.0
         || raw.params.iter().any(|v| {
             !allowed.contains(&v.name.as_str()) && !(tag && v.name == "tag")
@@ -493,7 +504,7 @@ pub fn apply(
     if steam && (!self_debuff || self_target) {
         chance += resolver.effect_modifier(state, performer, target, skill, "effect_chance", &p.name)?;
     }
-    let threshold = if self_debuff {chance}else{(chance
+    let threshold = if self_debuff || hostile_positive {chance}else{(chance
         + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
         - resolver.effect_resistance(state, performer, target, skill, "debuff")?};
     if self_debuff && !self_target && chance != 1.0 {
@@ -507,7 +518,7 @@ pub fn apply(
         };
     //4af13a applies resistance only across sides;4af1e9 uses strict>
     //for the ordinary self path.4b10a1 shifts the roll before either path.
-    let accepted = if self_debuff {threshold>roll}else{threshold >= roll};
+    let accepted = if self_debuff || hostile_positive {threshold>roll}else{threshold >= roll};
     if tag {
         crate::status_effect::apply(state, game, skill, p, performer, target)?;
     }

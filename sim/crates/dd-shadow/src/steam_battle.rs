@@ -588,6 +588,7 @@ impl Importer {
         let mut state = BattleState::import_with_support(
             archive, runtime, battle, upgrades, &game, true, controlled, None, Some(&observation),
         )?;
+        state.input_context.steam_recovery_rows_observed = true;
         let roster = &self.saved.get("persist.roster.json").ok_or("missing Steam roster archive")?.1;
         if self.roster_kill_offsets.as_ref().is_none_or(|(hash, _)| hash != &roster.sha256) {
             let offsets = crate::profile_support::roster_kill_offsets(&roster.document)?;
@@ -738,6 +739,15 @@ impl Importer {
         for actor in active.iter().chain(detached) {
             let side = if uint(&actor["side"])? == 0 { Side::Heroes } else { Side::Monsters };
             let key = ActorKey { side, guid: uint(&actor["guid"])? };
+            if actor["native_hero"] == true {
+                let recovered = array(&actor["buffs"])?.iter()
+                    .filter(|buff| matches!(buff["source"].as_u64(), Some(18 | 19)))
+                    .map(|buff| recovery_buff(&game, buff))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !recovered.is_empty() {
+                    state.live_runtime_buffs.entry(key).or_default().extend(recovered);
+                }
+            }
             if actor["native_hero"] == false && let Some(word) = actor.get("base_class_hash") {
                 let class = actor["class"].as_str().ok_or("invalid observed Monster class")?;
                 let hash = uint(word)?;
@@ -1418,8 +1428,22 @@ fn check_trait_buffs(
     Ok(verified)
 }
 
+fn recovery_buff(game: &GameData, actual: &Json) -> Result<Node, String> {
+    let source = uint(&actual["source"])?;
+    let id = actual["id"].as_str().ok_or("缺少原版恢复效果编号。")?;
+    let expected = crate::skill_buffs::permanent_runtime_node(game, id, uint(&actual["guid"])?, source, 0)?;
+    if !matches!(source, 18 | 19) || actual["saved"] != false
+        || first_permanent_mismatch(actual, &expected)?.is_some() {
+        return Err(format!("实机恢复效果与原版定义不同（{id}）。"));
+    }
+    Ok(expected)
+}
+
 fn check_death_door_buffs(row: &Json, game: &GameData, attached: &[Json], recovery_option: Option<&Value>) -> Result<(), String> {
-    let mut actual = attached.iter().filter(|buff| matches!(buff["source"].as_u64(), Some(9 | 18 | 19))).peekable();
+    for buff in attached.iter().filter(|buff| matches!(buff["source"].as_u64(), Some(18 | 19))) {
+        recovery_buff(game, buff)?;
+    }
+    let mut actual = attached.iter().filter(|buff| buff["source"] == 9).peekable();
     let hero = &row["hero"];
     let hp = row["actor"]["current_hp"].as_f64().ok_or("缺少实机死亡之门生命值。")? as f32;
     let heart = hero["has_had_heart_attack"].as_bool().ok_or("缺少实机心脏病标志。")?;
@@ -1431,8 +1455,6 @@ fn check_death_door_buffs(row: &Json, game: &GameData, attached: &[Json], recove
         // scan. The observed source determines the pre-death class list.
         actual.peek().and_then(|buff| match buff["source"].as_u64()? {
             9 => Some(("buffs", 9)),
-            18 => Some(("recovery_buffs", 18)),
-            19 => Some(("recovery_heart_attack_buffs", 19)),
             _ => None,
         })
     } else if hp == 0.0 {
@@ -1441,7 +1463,8 @@ fn check_death_door_buffs(row: &Json, game: &GameData, attached: &[Json], recove
         let enabled = crate::death_door::recovery_debuffs_enabled(
             recovery_option.ok_or("无法预测: missing Death-door recovery option")?,
         )?;
-        enabled.then_some(if heart { ("recovery_heart_attack_buffs", 19) } else { ("recovery_buffs", 18) })
+        let _ = enabled;
+        None
     } else {
         None
     };

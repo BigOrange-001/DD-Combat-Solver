@@ -452,14 +452,22 @@ pub(crate) fn take_control(
         crate::guarding::clear_control_links(state, target)?;
         // Re-read enemy rows after clearing guard links.
         enemies = crate::reinforcements::enemy_rows(state)?;
+        let mut replacements = Vec::new();
+        let mut freed = 0;
         for (index, (member, _)) in enemies.iter().enumerate() {
             if member.hero.is_none() && (member.definition.mechanics.lifecycle.can_be_summon_rank
                 || crate::monster_life::guard_is_dead(state, member)?)
             {
-                crate::reinforcements::remove_summon_body(state, &mut enemies, index);
-                removed_body = true;
-                break;
+                replacements.push(index);
+                freed += member.definition.size;
+                if freed >= actor.definition.size {
+                    break;
+                }
             }
+        }
+        removed_body = !replacements.is_empty();
+        for index in replacements.into_iter().rev() {
+            crate::reinforcements::remove_summon_body(state, &mut enemies, index);
         }
         // 5b2938 takes the class's controlled target mask. 5afa40 inserts
         // a new actor with no prior rank before a body spanning that rank.

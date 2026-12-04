@@ -147,7 +147,8 @@ fn process_target_ranks(
     state: &mut BattleState, party: &[&Actor], requests: &mut BTreeMap<ActorKey, u32>,
 ) -> Result<Vec<ActorKey>, String> {
     let width = party.iter().map(|actor| u32::from(actor.definition.size)).sum::<u32>();
-    if width > 4 || party.iter().any(|actor| actor.definition.size == 0) {
+    if width > 4 || party.iter().any(|actor| actor.definition.size == 0
+        && (state.steam_qualification.is_none() || actor.formation_mask != 0)) {
         return Err("无法预测: invalid shared forced movement dimensions".into());
     }
     let mut order = Vec::new();

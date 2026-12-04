@@ -234,7 +234,15 @@ pub(crate) fn apply_record(
             });
         }
         let onset = after >= 100.0 && !afflicted && !virtued && !resolving;
-        if !after.is_finite() || after >= 200.0 || (before >= 100.0 && onset) {
+        let steam_unresolved = onset && state.steam_qualification.is_some()
+            && state.route_loot.is_some() && before >= 100.0
+            && affliction == &Value::String(String::new());
+        if steam_unresolved && after.is_finite() {
+            // Resolve selection precedes the maximum-stress branch for a
+            // Hero who has no trait yet. Start that branch at its threshold.
+            after = 100.0;
+        }
+        if !after.is_finite() || after >= 200.0 || (before >= 100.0 && onset && !steam_unresolved) {
             return Err("无法预测: stress attack resolve/heart-attack transition".into());
         }
         if onset {

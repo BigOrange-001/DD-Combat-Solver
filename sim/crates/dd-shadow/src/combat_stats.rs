@@ -31,6 +31,7 @@ thread_local! {
 
 fn runtime_stat_buff(row: &Node) -> bool {
     crate::raid_modifier011::is_modifier_row(row) || crate::captor011::is_companion_row(row)
+        || matches!(row.at("source").and_then(Node::value), Ok(Value::Uint32(18 | 19)))
 }
 
 fn area_rule(state: &BattleState, rule: &str) -> Result<bool, String> {
@@ -2084,7 +2085,7 @@ impl<'a> Resolver<'a> {
                 {
                     add_library(&mut out, &id.text)?;
                 }
-            } else if visited || heart {
+            } else if (visited || heart) && !state.input_context.steam_recovery_rows_observed {
                 let enabled = crate::death_door::recovery_debuffs_enabled(state.properties.value(
                     "persist.game.json", crate::death_door::RECOVERY_DEBUFFS_OPTION,
                 )?)?;
@@ -2810,7 +2811,12 @@ impl<'a> Resolver<'a> {
             // Ordinary Monster SetCombatSkill installs this original skill's
             // damage pair as Actor stats0/1. GenerateAttack then uses the
             // same no-target ceil/positive gate as the Hero path.
-            ([number(record,"dmg",0)?,number(record,"dmg",1)?],0.0)
+            let damage = if state.steam_qualification.is_some() {
+                dd_data::combat::steam_monster_damage(record)?.map(|value| value as f32)
+            } else {
+                [number(record,"dmg",0)?,number(record,"dmg",1)?]
+            };
+            (damage, 0.0)
         };
         let all=self.buffs(state,actor)?;
         let independent=|rule:&str|matches!(rule,
@@ -2931,9 +2937,14 @@ impl<'a> Resolver<'a> {
                 number(w, "crit", 0)?,
             )
         } else {
+            let [low, high] = if state.steam_qualification.is_some() {
+                dd_data::combat::steam_monster_damage(record)?.map(|value| value as f32)
+            } else {
+                [number(record, "dmg", 0)?, number(record, "dmg", 1)?]
+            };
             (
-                number(record, "dmg", 0)?,
-                number(record, "dmg", 1)?,
+                low,
+                high,
                 0.0,
                 if self.game.overlay.is_new_game_plus {
                     self.game.rules.new_game_plus_monster_crit_modifier as f32
@@ -3085,7 +3096,18 @@ impl<'a> Resolver<'a> {
         } else {
             protection
         };
-        let crit = value(weapon_crit, "crit_chance", number(record, "crit", 0)?, 0.0)?
+        let steam_monster = state.steam_qualification.is_some() && !hero;
+        let base_crit = if steam_monster && record.param("crit").is_none() {
+            0.0
+        } else {
+            number(record, "crit", 0)?
+        };
+        let base_accuracy = if steam_monster && skill.damage == Some([0, 0]) && record.param("atk").is_none() {
+            0.0
+        } else {
+            number(record, "atk", 0)?
+        };
+        let crit = value(weapon_crit, "crit_chance", base_crit, 0.0)?
             + if hero {
                 band.value.player_crit_increase as f32 / 100.0
             } else {
@@ -3093,7 +3115,7 @@ impl<'a> Resolver<'a> {
             };
         Ok(AttackStats {
             target_can_be_hit: target.definition.mechanics.lifecycle.targetable,
-            accuracy: value(weapon_atk, "attack_rating", number(record, "atk", 0)?, 0.0)?
+            accuracy: value(weapon_atk, "attack_rating", base_accuracy, 0.0)?
                 + if hero {
                     0.0
                 } else {

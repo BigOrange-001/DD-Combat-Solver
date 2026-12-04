@@ -83,13 +83,15 @@ pub fn apply(
         && dd_data::combat::text(raw, "target")? == "performer";
     let own_shuffle_target = state.input_context.boss_rules() && raw.param("shuffletarget").is_some()
         && performer.key == target.key && dd_data::combat::text(raw, "target")? == "performer";
+    let grouped_target_shuffle = steam && raw.param("shuffletarget").is_some()
+        && crate::effect_dispatch::party_scope(target_kind);
     // Hostile party shuffle is an Effect operation shared by all skills.
     let hostile_shuffle = performer.key.side != target.key.side
         && (steam || performer.key.side == Side::Monsters)
         && dd_data::combat::text(raw, "target")? == "target";
     if !own_shuffle && !own_shuffle_target
         && (performer.key.side == target.key.side && !instant_shuffle
-            || target_kind != "target" && rank_target.is_none())
+            || target_kind != "target" && rank_target.is_none() && !grouped_target_shuffle)
         || raw.params.iter().any(|v| !allowed.contains(&v.name.as_str())
             && !(rank_target.is_some() && v.name == "clear_rank_target"))
         || ["push", "pull", "shuffletarget", "shuffleparty", "instant_shuffle"]
@@ -109,6 +111,9 @@ pub fn apply(
     let mut width = 0u32;
     let contiguous = party.iter().all(|actor| {
         let size = u32::from(actor.definition.size);
+        if steam_monsters && size == 0 {
+            return actor.formation_mask == 0;
+        }
         let valid = size > 0 && width + size <= 4 && (size == 1 || steam_monsters)
             && if steam && party_shuffle.is_some() {
                 let rank = actor.formation_mask.trailing_zeros();
@@ -119,7 +124,7 @@ pub fn apply(
         width += size;
         valid
     });
-    if party.is_empty() || party.len() > 4
+    if party.is_empty() || party.len() > if steam_monsters { 32 } else { 4 }
         || !state.input_context.boss_rules() && target.key.side == Side::Heroes && party.len() != 4
             && state.steam_qualification.is_none()
         || !contiguous
@@ -221,7 +226,9 @@ pub fn apply(
     }
     let start = target.formation_mask.trailing_zeros() as usize;
     let distance = if instant_shuffle || raw.param("shuffletarget").is_some() {
-        if raw.param("shuffletarget").is_some_and(|param| !param.values.is_empty()) {
+        if raw.param("shuffletarget").is_some_and(|param| {
+            !param.values.is_empty() && !(steam && param.values.len() == 1 && param.values[0].text == "1")
+        }) {
             return Err("无法预测: nonordinary shuffle-target flag".into());
         }
         // 4c7649..4c77ec samples other Party actor indices with equal weights,
@@ -252,7 +259,7 @@ pub fn apply(
         base = Resolver::new(game)?.effect_chance(state, performer, target, skill, &p.name, base)?;
     }
     let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
-    let (threshold, accepted) = if start == desired {
+    let (threshold, accepted) = if target.definition.size == 0 || start == desired {
         (base, false)
     } else if instant_shuffle {
         (base, base >= roll)

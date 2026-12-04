@@ -1093,10 +1093,13 @@ impl GameData {
                 skills.push(self.skill(r, Some(&stats))?);
             }
         }
-        let m = one(&d, "combat_move_skill")?;
-        let movement = if m.param("move").is_none() && self.overlay.estimate_unmodeled {
-            [0, 0]
-        } else { pair(m, "move")? };
+        let mut moves = d.records_keyed("combat_move_skill");
+        let movement = match (moves.next(), moves.next()) {
+            (None, _) if self.overlay.steam_28385 => [0, 0],
+            (Some(row), None) if row.param("move").is_none() && self.overlay.estimate_unmodeled => [0, 0],
+            (Some(row), None) => pair(row, "move")?,
+            _ => pair(one(&d, "combat_move_skill")?, "move")?,
+        };
         let mut mechanics = self.hero_mechanics(&d, id)?;
         mechanics.assumptions.append(&mut assumptions);
         mechanics.hero = crate::hero010::parse_with_notes(self, &d, &mut mechanics.assumptions)?;
@@ -1252,8 +1255,18 @@ impl GameData {
             crate::schema012::unit_fields(&d)?;
             Vec::new()
         };
-        let size = body_size(&d)?;
         let turns = integer(one(&d, "initiative")?, "number_of_turns_per_round")?;
+        let display = one(&d, "display")?;
+        let zero_width = self.overlay.steam_28385 && self.overlay.estimate_unmodeled
+            && turns == 0 && integer(display, "size")? == 0
+            && d.records_keyed("skill").next().is_none()
+            && d.records_keyed("riposte_skill").next().is_none();
+        let size = if zero_width {
+            assumptions.push(format!("{id} 的零格单位可读取，生成或改变站位时需要核对原版"));
+            0
+        } else {
+            body_size(&d)?
+        };
         if !(0..=4).contains(&turns) {
             return Err(format!("{id}: invalid action count; expected 0..4"));
         }
@@ -1409,10 +1422,12 @@ impl GameData {
                         .map(String::as_str)
                         == Some("retain"),
                 )?;
+                let boss = boss_parser::parse_with_notes(self, &d, &mut assumptions)?;
+                let lifecycle = lifecycle_parser::spec_with_notes(self, &d, turns as u8, &mut assumptions)?;
                 ActorMechanics {
                     assumptions,
-                    boss: boss_parser::parse(self, &d)?,
-                    lifecycle: lifecycle_parser::spec(self, &d, turns as u8)?,
+                    boss,
+                    lifecycle,
                     riposte: d
                         .records_keyed("riposte_skill")
                         .next()
@@ -1542,26 +1557,34 @@ impl GameData {
             ..ActorMechanics::default()
         })
     }
+    pub(super) fn referenced_effect(
+        &self, owner: &str, name: &str, assumptions: &mut Vec<String>,
+    ) -> Result<Option<Effect>> {
+        match self.effect(name) {
+            Ok(effect) => Ok(Some(effect)),
+            Err(error) if self.overlay.estimate_unmodeled => {
+                match self.live_effect_record(name) {
+                    Ok(effect) => {
+                        assumptions.push(format!("{owner} 的效果 {name} 按可识别的原始字段推演（{error}）"));
+                        Ok(Some(effect))
+                    }
+                    Err(_) => {
+                        assumptions.push(format!("{owner} 的效果 {name} 暂按无额外作用推演（{error}）"));
+                        Ok(None)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn skill_effects<'a>(
         &self, id: &str, params: impl Iterator<Item = &'a darkest::Param>,
         assumptions: &mut Vec<String>,
     ) -> Result<Vec<Effect>> {
         let mut effects = vec![];
-        for p in params {
-            for v in &p.values {
-                match self.effect(&v.text) {
-                    Ok(effect) => effects.push(effect),
-                    Err(error) if self.overlay.estimate_unmodeled => {
-                        if let Ok(effect) = self.live_effect_record(&v.text) {
-                            assumptions.push(format!("{id} 的效果 {} 按可识别的原始字段推演（{error}）", v.text));
-                            effects.push(effect);
-                        } else {
-                            assumptions.push(format!("{id} 的效果 {} 暂按无额外作用推演（{error}）", v.text));
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+        for value in params.flat_map(|param| &param.values) {
+            effects.extend(self.referenced_effect(id, &value.text, assumptions)?);
         }
         Ok(effects)
     }
@@ -1714,6 +1737,8 @@ impl GameData {
                 (h.damage[0] as f64 * m).round().max(0.) as i32,
                 (h.damage[1] as f64 * m).round().max(0.) as i32,
             ])
+        } else if self.overlay.steam_28385 {
+            Some(steam_monster_damage(r)?)
         } else {
             Some(pair(r, "dmg")?)
         };
@@ -1727,7 +1752,8 @@ impl GameData {
             1.
         } else {
             r.param("atk").map(|_| number(r, "atk")).transpose()?
-                .or_else(|| target.friendly.then_some(0.0))
+                .or_else(|| (target.friendly || self.overlay.steam_28385 && damage == Some([0, 0])
+                    && hero.is_none()).then_some(0.0))
                 .ok_or_else(|| format!("{id}: missing attack rating"))? + hero.map_or(0., |h| h.accuracy)
         };
         let crit = if heal.is_some() || !flag(r, "is_crit_valid", true)? {
@@ -2170,7 +2196,7 @@ impl GameData {
                 return context_effects::rank_burn(r, name);
             }
             if r.param("set_mode").is_some() || r.param("steal_buff_stat_type").is_some() {
-                return context_effects::special(r, name);
+                return context_effects::special(r, name, self.overlay.steam_28385);
             }
             if r.param("torch_increase").is_some() || r.param("torch_decrease").is_some() {
                 return context_effects::parse(r, name);
@@ -2457,6 +2483,16 @@ impl GameData {
         })
     }
 }
+/// Steam effect-only monster skills may have no base damage. A lone
+/// zero also describes zero damage on both ends of the range.
+pub fn steam_monster_damage(row: &Record) -> Result<[i32; 2]> {
+    match row.param("dmg").map(|param| param.values.as_slice()) {
+        None => Ok([0, 0]),
+        Some([only]) if only.text.parse::<i32>() == Ok(0) => Ok([0, 0]),
+        _ => pair(row, "dmg"),
+    }
+}
+
 fn body_size(d: &Document) -> Result<u8> {
     let size = integer(one(d, "display")?, "size")?;
     if !(1..=4).contains(&size) {

@@ -802,7 +802,11 @@ fn clear_after_damage_with_credit_policy(
         let mut rank = 0u32;
         enemies.iter().filter(|actor| !omitted.contains(&actor.key)).all(|actor| {
             let size = u32::from(actor.definition.size);
-            if size == 0 || size > 4 || rank + size > 4 {
+            if size == 0 {
+                return state.steam_qualification.is_some() && actor.formation_mask == 0
+                    && actor.definition.mechanics.lifecycle.turns == 0;
+            }
+            if size > 4 || rank + size > 4 {
                 return false;
             }
             let matches = actor.formation_mask == ((1u32 << size) - 1) << rank;
