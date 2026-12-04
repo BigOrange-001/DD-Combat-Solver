@@ -408,7 +408,7 @@ impl Observation {
             _ => false,
         };
         if self.schema != 1
-            || self.steam_build != "26437048"
+            || !matches!(self.steam_build.as_str(), "26437048" | "27064903")
             || self.engine_build != 28385
             || self.exe_sha256 != EXE_SHA
             || self.quest_id.is_empty()
