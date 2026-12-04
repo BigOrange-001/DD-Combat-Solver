@@ -266,7 +266,8 @@ pub fn plan(
             {
                 continue;
             }
-            return Err("无法预测: apply_with_result effect timing not aligned".into());
+            return Err(format!("无法预测: apply_with_result effect timing not aligned {}/{}",
+                skill.id, effect.name));
         }
         // Original5a38e0 selects on_hit or on_miss before enqueueing.
         // The stock TentacleBuffSelf line has ".on_miss true.queue true".
@@ -682,7 +683,8 @@ pub(crate) fn apply_immobilization(
 pub(crate) fn apply_health_damage_blocks(
     state: &mut BattleState, game: &GameData, target: &Actor, r: &Record, roll: f32, threshold: f32,
 ) -> Result<(f32, bool), String> {
-    let allowed = ["name", "target", "chance", "health_damage_blocks", "on_hit", "on_miss", "queue", "apply_once", "crit_doesnt_apply_to_roll"];
+    let allowed = ["name", "target", "chance", "health_damage_blocks", "on_hit", "on_miss",
+        "queue", "apply_once", "crit_doesnt_apply_to_roll", "apply_with_result"];
     let charges = number(r, "health_damage_blocks")?;
     if state.steam_qualification.is_none()
         || !matches!(dd_data::combat::text(r, "target")?, "performer" | "target" | "performer_group" |
@@ -868,6 +870,7 @@ fn apply_health_damage(
                     Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
                 if before > 0.0 && after <= 0.0 && !crate::monster_life::awaits_death_skill(state, target) {
                     crate::monster_life::begin_damage_death(state, game, performer.key, target)?;
+                    state.input_context.monster_effect_deaths.push(target.key);
                     crate::dots::request_monster_death_wildfire(state, game, &resolver, target, 0)?;
                 }
                 accepted = true;
@@ -1418,6 +1421,11 @@ fn apply_operation(
         return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
             threshold, accepted, stress_before: None, stress_after: None, buff: None });
     }
+    if r.param("kill").is_some() && state.steam_qualification.is_some()
+        && performer.hero.is_some() && r.param("apply_with_result").is_some() && flag(r, "apply_with_result")?
+    {
+        return scripted_kill(state, game, p, &performer, &target);
+    }
     if r.param("kill").is_some() && state.input_context.boss_rules() {
         if state.input_context.steam_boss_rules {
             return scripted_kill(state, game, p, &performer, &target);
@@ -1522,7 +1530,9 @@ fn apply_operation(
     {
         return crate::reinforcements::skill_summon(state, game, skill, p);
     }
-    if state.input_context.boss_rules()
+    let steam_hero_replacement = state.steam_qualification.is_some() && performer.hero.is_some()
+        && performer.key.side == Side::Heroes && target.hero.is_none() && target.key.side == Side::Monsters;
+    if (state.input_context.boss_rules() || steam_hero_replacement)
         && (r.param("set_monster_class_id").is_some() || r.param("set_monster_class_ids").is_some())
     {
         return crate::monster_spawn::replace_class(state, game, p);
@@ -1551,7 +1561,10 @@ fn apply_operation(
     if (state.steam_qualification.is_some() || p.name=="Clear Marked Target") && r.param("untag").is_some() {
         return crate::support_effect::clear_mark_target(state,game,p,&performer,&target,r);
     }
-    if state.input_context.boss_rules()
+    let hero_result_rank_clear = state.steam_qualification.is_some() && performer.hero.is_some()
+        && r.param("clear_rank_target").is_some() && r.param("apply_with_result").is_some()
+        && flag(r, "apply_with_result")?;
+    if (state.input_context.boss_rules() || hero_result_rank_clear)
         && (r.param("performer_rank_target").is_some() || r.param("clear_rank_target").is_some())
     {
         return crate::support_effect::rank_target(state, game, p, &performer, &target);
@@ -1802,7 +1815,7 @@ pub(crate) fn hero_attack_self_effect(
 ) -> Result<bool, String> {
     Ok(state.steam_qualification.is_some() && performer.key.side == Side::Heroes
         && performer.hero.is_some() && performer.key == target.key
-        && skill.is_some_and(|skill| !skill.target.friendly && !skill.target.multi)
+        && skill.is_some_and(|skill| !skill.target.friendly)
         && dd_data::combat::text(raw, "target")? == "performer")
 }
 
@@ -2187,14 +2200,24 @@ fn scripted_kill(
     performer: &crate::battle_state::Actor, target: &crate::battle_state::Actor,
 ) -> Result<Applied, String> {
     let raw = game.effect_source(&pending.name)?;
+    let hero_result_kill = state.steam_qualification.is_some() && performer.hero.is_some()
+        && match (performer.key.side, target.key.side) {
+            (Side::Heroes, Side::Monsters) => target.hero.is_none(),
+            (Side::Monsters, Side::Heroes) => target.hero.is_some(),
+            _ => false,
+        }
+        && raw.param("apply_with_result").is_some() && flag(raw, "apply_with_result")?
+        && !flag(raw, "queue")? && raw.params.iter().all(|param| matches!(param.name.as_str(),
+            "name" | "target" | "chance" | "kill" | "on_hit" | "on_miss" |
+            "apply_once" | "apply_with_result" | "queue"));
     let valid_target = match dd_data::combat::text(raw, "target")? {
         "performer" => performer.key == target.key,
         "performer_group_other" => performer.key != target.key && performer.key.side == target.key.side,
         "target" => performer.key != target.key && performer.key.side != target.key.side
-            && pending.name == "kill_target" && target.hero.is_some(),
+            && (pending.name == "kill_target" && target.hero.is_some() || hero_result_kill),
         _ => false,
     };
-    if !valid_target || performer.hero.is_some() || number(raw, "kill")? != 1.0 {
+    if !valid_target || (performer.hero.is_some() && !hero_result_kill) || number(raw, "kill")? != 1.0 {
         return Err("无法预测: alternate scripted death effect".into());
     }
     let threshold = number(raw, "chance")?;
@@ -2210,6 +2233,9 @@ fn scripted_kill(
             Value::Float32 { bits: hp.to_bits(), value: f64::from(hp) })?;
         if target.hero.is_none() {
             crate::monster_life::dispatch_monster_death(state, game, target)?;
+            if hero_result_kill && !state.input_context.steam_boss_rules {
+                crate::monster_life::mark_linked_deaths(state, target);
+            }
             crate::monster_life::damage(state, target.key, 14, false)?;
         }
         for (field, value) in [("damage_source_data", performer.key.guid), ("damage_source_type", 10), ("damage_type", 14)] {

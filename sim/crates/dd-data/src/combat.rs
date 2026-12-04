@@ -640,6 +640,9 @@ pub struct GameData {
 pub fn steam_effect_gate(field: &str) -> bool {
     matches!(field, "requires_status" | "requires_bsrc" | "force_resist_type" | "requires_burning_target"
         | "requires_not_burning_target" | "virtue_blockable_chance" | "affliction_blockable_chance"
+        // These authored spellings have no registered 28385 selector. The
+        // native parser discards them and still executes the payload.
+        | "requires_not_tagged_target" | "requires_poisoned_target"
         | "individual_target_actor_rolls" | "description_tooltip_id" | "suppress_resist_popup" | "suppress_zero_heal_popup")
 }
 
@@ -969,6 +972,7 @@ impl GameData {
                 .map(|name| (*name, level))
                 .collect::<Vec<_>>(),
             level,
+            false,
         )
     }
     /// Town-owned training: independent weapon, armour and learned skill ranks.
@@ -979,7 +983,15 @@ impl GameData {
         armour: usize,
         equipped: &[(&str, i32)],
     ) -> Result<Blueprint> {
-        self.hero_ranks_inner(id, weapon, armour, equipped, 0)
+        self.hero_ranks_inner(id, weapon, armour, equipped, 0, false)
+    }
+    /// A Steam Actor's observed selection can include more skills than the
+    /// current class menu allows. These entries have already been bound to the
+    /// live slot and rank by the importer.
+    pub fn hero_ranked_observed(
+        &self, id: &str, weapon: usize, armour: usize, equipped: &[(&str, i32)],
+    ) -> Result<Blueprint> {
+        self.hero_ranks_inner(id, weapon, armour, equipped, 0, self.overlay.steam_28385)
     }
     fn hero_ranks_inner(
         &self,
@@ -988,6 +1000,7 @@ impl GameData {
         armour: usize,
         equipped: &[(&str, i32)],
         forced_level: i32,
+        observed: bool,
     ) -> Result<Blueprint> {
         safe_id(id)?;
         if equipped.is_empty() || equipped.len() > 7 {
@@ -1006,7 +1019,7 @@ impl GameData {
             .map(|r| integer(r, "number_of_selected_combat_skills_max"))
             .transpose()?
             .unwrap_or(4);
-        if equipped.len() > maximum as usize {
+        if equipped.len() > maximum as usize && !observed {
             return Err("too many equipped skills for class".into());
         }
         let w = named(&d, "weapon", &format!("{id}_weapon_{weapon}"))?;
@@ -1948,6 +1961,19 @@ impl GameData {
         let execution = EffectExecution::from_record(r)?;
         let mut effect = (|| -> Result<Effect> {
             let mut normalized = if self.overlay.steam_28385 { steam_effect_operations(r) } else { r.clone() };
+            if self.overlay.steam_28385 && r.param("apply_with_result").is_some()
+                && (r.param("health_damage_blocks").is_some() || r.param("tag").is_some())
+            {
+                flag(r, "apply_with_result", false)?;
+                normalized.params.retain(|param| param.name != "apply_with_result");
+            }
+            if self.overlay.steam_28385 && r.param("requires_kill_target").is_some()
+                && (r.param("healstress").is_some() || r.param("combat_stat_buff").is_some())
+                && text(r, "target")? == "performer"
+            {
+                flag(r, "requires_kill_target", false)?;
+                normalized.params.retain(|param| param.name != "requires_kill_target");
+            }
             if self.stock_effect_choice(name)
                 == Some("performer")
             {

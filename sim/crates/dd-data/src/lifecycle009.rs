@@ -159,10 +159,17 @@ pub(super) fn effect(g: &GameData, r: &Record, name: &str) -> Result<Effect> {
     } else {
         &["kill"]
     };
-    let allowed = common
+    let mut allowed = common
         .into_iter()
         .chain(extra.iter().copied())
         .collect::<Vec<_>>();
+    if g.overlay.steam_28385 && kinds[1] {
+        let key = "set_monster_class_carry_over_hp_min_percent";
+        if r.param(key).is_some() && !(0.0..=1.0).contains(&number(r, key)?) {
+            return Err("invalid Monster class HP carry-over minimum".into());
+        }
+        allowed.push(key);
+    }
     known(r, &allowed)?;
     for key in ["apply_with_result", "set_monster_class_reset_scale"] {
         if r.param(key).is_some() {

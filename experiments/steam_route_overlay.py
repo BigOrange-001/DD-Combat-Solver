@@ -27,7 +27,7 @@ from steam_combat_speed import CombatSpeed
 from steam_route_auto import Playback, PlaybackReadError
 from steam_farm_settlement import FarmSettlement
 from steam_live_snapshot import (
-    ENGINE_BUILD, IMAGE_SHA256, ROOT_RVA, SELECT_SKILL_PHASE, SELECT_TARGET_PHASE, STEAM_BUILD,
+    ENGINE_BUILD, IMAGE_SHA256, ROOT_RVA, SELECT_SKILL_PHASE, SELECT_TARGET_PHASE, STEAM_BUILDS,
     K, SoloMemory, captured_skill_use_count, read_decision, read_hero_turn,
     route_search_snapshot_key, running_darkest_images,
 )
@@ -913,16 +913,13 @@ def hud_session_lock(lock):
         K.CloseHandle(handle)
 
 
-def run_hud(exe, folder, profile):
-    with exe.open("rb") as image:
-        if hashlib.file_digest(image, "sha256").hexdigest() != IMAGE_SHA256:
-            raise RuntimeError("当前 Steam 游戏不属于已核对的面板版本。")
+def run_hud(exe, folder, profile, steam_build):
     lock = WORK / "steam-hud/session.lock"
     with hud_session_lock(lock):
-        return run_locked_hud(exe, folder, profile, lock.parent)
+        return run_locked_hud(exe, folder, profile, steam_build, lock.parent)
 
 
-def run_locked_hud(exe, folder, profile, hud_dir):
+def run_locked_hud(exe, folder, profile, steam_build, hud_dir):
     already_running = matching_games(exe)
     target = exe.with_name(HUD_DLL.name)
     no_redirect(target)
@@ -946,13 +943,13 @@ def run_locked_hud(exe, folder, profile, hud_dir):
             matches = matching_games(exe)
             if len(matches) == 1:
                 try:
-                    memory = SoloMemory(matches[0], exe)
+                    memory = SoloMemory(matches[0], exe, steam_build)
                 except (OSError, ValueError) as error:
                     boot_error = error
                 else:
                     try:
                         (hud_dir / "last-launch.json").write_text(json.dumps({
-                            "steam_build": STEAM_BUILD, "engine_build": ENGINE_BUILD, "exe_sha256": IMAGE_SHA256,
+                            "steam_build": memory.steam_build, "engine_build": ENGINE_BUILD, "exe_sha256": IMAGE_SHA256,
                             "dll_sha256": hashlib.sha256(data).hexdigest(), "pid": memory.pid,
                             "dlc": sorted(p.name for p in folder.glob("dlc/*") if p.is_dir()),
                             "launch": "steam://run/262060", "profile": str(profile) if profile else "auto",
@@ -986,14 +983,14 @@ def main(argv=None):
     if configured:
         folder = Path(configured).resolve(strict=True)
     else:
-        folder = find_steam_game(STEAM_BUILD, IMAGE_SHA256)
+        folder = find_steam_game(STEAM_BUILDS, IMAGE_SHA256)
         if folder is None:
             if args.check:
                 raise ValueError("找不到 Steam 库里的《暗黑地牢》。")
             folder = select_folder("选择 Steam 游戏的 DarkestDungeon 目录")
         else:
             print(f"找到 Steam 游戏：{folder}", flush=True)
-    exe = steam_install(folder, STEAM_BUILD)
+    exe, steam_build = steam_install(folder, STEAM_BUILDS, IMAGE_SHA256)
     assets = (HUD_DLL,) if args.in_game else () if args.probe else (OVERLAY,)
     for path in (WORKER, ASSETS / "index.html", *assets):
         if not path.is_file():
@@ -1001,16 +998,13 @@ def main(argv=None):
     profile = args.profile_dir or settings["profile_dir"]
     profile = Path(profile).resolve(strict=True) if profile else None
     if args.check:
-        with exe.open("rb") as image:
-            if hashlib.file_digest(image, "sha256").hexdigest() != IMAGE_SHA256:
-                raise ValueError("当前 Steam 游戏不属于已核对的求解器版本。")
         if args.in_game:
             from route_hud_web import EDGE
             if not EDGE.is_file():
                 raise ValueError("找不到 Microsoft Edge。")
             __import__("PIL.Image")
             __import__("websocket")
-        print(f"Steam {STEAM_BUILD} · 引擎 {ENGINE_BUILD} · 游戏版本与运行文件检查通过。")
+        print(f"Steam {steam_build} · 引擎 {ENGINE_BUILD} · 游戏版本与运行文件检查通过。")
         return 0
     if BUNDLED:
         storage_budget.ROOT = DATA_ROOT
@@ -1018,13 +1012,13 @@ def main(argv=None):
     storage_budget.install()
     storage_budget.batch(RENDERER_WRITE_BUDGET + 50_000_000 if args.in_game else 155_000_000)
     if args.in_game:
-        return run_hud(exe, folder, profile)
+        return run_hud(exe, folder, profile, steam_build)
     matches = matching_games(exe)
     if len(matches) != 1:
         raise ValueError("请先打开所选 Steam 游戏。需要找到唯一的正在运行的进程。")
-    memory = SoloMemory(matches[0], exe)
+    memory = SoloMemory(matches[0], exe, steam_build)
     try:
-        print(f"Steam {STEAM_BUILD} · 引擎 {ENGINE_BUILD} · {IMAGE_SHA256}", file=sys.stderr, flush=True)
+        print(f"Steam {steam_build} · 引擎 {ENGINE_BUILD} · {IMAGE_SHA256}", file=sys.stderr, flush=True)
         return run(memory, folder, profile, probe=args.probe, verify_window=args.verify_window)
     finally:
         memory.close()

@@ -11,6 +11,9 @@ import time
 
 from save_fields import fields_bytes
 
+# The Mod Manager release updated the Steam app, with the same Windows game depot.
+STEAM_BUILDS = ("26437048", "27064903")
+
 
 def select_folder(title, start=None):
     root = None
@@ -75,7 +78,7 @@ def manifest_fields(path):
     )}
 
 
-def find_steam_game(expected_build, expected_hash=None):
+def find_steam_game(expected_builds, expected_hash=None):
     incompatible = []
     for library in steam_library_roots():
         common = (library / "steamapps/common").resolve()
@@ -86,12 +89,7 @@ def find_steam_game(expected_build, expected_hash=None):
             folder = (common / fields["installdir"]).resolve()
             if folder.parent != common:
                 continue
-            exe = steam_install(folder, expected_build)
-            if expected_hash:
-                with exe.open("rb") as image:
-                    if hashlib.file_digest(image, "sha256").hexdigest() != expected_hash:
-                        incompatible.append("游戏可执行文件与已核对的 Steam 版不一致。")
-                        continue
+            steam_install(folder, expected_builds, expected_hash)
             return folder
         except ValueError as error:
             incompatible.append(str(error))
@@ -102,7 +100,7 @@ def find_steam_game(expected_build, expected_hash=None):
     return None
 
 
-def steam_install(folder, expected_build):
+def steam_install(folder, expected_builds, expected_hash=None):
     exe = (folder / "_windows/win64/Darkest.exe").resolve(strict=True)
     for parent in folder.parents:
         acf = parent / "appmanifest_262060.acf"
@@ -111,9 +109,14 @@ def steam_install(folder, expected_build):
         pairs = manifest_fields(acf)
         if pairs.get("appid") != "262060" or (parent / "common" / pairs.get("installdir", "")).resolve() != folder:
             raise ValueError("清单与所选游戏目录不匹配。")
-        if pairs.get("buildid") != expected_build:
-            raise ValueError(f"Steam 当前登记 Build ID 为 {pairs.get('buildid')}，本次目标为 {expected_build}。")
-        return exe
+        steam_build = pairs.get("buildid")
+        if steam_build not in expected_builds:
+            raise ValueError(f"Steam 当前登记 Build ID 为 {steam_build}，支持 {', '.join(expected_builds)}。")
+        if expected_hash:
+            with exe.open("rb") as image:
+                if hashlib.file_digest(image, "sha256").hexdigest() != expected_hash:
+                    raise ValueError("游戏可执行文件与已核对的 Steam 版不一致。")
+        return exe, steam_build
     raise ValueError("未找到与所选游戏目录相符的 Steam 应用清单。请选择库里的 DarkestDungeon 文件夹。")
 
 

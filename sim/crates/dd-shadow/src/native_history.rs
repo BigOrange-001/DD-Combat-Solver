@@ -307,14 +307,13 @@ impl Input {
                 ("affliction_type_id", row.affliction),
                 ("virtue_type_id", row.virtue),
             ] {
-                let value = state
-                    .properties
-                    .original(&actor.document)?
-                    .string(&format!("{}/{field}", actor.path))?;
+                let crate::native_schema::Value::String(value) = state.properties.value(
+                    &actor.document, &format!("{}/{field}", actor.path),
+                )? else { return Err("invalid original Hero trait field".into()); };
                 if (if value.is_empty() {
                     0
                 } else {
-                    dd_data::dson013::hash(&value)
+                    dd_data::dson013::hash(value)
                 }) != hash
                 {
                     return Err(

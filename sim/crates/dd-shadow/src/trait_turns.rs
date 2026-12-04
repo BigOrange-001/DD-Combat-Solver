@@ -825,7 +825,7 @@ fn actout_available(
     let previous = state.input_context.last_combat_actout
         .filter(|id| *id < 15).ok_or("无法预测: previous start-turn act-out marker missing")?;
     let mut disabled = false;
-    for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters) {
+    for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none()) {
         for modifier in game.monster_document(&enemy.class)?.records_keyed("battle_modifier") {
             disabled |= modifier.param("disabled_act_out_combat_start_turn_types")
                 .is_some_and(|p| p.values.iter().any(|v| v.text == name));
@@ -1327,7 +1327,7 @@ fn change_pos(
         .filter(|n| *n < 15)
         .ok_or("无法预测: ChangePos previous act-out missing or invalid")?;
     let mut disabled = false;
-    for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters) {
+    for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none()) {
         let doc = game.monster_document(&enemy.class)?;
         for modifier in doc.records_keyed("battle_modifier") {
             disabled |= modifier.param("disabled_act_out_combat_start_turn_types")
@@ -1509,7 +1509,7 @@ fn self_relief(
     if selected.data.number_value != 0.0 || selected.data.string_value != "HealStressVirtued" {
         return Err("无法预测: StressHealSelf effect data not aligned".into());
     }
-    for enemy in state.actors.iter().filter(|a| a.key.side == Side::Monsters) {
+    for enemy in state.actors.iter().filter(|a| a.key.side == Side::Monsters && a.hero.is_none()) {
         let doc = game.monster_document(&enemy.class)?;
         let modifiers = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if modifiers.len() > 1 {

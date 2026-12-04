@@ -534,13 +534,15 @@ pub(crate) fn replace_class(
     };
     let reset_hp = set_flag("set_monster_class_reset_hp")?;
     let reset_buffs = set_flag("set_monster_class_reset_buffs")?;
-    let retained = steam && !cocoon && !reset_hp && !reset_buffs
+    let hero_change = steam && !cocoon && pending.performer.side == Side::Heroes
+        && dd_data::combat::text(raw, "target")? == "target";
+    let inline_change = hero_change || (steam && !cocoon && !reset_buffs
         && set_flag("set_monster_class_reset_scale")?
-        && set_flag("set_monster_class_clear_monster_brain_cooldowns")?;
+        && set_flag("set_monster_class_clear_monster_brain_cooldowns")?);
     if pending.target.side != Side::Monsters || pending.critical
         || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str())
-            && !((cocoon || retained) && class_flags.contains(&param.name.as_str()))
-            && !(retained && param.name == "set_monster_class_carry_over_hp_min_percent"))
+            && !((cocoon || inline_change) && class_flags.contains(&param.name.as_str()))
+            && !(inline_change && param.name == "set_monster_class_carry_over_hp_min_percent"))
     {
         return Err("无法预测: alternate Monster class replacement".into());
     }
@@ -557,13 +559,19 @@ pub(crate) fn replace_class(
             let mut total = 0.0;
             let mut options = Vec::new();
             for (class, chance) in classes.values.iter().zip(&chances.values) {
-                let weight = crate::native_number::darkest(&chance.text)?;
+                // The Steam class table reads scalars, including the numeric
+                // prefix of a token with a percent suffix.
+                let weight = if hero_change {
+                    crate::native_number::darkest(chance.text.trim_end_matches('%'))?
+                } else {
+                    crate::native_number::darkest(&chance.text)?
+                };
                 if weight <= 0.0 { return Err("invalid Monster class change weight".into()); }
                 total += weight;
                 options.push((total, class.text.as_str()));
             }
             let sample = state.rng.draw("Battle", "Monster class change selection", Call::Uniform)?
-                .parse::<f32>()? * total;
+                .parse::<f32>()? * if hero_change { 1.0 } else { total };
             options.iter().find(|(bound, _)| *bound > sample).or_else(|| options.last())
                 .ok_or("Monster class draw outside table")?.1
         } else {
@@ -578,14 +586,22 @@ pub(crate) fn replace_class(
         let mut enemies = crate::reinforcements::enemy_rows(state)?;
         let (actor, old) = enemies.iter_mut().find(|(actor, _)| actor.key == pending.target)
             .ok_or("Monster class replacement actor absent")?;
-        if definition.size != actor.definition.size || actor.hero.is_some() {
+        let old_size = actor.definition.size;
+        if hero_change && definition.size > old_size && actor.hero.is_none() {
+            // Even a replacement too large for the current body uses the
+            // class selection draw above.
+            return Ok(crate::effects::Applied { name: pending.name.clone(), target: pending.target,
+                cached_roll: pending.roll, threshold, accepted: false,
+                stress_before: None, stress_after: None, buff: None });
+        }
+        if (!hero_change && definition.size != old_size) || actor.hero.is_some() {
             return Err("无法预测: Monster class replacement changes formation layout".into());
         }
         let had_mode_guard = actor.definition.mechanics.boss.modes.iter()
             .any(|mode| !mode.guard_families.is_empty());
         let mode_guard = definition.mechanics.boss.modes.iter().find(|mode| mode.initial)
             .map(|mode| mode.guard_families.clone()).unwrap_or_default();
-        let mut row = if reset_hp {
+        let mut row = if reset_hp && !inline_change {
             if cocoon && let Some(rng) = state.input_context.auxiliary_rng.as_mut() {
                 // Existing-body class changes call the actor presentation
                 // replacement at 5e0cd0 before using the same auxiliary
@@ -622,33 +638,52 @@ pub(crate) fn replace_class(
                 }
             }
             row
-        } else if retained {
+        } else if inline_change {
             let floor = raw.param("set_monster_class_carry_over_hp_min_percent")
                 .map(|_| dd_data::combat::number(raw, "set_monster_class_carry_over_hp_min_percent"))
                 .transpose()?.unwrap_or(0.0);
-            let resolver = crate::combat_stats::Resolver::new(game)?;
-            let old_maximum = resolver.hp_reaction_maximum(state, actor)?;
-            // The sampled retained-body replacement has a full old body.
-            // The native absolute clamp and percentage floor coincide here.
-            if !(0.0..=1.0).contains(&floor) || old_hp < old_maximum || actor.is_corpse()
-                || old.at("data/death_class").is_ok() {
-                return Err("无法预测: retained Monster class change needs the old HP carry-over inputs".into());
+            let ordinary_corpse_definition = hero_change && actor.definition.corpse.is_some()
+                && !actor.definition.mechanics.boss.death.transform_instead
+                && actor.definition.mechanics.boss.death.carry_min.is_none();
+            if !(0.0..=1.0).contains(&floor) || !old_hp.is_finite() || old_hp <= 0.0 || actor.is_corpse()
+                || old.at("data/death_class").is_ok() && !ordinary_corpse_definition
+            {
+                return Err("无法预测: alternate living Monster class change".into());
             }
             if let Some(rng) = state.input_context.auxiliary_rng.as_mut() {
                 rng.uniform();
             }
             let born = class_spawn_node(state, game, class, actor.key.guid, true)?;
-            if !matches!(born.at("data/actor/current_hp")?.value()?,
-                Value::Float32 { value, .. } if f64::from(old_hp) >= *value) {
-                return Err("无法预测: retained Monster class change raises maximum HP".into());
-            }
+            let Value::Float32 { bits, .. } = born.at("data/actor/current_hp")?.value()? else {
+                return Err("Invalid replacement Monster maximum HP".into());
+            };
+            let mut form = actor.clone();
+            form.class = class.to_owned();
+            form.definition = definition.clone();
+            let maximum = if !hero_change || reset_buffs || definition.skills.is_empty() {
+                f32::from_bits(*bits)
+            } else {
+                crate::combat_stats::Resolver::new(game)?.hp_reaction_maximum(state, &form)?
+            };
+            // This flag combination retains absolute HP up to the new
+            // maximum, or resets HP when explicitly requested.
+            let hp = if reset_hp { maximum } else { old_hp.min(maximum) };
             let mut row = old.clone();
             row.at_mut("data/monster_class")?.set(Value::String(class.into()))?;
-            for field in ["name", "current_hp", "current_mode_id"] {
+            row.at_mut("data/actor/current_hp")?.set(float(hp))?;
+            for field in ["name", "current_mode_id"] {
                 let path = format!("data/actor/{field}");
                 row.at_mut(&path)?.set(born.at(&path)?.value()?.clone())?;
             }
-            initialize_cooldowns(row.at_mut("data/monster_brain")?, &definition.skills)?;
+            if reset_buffs {
+                for field in ["buff_group", "actor_dot"] {
+                    let path = format!("data/actor/{field}");
+                    *row.at_mut(&path)? = born.at(&path)?.clone();
+                }
+            }
+            if set_flag("set_monster_class_clear_monster_brain_cooldowns")? {
+                initialize_cooldowns(row.at_mut("data/monster_brain")?, &definition.skills)?;
+            }
             let fields = row.at_mut("data")?.children_mut()?;
             fields.retain(|node| node.name != "death_class");
             if let Ok(death_class) = born.at("data/death_class") {
@@ -711,12 +746,23 @@ pub(crate) fn replace_class(
             };
             crate::monster_life::refresh_death_class(state, actor.key, hash, damage)?;
         }
+        let shrink = definition.size < old_size;
         actor.definition = definition;
         actor.class = class.into();
         *old = row;
         if reset_buffs { state.live_runtime_buffs.remove(&pending.target); }
-        crate::reinforcements::store_enemies(state, enemies)?;
-        if (cocoon || retained) && set_flag("set_monster_class_clear_initative")? {
+        if shrink {
+            state.input_context.replacement_ranks_dirty = true;
+        }
+        if state.input_context.replacement_ranks_dirty {
+            crate::reinforcements::store_enemies_at_current_ranks(state, enemies)?;
+        } else {
+            crate::reinforcements::store_enemies(state, enemies)?;
+        }
+        if (cocoon || inline_change) && set_flag("set_monster_class_clear_initative")? {
+            // The in-flight action still owns the current slot. Steam's
+            // after-turn mode/aura callback sees the transformed
+            // Monster there, while its other initiatives are cleared.
             let cursor = state.context.cursor as usize;
             for (index, slot) in state.queue.iter_mut().enumerate() {
                 if slot.actor == Some(pending.target) && !(steam && index == cursor) {

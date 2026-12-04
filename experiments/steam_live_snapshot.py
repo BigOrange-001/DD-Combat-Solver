@@ -15,9 +15,9 @@ from bootstrap_preflight import running_darkest_images
 from dev_process import K
 from inspect_pe import PE
 from storage_budget import batch
-from steam_save_observer import select_folder, steam_install
+from steam_save_observer import STEAM_BUILDS, select_folder, steam_install
 
-STEAM_BUILD = "26437048"
+CALIBRATION_STEAM_BUILD = STEAM_BUILDS[0]
 ENGINE_BUILD = 28385
 IMAGE_SHA256 = "f9d914ca1d7d9ad3ff4f151a46e4853e532ce1f5f109f700b0c1381a3f7e0d12"
 ROOT_RVA = 0x118E2C8
@@ -45,11 +45,12 @@ SKILL_STRIDE = 0x510
 
 
 class SoloMemory:
-    def __init__(self, pid, exe):
+    def __init__(self, pid, exe, steam_build=CALIBRATION_STEAM_BUILD):
         image = PE(exe)
         if hashlib.sha256(image.data).hexdigest() != IMAGE_SHA256:
             raise ValueError("此 Steam 可执行文件的 SHA-256 与已核对版本不同。")
         self.image = image
+        self.steam_build = steam_build
         self.pid = pid
         self.handle = K.OpenProcess(0x410, False, pid)
         if not self.handle:
@@ -973,7 +974,7 @@ def capture_battle_observation(memory, runtime):
     current, = struct.unpack_from("<Q", runtime, 208 + 32 * battle["cursor"])
     return {
         "schema": 1,
-        "steam_build": STEAM_BUILD,
+        "steam_build": memory.steam_build,
         "exe_sha256": IMAGE_SHA256,
         "engine_build": ENGINE_BUILD,
         "quest_id": quest_id,

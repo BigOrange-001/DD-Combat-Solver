@@ -756,6 +756,11 @@ fn execute(
                     critical_multiplier: None,
                 });
             }
+            let result = crate::effect_dispatch::apply_hero_results(
+                &mut next, game, skill, actor.key, &effect_rolls, false,
+            )?;
+            effects.extend(result.effects);
+            queued.extend(result.deferred);
             let groups = if mode_skill.is_some() || state.steam_qualification.is_some() {
                 // The heal callbacks enqueue critical relief before the
                 // skill's own effects. Group planning must preserve that FIFO.
@@ -950,6 +955,11 @@ fn execute(
             let result = &results.last().unwrap().result;
             effect_rolls.push(EffectRoll::attack(*target, result));
         }
+        let result_phase = crate::effect_dispatch::apply_hero_results(
+            &mut next, game, skill, actor.key, &effect_rolls, does_damage,
+        )?;
+        effects.extend(result_phase.effects);
+        let result_kills = result_phase.kills;
         // Original5a2a76 / Steam5be482 removes temporary skill Buffs
         // after building the results, before returning to the caller.
         crate::skill_buffs::clear_selected(&mut next)?;
@@ -1000,14 +1010,18 @@ fn execute(
         let mut deferred_killing_relief = Vec::new();
         for target_result in &results {
             let result = &target_result.result;
-            if !result.hit {
+            if !result.hit || crate::effect_dispatch::result_target_removed(&next, target_result.target) {
                 continue;
             }
-            let target = state
-                .actors
+            let result_killed = result_kills.contains(&target_result.target);
+            let target = if result_kills.is_empty() { &state.actors } else { &next.actors }
                 .iter()
                 .find(|a| a.key == target_result.target)
-                .ok_or("native damage target missing")?;
+                .ok_or("native damage target missing")?.clone();
+            let target = &target;
+            if result_killed && (!does_damage || !target.is_corpse()) {
+                continue;
+            }
             if target
                 .definition
                 .mechanics
@@ -1032,7 +1046,8 @@ fn execute(
             // multiplier. Negative monster HP remains until death handling;
             // clamping it here would invent a native lifecycle state.
             let received = if does_damage {
-                (result.damage * resolver.damage_received(state, actor, target, skill)?).round()
+                let damage_state = if result_killed { &next } else { state };
+                (result.damage * resolver.damage_received(damage_state, actor, target, skill)?).round()
             } else { 0.0 };
             if does_damage && crate::health_damage_block::consume(&mut next, target, received, 4)? {
                 damage_changes.push(DamageChange { target: target.key, hp_before: before, hp_after: before, pending_death: false });
@@ -1055,7 +1070,7 @@ fn execute(
                 damage_changes.push(DamageChange { target: target.key, hp_before: before, hp_after, pending_death: false });
                 continue;
             }
-            let lethal_monster = route && does_damage && before > 0.0 && after <= 0.0
+            let lethal_monster = !result_killed && route && does_damage && before > 0.0 && after <= 0.0
                 && target.hero.is_none() && !crate::monster_life::awaits_death_skill(&next, target);
             let pending_burn = if lethal_monster {
                 let live_target = next.actors.iter().find(|entry| entry.key == target.key)
@@ -1149,7 +1164,9 @@ fn execute(
                     });
                 }
             }
-            if does_damage && after <= 0.0 && !crate::monster_life::awaits_death_skill(&next, target) {
+            if !result_killed && does_damage && after <= 0.0
+                && !crate::monster_life::awaits_death_skill(&next, target)
+            {
                 if defer_killing_relief {
                     deferred_killing_relief.push(target.key);
                 } else {
@@ -1232,6 +1249,15 @@ fn execute(
             complete_decision = true;
             return Ok(());
         }
+        if next.steam_qualification.is_some() && skill.target.multi && !skill.target.friendly
+            && damage_changes.iter().any(|change| change.pending_death)
+            && skill.effects.iter().any(|effect| game.effect_source(&effect.name).is_ok_and(|raw|
+                effect.target == dd_data::combat::EffectTarget::Performer
+                    && raw.param("requires_kill_target").is_some()
+                    && crate::effects::flag(raw, "requires_kill_target") == Ok(true)))
+        {
+            crate::movement::compact_attack_deaths(&mut next, game)?;
+        }
         let effect_groups=crate::effects::plan_vector_results(
             &next,
             game,
@@ -1240,6 +1266,7 @@ fn execute(
             &effect_rolls,
         )?;
         if effect_groups.len()!=results.len(){return Err("无法预测: native effect result boundaries differ".into())}
+        queued.extend(result_phase.deferred.iter().cloned());
         queued.extend(effect_groups.iter().flatten().cloned());
         enum DeferredAttack<'a> {
             Skill(Cow<'a, dd_data::combat::Skill>, Cow<'a, crate::effects::Pending>),
@@ -1247,7 +1274,9 @@ fn execute(
             Reactive(crate::trinket_events::ReactiveEffect),
             Counter(usize, crate::riposte::HeroCounterEffect),
         }
-        let mut deferred = Vec::new();
+        let mut deferred: Vec<_> = result_phase.deferred.iter()
+            .map(|effect| DeferredAttack::Skill(Cow::Borrowed(skill), Cow::Borrowed(effect)))
+            .collect();
         let mut trinkets = crate::trinket_events::SkillEffects::collect(&next, game, actor.key, skill)?;
         crate::movement::begin_forced_moves(&mut next);
         let mut critical_class_dispatched=false;
@@ -1265,17 +1294,22 @@ fn execute(
             }
             // The native TargetData retains its pointer when the lethal
             // hit ends Siren control. That single recipient has rejoined.
-            let added = crate::effects::plan_attack_buff_effects(
-                &next, game, skill, actor.key,
-                target_result.target, &target_result.result,
-            )?;
+            let result_removed = crate::effect_dispatch::result_target_removed(&next, target_result.target)
+                || does_damage && result_kills.contains(&target_result.target);
+            let added = if result_removed {
+                Vec::new()
+            } else {
+                crate::effects::plan_attack_buff_effects(
+                    &next, game, skill, actor.key, target_result.target, &target_result.result,
+                )?
+            };
             for pending in group {
                 let raw = game.effect_source(&pending.name)?;
                 // RequiresKillTarget is a per-TargetData dispatch predicate
                 // (5c0063), evaluated before queueing the performer effect.
-                if raw.param("requires_kill_target").is_some()
-                    && crate::effects::flag(raw, "requires_kill_target")?
-                    && (!damage_changes.iter().any(|change| change.target == target_result.target
+                let kill_gate = raw.param("requires_kill_target").is_some()
+                    && crate::effects::flag(raw, "requires_kill_target")?;
+                if kill_gate && (!damage_changes.iter().any(|change| change.target == target_result.target
                         && change.pending_death && change.hp_before > 0.0)
                         || state.actors.iter().any(|actor| actor.key == target_result.target
                             && actor.class.starts_with("corpse_")))
@@ -1283,7 +1317,9 @@ fn execute(
                     continue;
                 }
                 if raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")? {
-                    class_effects_seen.insert(pending.name.clone());
+                    if !class_effects_seen.insert(pending.name.clone()) && kill_gate {
+                        continue;
+                    }
                 }
                 if crate::effects::flag(raw,"queue")? {
                     deferred.push(DeferredAttack::Skill(Cow::Borrowed(skill), Cow::Borrowed(pending)));
@@ -1312,6 +1348,9 @@ fn execute(
                 effects.push(crate::effects::apply(&mut next, game, skill, pending)?);
             }
             queued.extend(added);
+            if result_removed {
+                continue;
+            }
             if target_result.result.critical && next.steam_qualification.is_some() {
                 let (now, later) = crate::critical::steam_class_events(
                     &mut next, game, skill, actor.key, target_result, &mut class_effects_seen)?;
@@ -1496,6 +1535,7 @@ fn execute(
         for key in reflected_deaths {
             if !dead.contains(&key) { dead.push(key); }
         }
+        crate::monster_life::append_effect_deaths(&mut next, &mut dead)?;
         crate::action_context::finish_limited_use(&mut next,actor.key,skill)?;
         if route && next.steam_qualification.is_some() && crate::lifecycle::has_fallen_heroes(&next)? {
             crate::lifecycle::settle_steam_hero_deaths(&mut next, game, Some(skill))?;
@@ -1504,7 +1544,12 @@ fn execute(
                 return Ok(());
             }
         }
-        if crate::victory::try_finish(&mut next, game, &dead)? {
+        let victory_deaths = if result_kills.is_empty() {
+            Cow::Borrowed(dead.as_slice())
+        } else {
+            Cow::Owned(result_kills.iter().chain(&dead).copied().collect::<Vec<_>>())
+        };
+        if crate::victory::try_finish(&mut next, game, &victory_deaths)? {
             complete_decision = true;
             return Ok(());
         }

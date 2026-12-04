@@ -207,7 +207,14 @@ pub(crate) fn targets(state:&BattleState,game:&GameData,actor:&Actor,skill:&Skil
     supported_skill(skill)?;require_plain_guard_stats(state,actor)?;
     let mut keys=vec![];
     for target in state.actors.iter().filter(|a|a.key.side==actor.key.side&&a.key!=actor.key){
-        if state.hp(target.key)?<=0.0||!skill.target.ranks.iter().any(|r|target.formation_mask&(1<<(*r-1))!=0){continue}
+        if !skill.target.ranks.iter().any(|r|target.formation_mask&(1<<(*r-1))!=0){continue}
+        if target.hero.is_some() && state.steam_qualification.is_some() {
+            if !crate::lifecycle::hero_is_dead(state, target)? {
+                keys.push(target.key);
+            }
+            continue;
+        }
+        if state.hp(target.key)?<=0.0{continue}
         let doc=game.monster_document(&target.class)?;
         let records=doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if records.len()!=1{return Err("无法预测: Monster guard target flags absent/ambiguous".into())}

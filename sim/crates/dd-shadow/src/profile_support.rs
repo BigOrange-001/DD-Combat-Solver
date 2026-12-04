@@ -261,12 +261,13 @@ fn heroes_inner(
             .iter()
             .map(|s| (s.id.as_str(), s.trained_rank))
             .collect::<Vec<_>>();
-        let definition = game.hero_ranked(
-            &class,
-            weapon_rank as usize,
-            armour_rank as usize,
-            &selection,
-        )?;
+        let observed = steam.is_some_and(|observation| selection.iter().all(|(id, rank)|
+            observation.equipped_rank(guid, &class, id) == Some(*rank)));
+        let definition = if observed {
+            game.hero_ranked_observed(&class, weapon_rank as usize, armour_rank as usize, &selection)?
+        } else {
+            game.hero_ranked(&class, weapon_rank as usize, armour_rank as usize, &selection)?
+        };
         let native_riposte=game.native_hero_riposte(&class,&definition.stats)?.map(Box::new);
         output.push(Hero {
             snapshot_index: index,

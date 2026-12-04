@@ -274,9 +274,14 @@ pub(crate) fn rank_target(
     use dd_data::combat::text;
     let raw = game.effect_source(&pending.name)?;
     let allowed = ["name", "target", "chance", "performer_rank_target", "clear_rank_target",
-                   "on_hit", "on_miss", "apply_with_result"];
-    if performer.key.side != Side::Monsters
-        || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
+                   "on_hit", "on_miss", "apply_with_result", "queue"];
+    let hero_clear_result = state.steam_qualification.is_some() && performer.hero.is_some()
+        && performer.key == target.key && raw.param("clear_rank_target").is_some()
+        && raw.param("apply_with_result").is_some() && crate::effects::flag(raw, "apply_with_result")?
+        && !crate::effects::flag(raw, "queue")?;
+    if (performer.key.side != Side::Monsters && !hero_clear_result)
+        || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str())
+            || (!hero_clear_result && param.name == "queue"))
     {
         return Err("无法预测: alternate rank target effect".into());
     }
