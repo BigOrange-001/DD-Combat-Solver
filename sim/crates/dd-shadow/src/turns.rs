@@ -369,6 +369,15 @@ pub fn finish_actor(
     game: &dd_data::combat::GameData,
     key: ActorKey,
 ) -> Result<Vec<DurationChange>, String> {
+    finish_actor_with_captor_callbacks(state, game, key, false)
+}
+
+pub(crate) fn finish_actor_with_captor_callbacks(
+    state: &mut BattleState,
+    game: &dd_data::combat::GameData,
+    key: ActorKey,
+    captor_callbacks_done: bool,
+) -> Result<Vec<DurationChange>, String> {
     if !state.input_context.pending_reflection.is_empty() {
         return Err("无法预测: pending reflection missed the native after-turn phase".into());
     }
@@ -386,13 +395,13 @@ pub fn finish_actor(
     let actor = state.actors.iter().find(|a| a.key == key).cloned();
     let monster_bonus = key.side == crate::battle_state::Side::Monsters
         && (state.input_context.boss_rules() || actor.as_ref()
-            .is_some_and(|actor| crate::initiative::supports_corpse_bonus(state, actor)));
+            .is_some_and(|actor| crate::initiative::supports_corpse_bonus(state, actor) || crate::initiative::registered_bonus_slot(state, actor)));
     if state.queue[state.context.cursor as usize].is_bonus != 0 && !monster_bonus
     {
         return Err("无法预测: bonus-turn completion not aligned".into());
     }
     let steam = state.steam_qualification.is_some();
-    if steam {
+    if steam && !captor_callbacks_done {
         // Native phase 37 (captor upkeep) and phase 38 (release and
         // companion recovery) drain before the phase 39 burn callback.
         crate::captor011::upkeep(state, game)?;
@@ -516,7 +525,7 @@ pub fn finish_actor(
         if actor.is_corpse() {
             continue;
         }
-        let dead = if key.side == crate::battle_state::Side::Heroes {
+        let dead = if actor.hero.is_some() {
             crate::lifecycle::hero_is_dead(state, actor)?
         } else {
             state.hp(key)? <= 0.0 && !crate::monster_life::awaits_death_skill(state, actor)
@@ -681,7 +690,7 @@ pub fn ready_ordinary_monster(
 ) -> Result<(), String> {
     let actor = state.current_actor()?.clone();
     if state.context.phase == 24 && (state.input_context.boss_rules()
-        || crate::initiative::supports_corpse_bonus(state, &actor))
+        || crate::initiative::supports_corpse_bonus(state, &actor) || crate::initiative::registered_bonus_slot(state, &actor))
         && actor.key.side == crate::battle_state::Side::Monsters && actor.hero.is_none()
         && state.queue[state.context.cursor as usize].is_bonus == 1
     {
@@ -716,5 +725,23 @@ pub fn ready_ordinary_monster(
         .properties
         .set(&actor.document, &path, Value::Uint32(count))?;
     state.context.phase = 25;
+    if state.input_context.steam_boss_rules && actor.hero.is_some() {
+        crate::controlled011::before_action(state, game)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resume_after_skill(
+    state: &mut BattleState, actor: ActorKey, skill: &dd_data::combat::Skill,
+) -> Result<(), String> {
+    if state.steam_qualification.is_some() && let Some(limit) = skill.tactical.per_turn_limit {
+        let used = crate::action_context::uses_this_turn_for_native_hero(state, actor, &skill.id)?;
+        if used >= limit.into() {
+            crate::skill_buffs::clear_retained_skill(state, actor);
+        }
+    }
+    let seed = state.rng.snapshot()["Battle"];
+    state.properties.set("battle-heroes", "/base_root/battle/seed", Value::Int32(seed as i32))?;
+    state.context.phase = 29;
     Ok(())
 }

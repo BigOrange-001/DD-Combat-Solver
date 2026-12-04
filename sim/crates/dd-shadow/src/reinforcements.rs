@@ -124,6 +124,26 @@ pub(crate) fn store_enemies(state: &mut BattleState, mut enemies: Vec<(Actor, No
     crate::movement::after_rerank(state, &before, Side::Monsters)
 }
 
+pub(crate) fn steam_spawn_row(state: &mut BattleState, game: &GameData, class: &str) -> Result<(Actor, Node), String> {
+    let guid = allocate_monster_guid(state)?.guid;
+    let row = crate::monster_spawn::steam_ordinary_spawn_node(state, game, class, guid)?;
+    let definition = crate::prepared_data::monster(game, class)?;
+    Ok((Actor {
+        key: ActorKey { side: Side::Monsters, guid },
+        class: class.into(),
+        formation_mask: 0,
+        document: "battle-heroes".into(),
+        actor_path: String::new(),
+        path: String::new(),
+        hero_skill_rank_override: None,
+        immobilized: Some(false),
+        death_wildfire_spread: Some(false),
+        skip_combined_burn: Some(false),
+        hero: None,
+        definition,
+    }, row))
+}
+
 /// Construct the ranked wave before scheduling its settlement callback.
 pub(crate) fn prepare_ranked_summon(
     state: &mut BattleState,
@@ -391,8 +411,9 @@ pub(crate) fn skill_summon(
                     stress_before: None, stress_after: None, buff: None });
             }
         }
+        let mut removed = false;
         if explicit_rank.is_none() {
-            let removed = remove_one_summon_rank(state, game, &mut actors, previous_rank.is_some())?;
+            removed = remove_one_summon_rank(state, game, &mut actors, previous_rank.is_some())?;
             if collector.is_some() && !removed
                 && actors.iter().map(|(actor, _)| usize::from(actor.definition.size)).sum::<usize>() >= 4
             {
@@ -402,12 +423,13 @@ pub(crate) fn skill_summon(
             }
         }
         let definition = crate::prepared_data::monster(game, class)?;
-        if ectoplasm && actors.iter().map(|(actor, _)| usize::from(actor.definition.size)).sum::<usize>()
+        if (ectoplasm || state.steam_qualification.is_some() && !removed)
+            && actors.iter().map(|(actor, _)| usize::from(actor.definition.size)).sum::<usize>()
             + usize::from(definition.size) > 4
         {
-            // The occupied ranks did not leave enough room. Install any corpse
-            // removal already performed by the ordinary summon path.
-            store_enemies(state, actors)?;
+            // The native no-room branch keeps the class draw and exits before
+            // actor creation. Preserve any earlier Ectoplasm corpse removal.
+            if ectoplasm { store_enemies(state, actors)?; }
             return Ok(crate::effects::Applied { name: pending.name.clone(), target: pending.target,
                 cached_roll: pending.roll, threshold: chance, accepted: false,
                 stress_before: None, stress_after: None, buff: None });
@@ -477,7 +499,7 @@ fn skill_spawn(
             return Err("无法预测: nonordinary summon companion relation".into());
         }
         let ids = &companion.param("buffs").ok_or("companion Buff list missing")?.values;
-        let provider = dd_data::dson013::hash(&controller.definition.mechanics.family);
+        let provider = controller.key.guid;
         let next_guid = row.at_mut("data/actor/buff_group_next_guid")?;
         let Value::Uint32(first) = *next_guid.value()? else { return Err("invalid companion Buff allocator".into()); };
         let end = first.checked_add(u32::try_from(ids.len()).map_err(|_| "companion Buff count overflow")?)
@@ -639,7 +661,13 @@ fn roll_summon_initiative(state: &mut BattleState, game: &GameData) -> Result<u3
 fn add_summon_initiative_for(state: &mut BattleState, game: &GameData, key: ActorKey, roll: u32) -> Result<(), String> {
     let actor = state.actors.iter().find(|actor| actor.key == key).ok_or("summoned initiative actor absent")?;
     let resolver = crate::combat_stats::Resolver::new(game)?;
-    let speed = resolver.initiative_speed(state, actor)?;
+    let speed = if state.steam_qualification.is_some() {
+        // Summoning adds the newborn's first initiative before the raid
+        // assigns lighting and modifier Buffs.
+        resolver.base_initiative_speed(actor)?
+    } else {
+        resolver.initiative_speed(state, actor)?
+    };
     let mut priority = roll as f32 + speed * f32::from_bits(0x3f8020c5);
     if state.steam_qualification.is_some() {
         let current = state.queue.get(state.context.cursor as usize)

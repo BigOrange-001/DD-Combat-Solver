@@ -87,6 +87,13 @@ pub(crate) fn save_queue_side(state: &mut BattleState, side: Side) -> Result<(),
 
 /// At the end of a turn, last-skill and guaranteed desires can schedule an
 /// immediate Monster follow-up. The next-turn boundary sees the amended list.
+pub(crate) fn registered_bonus_slot(state: &BattleState, actor: &crate::battle_state::Actor) -> bool {
+    state.steam_qualification.is_some() && actor.hero.is_none() && actor.key.side == Side::Monsters
+        && state.queue.get(state.context.cursor as usize).is_some_and(|slot|
+            slot.actor == Some(actor.key) && slot.is_bonus == 1 && (slot.skill_override == 0
+                || actor.definition.skills.iter().any(|skill| dd_data::dson013::hash(&skill.id) == slot.skill_override)))
+}
+
 pub(crate) fn supports_corpse_bonus(state: &BattleState, actor: &crate::battle_state::Actor) -> bool {
     state.steam_qualification.is_some() && actor.hero.is_none()
         && actor.definition.mechanics.brain.as_ref().is_some_and(has_corpse_bonus)
@@ -201,59 +208,76 @@ fn round_start_bonus(state: &mut BattleState, game: &GameData, queue: &mut Vec<Q
         // RoundStart for later actors in the same pre-turn pass.
         if !grants.is_empty() { break; }
         if state.hp(actor.key)? <= 0.0 { continue; }
-        if state.input_context.farm_wave.is_some()
+        if (state.input_context.steam_boss_rules || state.input_context.farm_wave.is_some())
             && let Some(brain) = &actor.definition.mechanics.brain
         {
-            let count = actors.iter().filter(|ally| ally.key.side == Side::Monsters).count() as u64;
-            let mut granted = false;
+            let enemy_count = actors.iter().filter(|ally| ally.key.side == Side::Monsters).count() as u64;
+            let hero_count = actors.len() as u64 - enemy_count;
+            let enemy_size = actors.iter().filter(|ally| ally.key.side == Side::Monsters
+                && (ally.hero.is_some() || !ally.definition.mechanics.boss.restrictions.no_brain_size))
+                .map(|ally| u64::from(ally.definition.size)).sum::<u64>();
             for desire in &brain.bonus_initiative_desires {
                 let data = &desire["data"];
-                if desire["type"] != "guaranteed" || data["is_pre_turn"] != true
-                    || data["is_round_start"] != true || data["is_post_turn"] != false
-                    || data["is_round_in_progress"] != false || data["is_round_finish"] != false
-                    || data["is_cooldown_enabled"] != true
+                if data["is_pre_turn"] != true || data["is_round_start"] != true
+                    || data["is_post_turn"] != false || data["is_round_in_progress"] != false
+                    || data["is_round_finish"] != false
                     || !data.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(key.as_str(),
                         "is_pre_turn" | "is_post_turn" | "is_round_start" | "is_round_in_progress" | "is_round_finish"
-                        | "is_cooldown_enabled" | "combat_skill_id_override" | "monsters_max")))
+                        | "is_cooldown_enabled" | "combat_skill_id_override" | "monsters_min" | "monsters_max"
+                        | "ally_base_class_id" | "ally_count_min" | "ally_count_max"
+                        | "round_min" | "round_max" | "heroes_min" | "heroes_max" | "monsters_size_limit"
+                        | "is_valid_if_stunned" | "ignore_if_stun" | "health_ratio_threshold" | "is_under_threshold")))
                 {
                     continue;
                 }
-                let max = data.get("monsters_max").map(|value| value.as_u64()
-                    .ok_or("invalid round-start bonus enemy count")).transpose()?;
-                let skill = data["combat_skill_id_override"].as_str()
-                    .filter(|id| !id.is_empty()).ok_or("missing round-start bonus skill")?;
-                if max.is_none_or(|limit| count <= limit)
-                    && accept_override(state, game, actor, data, Some(skill))?
+                let bound = |name: &str, default| {
+                    data.get(name).map_or(Ok(default), |value| {
+                        value.as_u64().ok_or("invalid round-start bonus count")
+                    })
+                };
+                // Round-opening actions evaluate the common bounds and stun gate before
+                // dispatching the specific desire callback.
+                if !(bound("round_min", 0)?..=bound("round_max", u64::MAX)?).contains(&u64::from(state.context.round))
+                    || !(bound("monsters_min", 0)?..=bound("monsters_max", u64::MAX)?).contains(&enemy_count)
+                    || !(bound("heroes_min", 0)?..=bound("heroes_max", u64::MAX)?).contains(&hero_count)
+                    || enemy_size > bound("monsters_size_limit", u64::MAX)?
+                    || data["is_valid_if_stunned"] == false
+                        && state.properties.float(&actor.document, &format!("{}/stunned", actor.actor_path))? > 0.0
                 {
-                    grants.push((actor.key, dd_data::dson013::hash(skill)));
-                    granted = true;
-                    break;
-                }
-            }
-            if granted { continue; }
-        }
-        if state.input_context.farm_wave.is_some() && actor.definition.mechanics.family == "foreman" {
-            let brain = actor.definition.mechanics.brain.as_ref().ok_or("round-start Foreman brain absent")?;
-            for desire in &brain.bonus_initiative_desires {
-                let data = &desire["data"];
-                if desire["type"] != "ally_actor_class_count" || data["is_pre_turn"] != true
-                    || data["is_round_start"] != true {
                     continue;
                 }
-                let class = data["ally_base_class_id"].as_str().ok_or("round-start bonus ally class absent")?;
-                let min = data["ally_count_min"].as_u64().ok_or("round-start bonus minimum ally count absent")?;
-                let max = data["ally_count_max"].as_u64().ok_or("round-start bonus maximum ally count absent")?;
-                // Steam 49fe31 counts the enemy party's base-class matches,
-                // including units still in the array, and excludes the performer.
-                let count = actors.iter().filter(|ally| ally.key.side == Side::Monsters && ally.key != actor.key
-                    && crate::monster_ai::matches_base_class(state, ally, class)).count() as u64;
+                match desire["type"].as_str() {
+                    Some("guaranteed") if data["is_cooldown_enabled"] == true
+                        || ["monsters_min", "monsters_max", "round_min", "round_max"]
+                            .iter().any(|key| data.get(key).is_some()) => {}
+                    Some("hp_ratio_threshold") => {
+                        if !bonus_hp_ratio_threshold(state, game, actor, state.hp(actor.key)?, data)? {
+                            continue;
+                        }
+                    }
+                    Some("ally_actor_class_count") => {
+                        let class = data["ally_base_class_id"].as_str()
+                            .ok_or("round-start bonus ally class absent")?;
+                        let min = data["ally_count_min"].as_u64()
+                            .ok_or("round-start bonus minimum ally count absent")?;
+                        let max = data["ally_count_max"].as_u64()
+                            .ok_or("round-start bonus maximum ally count absent")?;
+                        // Steam walks the physical enemy list and
+                        // excludes the performer from base-class matches.
+                        let count = actors.iter().filter(|ally| ally.key.side == Side::Monsters
+                            && ally.key != actor.key && crate::monster_ai::matches_base_class(state, ally, class))
+                            .count() as u64;
+                        if !(min..=max).contains(&count) { continue; }
+                    }
+                    _ => continue,
+                }
                 let skill = data["combat_skill_id_override"].as_str().filter(|id| !id.is_empty());
-                if (min..=max).contains(&count) && accept_override(state, game, actor, data, skill)? {
+                if accept_override(state, game, actor, data, skill)? {
                     grants.push((actor.key, skill.map_or(0, dd_data::dson013::hash)));
                     break;
                 }
             }
-            continue;
+            if !grants.is_empty() { continue; }
         }
         let (skill, size_limit) = match actor.definition.mechanics.family.as_str() {
             "prophet" => ("prophet_mark", None),
@@ -300,20 +324,34 @@ fn round_start_bonus(state: &mut BattleState, game: &GameData, queue: &mut Vec<Q
 }
 
 pub(crate) fn sort_after_summon(state: &mut BattleState) -> Result<(), String> {
+    sort_remaining_initiative(state, true)
+}
+
+fn previous_skill_performer(state: &BattleState) -> Result<Option<u32>, String> {
+    let uses = state.input_context.hero_skill_uses.as_deref()
+        .ok_or("无法预测: repeated Monster initiative history absent")?;
+    Ok(if let [use_] = uses { use_.actor.map(|key| key.guid) } else { None })
+}
+
+fn sort_remaining_initiative(
+    state: &mut BattleState, repeat_after_current: bool,
+) -> Result<(), String> {
     let cursor = state.context.cursor as usize;
     if cursor >= state.queue.len() {
-        return Err("missing current initiative for Steam summon".into());
+        return Err("missing current initiative for Steam reordering".into());
     }
-    // Steam 5a9050 sorts the whole queue when the cursor is zero or there
-    // is no tail. The repeat pass still begins after the current slot.
-    let start = cursor + 1;
-    let sort_start = if cursor != 0 && start < state.queue.len() { start } else { 0 };
+    let next_slot = cursor + 1;
+    let sort_start = if cursor != 0 && next_slot < state.queue.len() { next_slot } else { 0 };
     let tail = &mut state.queue[sort_start..];
     if tail.iter().any(|slot| !f32::from_bits(slot.priority_bits).is_finite()) {
-        return Err("invalid native summon initiative priority".into());
+        return Err("invalid native initiative priority".into());
     }
     sort_by_priority(tail);
-    let previous = state.queue[cursor].actor.map(|key| key.guid);
+    let (start, previous) = if repeat_after_current {
+        (next_slot, state.queue[cursor].actor.map(|key| key.guid))
+    } else {
+        (0, previous_skill_performer(state)?)
+    };
     separate_monster_turns(&mut state.queue, &state.actors, start, previous);
     save_queue_side(state, Side::Heroes)?;
     save_queue_side(state, Side::Monsters)
@@ -390,7 +428,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             && !(boss && actor.key.side == Side::Monsters && (2..=4).contains(&actor.definition.size))) {
             return Err("无法预测: end-of-round death/corpse/large-actor hooks".into());
         }
-        if actor.key.side == Side::Heroes && state.hp(actor.key)? == 0.0 {
+        if actor.hero.is_some() && state.hp(actor.key)? == 0.0 {
             crate::death_door::require_active(state, game, actor)?;
         }
         if actor.key.side == Side::Monsters
@@ -408,21 +446,26 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
         {
             return Err("无法预测: special Monster round initiatives".into());
         }
-        for key in [
-            "controlling_actor_guid",
-            "controlling_duration",
-        ] {
-            if state
-                .properties
-                .value(&actor.document, &format!("{}/{key}", actor.actor_path))?
-                != &Value::Uint32(0)
-            {
+        let control = state.properties.value(
+            &actor.document, &format!("{}/controlling_actor_guid", actor.actor_path),
+        )?;
+        let duration = state.properties.value(
+            &actor.document, &format!("{}/controlling_duration", actor.actor_path),
+        )?;
+        if control != &Value::Uint32(0) || duration != &Value::Uint32(0) {
+            let supported = steam && state.input_context.steam_boss_rules
+                && actor.key.side == Side::Monsters && actor.hero.is_some()
+                && matches!(duration, Value::Uint32(1 | 2))
+                && matches!(control, Value::Uint32(guid) if *guid != 0 && state.actors.iter().any(|source|
+                    source.hero.is_none() && source.key.side == Side::Monsters && source.key.guid == *guid
+                    && source.definition.mechanics.boss.controller_stress.is_some()));
+            if !supported {
                 return Err("无法预测: controlled actor round hook".into());
             }
         }
         // Steam 5a672f only ages shields with clock 10. The original
         // single-player shield grants use the default clock 7.
-        if !(state.steam_qualification.is_some() && actor.hero.is_some())
+        if !steam
             && crate::health_damage_block::count(state, actor)? != 0
         {
             return Err("无法预测: health damage block round hook".into());
@@ -432,12 +475,16 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             &format!("{}/current_mode_id", actor.actor_path),
         )?;
         if mode != &Value::Uint32(0) {
-            if actor.key.side == Side::Heroes {
+            if actor.hero.is_some() {
                 let Value::Uint32(id)=mode else{return Err("无法预测: Hero round mode type".into())};
                 crate::mode_effect::ordinary_hero_round_mode(game,&actor.class,*id)?;
             } else {
                 let Value::Uint32(mode) = mode else { return Err("invalid Monster round mode".into()); };
-                if !crate::mode_effect::plain_monster_mode(game, &actor.class, *mode)? {
+                // An offscreen mode changes target selection, leaving the
+                // class speed and initiative callbacks intact.
+                if !crate::mode_effect::plain_monster_mode(game, &actor.class, *mode)?
+                    && !(steam && crate::mode_effect::steam_mode_with_targetability(game, &actor.class, *mode)?)
+                {
                     return Err("无法预测: nonplain Monster mode initiative hooks".into());
                 }
             }
@@ -572,6 +619,45 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             return Ok(());
         }
     }
+    let (mut queue, repeats) = roll_queue(&mut next, game, round, boss, steam, None)?;
+    if !steam && !boss && !repeats && queue
+        .windows(2)
+        .any(|v| v[0].priority_bits == v[1].priority_bits)
+    {
+        let unique = queue.iter().filter_map(|slot| slot.actor.map(|actor| actor.guid))
+            .collect::<std::collections::BTreeSet<_>>();
+        let uses = next.input_context.hero_skill_uses.as_ref()
+            .ok_or("无法预测: tied initiative skill-history context absent")?;
+        let previous_collision = matches!(uses.as_slice(), [used] if used.actor.is_none_or(|a| a.side == Side::Monsters));
+        if queue.len() > 32 || unique.len() != queue.len() || unique.contains(&0) || previous_collision {
+            return Err("无法预测: tied initiative repeated-Monster/large-queue reordering not aligned".into());
+        }
+    }
+    if steam || boss || repeats {
+        // The native post-sort pass checks the previous performer at the
+        // first slot even when each new Actor has one action. It remembers
+        // the last distinct slot.
+        // When the repeated Monster has no later alternate, the last
+        // eligible earlier slot becomes the swap destination.
+        let previous = previous_skill_performer(&next)?;
+        separate_monster_turns(&mut queue, &next.actors, 0, previous);
+    }
+    if boss {
+        round_start_bonus(&mut next, game, &mut queue)?;
+    }
+    install_round_queue(&mut next, round, queue)?;
+    *state = next;
+    Ok(())
+}
+
+fn roll_queue(
+    next: &mut BattleState,
+    game: &GameData,
+    round: u32,
+    boss: bool,
+    steam: bool,
+    mut opening_rolls: Option<&mut Vec<u32>>,
+) -> Result<(Vec<QueueSlot>, bool), String> {
     let resolver = Resolver::new(game)?;
     let mut queue = Vec::new();
     let mut repeats = false;
@@ -589,7 +675,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             return Err("无法预测: initiative queue outside the verified size".into());
         }
         repeats |= count > 1;
-        let speed = resolver.initiative_speed(&next, actor)?;
+        let speed = resolver.initiative_speed(next, actor)?;
         for _ in 0..count {
         let roll = next
             .rng
@@ -605,17 +691,19 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             )?
             .parse::<u32>()
             .map_err(|e| e.to_string())?;
+        if let Some(rolls) = opening_rolls.as_deref_mut() { rolls.push(roll); }
         let priority = roll as f32 + speed * f32::from_bits(0x3f8020c5);
         if !priority.is_finite() {
             return Err("invalid native initiative result".into());
         }
         let mut raw = match next.queue.iter().find(|q| q.actor == Some(actor.key)) {
             Some(previous) => previous.raw.clone(),
+            None if opening_rolls.is_some() => vec![0; 24],
             // These summons first join initiative on the following round.
             None if next.steam_qualification.is_some()
                 && actor.definition.mechanics.family == "shambler_tentacle"
-                || crate::reinforcements::collector_head(&next, actor)
-                || crate::reinforcements::steam_ectoplasm(&next, actor) || boss => vec![0; 24],
+                || crate::reinforcements::collector_head(next, actor)
+                || crate::reinforcements::steam_ectoplasm(next, actor) || boss => vec![0; 24],
             None => return Err("无法预测: initiative actor absent from imported queue".into()),
         };
         if raw.len() != 24 {
@@ -639,34 +727,13 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
         }
     }
     sort_by_priority(&mut queue);
-    if !boss && !repeats && queue
-        .windows(2)
-        .any(|v| v[0].priority_bits == v[1].priority_bits)
-    {
-        // Windows598630 uses strict descending insertion for <=32 entries,
-        // retaining input order for equal finite floats.58d030's following
-        // repeated-Monster pass is separate; do not infer that path away.
-        let unique=queue.iter().filter_map(|q|q.actor.map(|a|a.guid)).collect::<std::collections::BTreeSet<_>>();
-        let uses=next.input_context.hero_skill_uses.as_ref().ok_or("无法预测: tied initiative skill-history context absent")?;
-        if queue.len()>32||unique.len()!=queue.len()||unique.contains(&0)
-            ||(uses.len()==1&&uses[0].actor.is_none_or(|a|a.side==Side::Monsters)) {
-            return Err("无法预测: tied initiative repeated-Monster/large-queue reordering not aligned".into());
-        }
-    }
-    if boss || repeats {
-        // The native post-sort pass remembers the last distinct slot.
-        // When the repeated Monster has no later alternate, the last
-        // eligible earlier slot becomes the swap destination.
-        let uses = next.input_context.hero_skill_uses.as_deref().ok_or("无法预测: repeated Monster initiative history absent")?;
-        let previous = if let [use_] = uses { use_.actor.map(|key| key.guid) } else { None };
-        separate_monster_turns(&mut queue, &next.actors, 0, previous);
-    }
-    if boss {
-        round_start_bonus(&mut next, game, &mut queue)?;
-    }
+    Ok((queue, repeats))
+}
+
+fn install_round_queue(next: &mut BattleState, round: u32, queue: Vec<QueueSlot>) -> Result<(), String> {
     next.queue = queue;
-    save_queue_side(&mut next, Side::Heroes)?;
-    save_queue_side(&mut next, Side::Monsters)?;
+    save_queue_side(next, Side::Heroes)?;
+    save_queue_side(next, Side::Monsters)?;
     next.properties.set(
         "battle-heroes",
         "/base_root/battle/round",
@@ -693,9 +760,9 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
         Value::Int32(seed),
     )?;
     next.context.phase = 17;
-    *state = next;
     Ok(())
 }
+
 
 pub(crate) fn remove_monster_turns(
     state: &mut BattleState,
@@ -720,8 +787,9 @@ pub(crate) fn remove_monster_turns(
             }
         }
     }
-    // The follow-up ordinary sort uses the unchanged priorities. Null
-    // slots retain those priorities until native serialization skips them.
+    if state.steam_qualification.is_some() {
+        return sort_remaining_initiative(state, false);
+    }
     save_queue_side(state, Side::Monsters)
 }
 
@@ -746,6 +814,17 @@ fn accept_override(
     }
     crate::monster_ai::update_cooldowns(state, actor, values, skill)?;
     Ok(true)
+}
+
+fn bonus_hp_ratio_threshold(
+    state: &BattleState, game: &GameData, actor: &crate::battle_state::Actor,
+    hp: f32, data: &serde_json::Value,
+) -> Result<bool, String> {
+    // The health-ratio condition checks this inclusive threshold only for hp_ratio_threshold.
+    let max_hp = Resolver::new(game)?.hp_reaction_maximum(state, actor)?;
+    let ratio = (hp / max_hp).max(0.0);
+    let threshold = data["health_ratio_threshold"].as_f64().ok_or("bonus HP threshold absent")? as f32;
+    Ok(if data["is_under_threshold"] == true { ratio <= threshold } else { ratio >= threshold })
 }
 
 fn steam_boss_post_turn_bonus(state: &mut BattleState, game: &GameData) -> Result<(), String> {
@@ -823,12 +902,7 @@ fn steam_boss_post_turn_bonus(state: &mut BattleState, game: &GameData) -> Resul
                         && crate::monster_ai::matches_base_class(state, ally, class)).count() as u64;
                     (min..=max).contains(&count)
                 }
-                Some("hp_ratio_threshold") => {
-                    let max_hp = Resolver::new(game)?.hp_reaction_maximum(state, actor)?;
-                    let ratio = (hp / max_hp).max(0.0);
-                    let threshold = data["health_ratio_threshold"].as_f64().ok_or("bonus HP threshold absent")? as f32;
-                    if data["is_under_threshold"] == true { ratio <= threshold } else { ratio >= threshold }
-                }
+                Some("hp_ratio_threshold") => bonus_hp_ratio_threshold(state, game, actor, hp, data)?,
                 Some("actor_dot_count") => {
                     // 4a0050 counts actors with at least one matching entry.
                     let id = data["actor_dot_entry_id"].as_str().ok_or("bonus ActorDot ID absent")?;

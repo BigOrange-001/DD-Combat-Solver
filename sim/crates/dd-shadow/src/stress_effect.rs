@@ -17,7 +17,13 @@ pub(crate) fn apply_horror(
     performer: &Actor,
     target: &Actor,
 ) -> Result<Applied, String> {
-    let record = game.effect_source(&pending.name)?;
+    apply_horror_record(state, game, skill, pending, performer, target, game.effect_source(&pending.name)?)
+}
+
+pub(crate) fn apply_horror_record(
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
+    pending: &Pending, performer: &Actor, target: &Actor, record: &dd_data::darkest::Record,
+) -> Result<Applied, String> {
     let source = match record.param("dotSource") {
         None => 1,
         Some(_) if dd_data::combat::text(record, "dotSource")? == "bsrc_flashback_start" => 28,
@@ -31,8 +37,8 @@ pub(crate) fn apply_horror(
     };
     let given = |stat, sub| modifier(performer, target, stat, sub);
     let received = |stat| modifier(target, performer, stat, "");
-    let threshold = number("chance")? + given("effect_chance", &pending.name)?;
-    let roll = pending.roll + if pending.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+    let threshold = pending.chance_in_context(&resolver, state, performer, target, skill, record)?;
+    let roll = crate::effects::adjusted_roll(game, record, pending)?;
     // The Steam EffectApplyInternal DOT branch accepts equality and excludes corpses.
     let accepted = threshold >= roll && !target.class.starts_with("corpse_");
     let mut buff = None;
@@ -66,7 +72,7 @@ pub(crate) fn apply_horror(
     // The same original effect can do both; immediate pressure is handled
     // after attachment and uses its own chance comparison (4c8140).
     if record.param("stress").is_some() {
-        let mut immediate = apply_with_skill(state, game, skill, pending, performer, target)?;
+        let mut immediate = apply_record(state, game, skill, pending, performer, target, record, None)?;
         immediate.accepted |= buff.is_some();
         immediate.buff = buff;
         return Ok(immediate);
@@ -95,20 +101,19 @@ pub(crate) fn apply_with_skill(
     performer: &Actor,
     target: &Actor,
 ) -> Result<Applied, String> {
-    apply_internal(state, game, skill, p, performer, target, None)
+    apply_record(state, game, skill, p, performer, target, game.effect_source(&p.name)?, None)
 }
 
 pub(crate) fn apply_inventory_pressure(
     state: &mut BattleState, game: &GameData, p: &Pending, hero: &Actor, effect_chance: f32,
 ) -> Result<Applied, String> {
-    apply_internal(state, game, None, p, hero, hero, Some(effect_chance))
+    apply_record(state, game, None, p, hero, hero, game.effect_source(&p.name)?, Some(effect_chance))
 }
 
-fn apply_internal(
+pub(crate) fn apply_record(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
-    p: &Pending, performer: &Actor, target: &Actor, inventory_chance: Option<f32>,
+    p: &Pending, performer: &Actor, target: &Actor, r: &dd_data::darkest::Record, inventory_chance: Option<f32>,
 ) -> Result<Applied, String> {
-    let r = game.effect_source(&p.name)?;
     let allowed = [
         "name",
         "target",
@@ -125,14 +130,14 @@ fn apply_internal(
     // test and source7 virtual stress-damage call for performer and target
     // expansion; no hostile-side test exists in that dispatch branch.
     // Admit only the witnessed ordinary Hero self-cost beside Monster hits.
-    let self_cost=performer.key.side==Side::Heroes && performer.key==target.key
+    let self_cost=performer.hero.is_some() && performer.key==target.key
         && dd_data::combat::text(r,"target")?=="performer";
     let monster_hit=performer.key.side==Side::Monsters
         && dd_data::combat::text(r,"target")?=="target";
     let mode_cost = skill.is_some_and(|skill| skill.tactical.continue_turn
         && (state.input_context.stop_at_settlement
             || state.steam_qualification.is_some() && performer.class == "abomination" && skill.id == "transform"))
-        && performer.key.side == Side::Heroes && performer.key != target.key
+        && performer.hero.is_some() && performer.key != target.key
         && dd_data::combat::text(r, "target")? == "performer_group_other";
     let attack_comment = (state.input_context.stop_at_settlement
         || state.steam_qualification.is_some() && state.input_context.attack_comment_history.is_some())
@@ -147,8 +152,10 @@ fn apply_internal(
     let equipment_cost = state.steam_qualification.is_some() && skill.is_none()
         && performer.key == target.key && !p.critical
         && crate::trinket_events::farm_death_effect(r)?;
-    if !(self_cost || monster_hit || mode_cost || attack_comment || actout_cost || dust_cost || equipment_cost)
-        || target.key.side != Side::Heroes
+    let resolved_skill = state.steam_qualification.is_some() && skill.is_some()
+        && matches!(dd_data::combat::text(r, "target")?, "performer" | "target" | "performer_group" | "performer_group_other");
+    if !(resolved_skill || self_cost || monster_hit || mode_cost || attack_comment || actout_cost || dust_cost || equipment_cost)
+        || target.hero.is_none()
         || inventory_chance.is_none() && r.params.iter().any(|p| !allowed.contains(&p.name.as_str())
             && !(r.param("dotStress").is_some() && ["dotStress", "dotSource", "duration"].contains(&p.name.as_str()))
             && !(dust_cost && ["buff_ids", "refreshes_skill_uses"].contains(&p.name.as_str()))
@@ -170,10 +177,8 @@ fn apply_internal(
         chance
     } else {
         let base = number("chance")?;
-        if equipment_cost {
-            base + resolver.stat_without_skill(state, performer, Some(target), "effect_chance", &p.name)?
-        } else if state.steam_qualification.is_some() && let Some(skill) = skill {
-            base + resolver.effect_modifier(state, performer, target, skill, "effect_chance", &p.name)?
+        if equipment_cost || state.steam_qualification.is_some() && skill.is_some() {
+            p.chance_in_context(&resolver, state, performer, target, skill, r)?
         } else {
             base
         }

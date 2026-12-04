@@ -22,6 +22,14 @@ pub struct PendingEntry {
 pub(crate) struct Entered {
     target: crate::battle_state::ActorKey,
 }
+
+impl Entered {
+    pub(crate) fn source_is_dead(&self, state: &BattleState) -> Result<bool, String> {
+        let actor = state.actors.iter().find(|actor| actor.key == self.target)
+            .ok_or("Death-door pressure source disappeared during the attack timeline")?;
+        crate::lifecycle::hero_is_dead(state, actor)
+    }
+}
 fn hero_bool(state: &BattleState, actor: &Actor, name: &str) -> Result<bool, String> {
     match state
         .properties
@@ -47,7 +55,7 @@ fn enter_effect_cooldown(state: &BattleState, game: &GameData, actor: &Actor) ->
 }
 
 pub(crate) fn start_round(state: &mut BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
-    if steam_route(state) && actor.key.side == Side::Heroes && actor.class == "flagellant" {
+    if steam_route(state) && actor.hero.is_some() && actor.class == "flagellant" {
         let cooldown = enter_effect_cooldown(state, game, actor)?;
         if cooldown > 0 {
             state.properties.set(&actor.document, &format!("{}/deaths_door_enter_effect_round_cooldown", actor.path),
@@ -63,7 +71,7 @@ pub(crate) fn require_active(
     game: &GameData,
     actor: &Actor,
 ) -> Result<(), String> {
-    if actor.key.side != Side::Heroes
+    if (actor.key.side != Side::Heroes && !(steam_route(state) && actor.hero.is_some()))
         || actor.hero_skill_rank_override != Some(0)
         || state.hp(actor.key)? != 0.0
         || crate::lifecycle::hero_is_dead(state, actor)?
@@ -98,7 +106,8 @@ pub fn plan_entry(
     let hp = state.hp(target.key)?;
     let previously_visited = hero_bool(state, target, "visited_deaths_door")?;
     let survived = crate::lifecycle::hero_deathblows_survived(state, target.key)?;
-    if target.key.side != Side::Heroes
+    let controlled = steam_route(state) && target.key.side == Side::Monsters && target.hero.is_some();
+    if (target.key.side != Side::Heroes && !controlled)
         || target.hero_skill_rank_override != Some(0)
         || hp <= 0.0
         || crate::lifecycle::hero_is_dead(state, target)?
@@ -110,7 +119,7 @@ pub fn plan_entry(
     }
     enter_effect_cooldown(state, game, target)?;
     for field in ["controlling_actor_guid", "controlling_duration"] {
-        if state
+        if !controlled && state
             .properties
             .value(&target.document, &format!("{}/{field}", target.actor_path))?
             != &Value::Uint32(0)
@@ -242,7 +251,10 @@ pub(crate) fn commit_entry(
         runtime.extend(rows);
     }
     if steam_route(state) && source.class == "flagellant" && enter_effect_cooldown(state, game, &source)? == 0 {
-        flagellant_entry_heal(state, game, &source)?;
+        let previous = state.input_context.deaths_door_entry_actor.replace(source.key);
+        let outcome = flagellant_entry_heal(state, game, &source);
+        state.input_context.deaths_door_entry_actor = previous;
+        outcome?;
         state.properties.set(&source.document, &format!("{}/deaths_door_enter_effect_round_cooldown", source.path),
             Value::Uint32(1))?;
     }
@@ -264,10 +276,13 @@ fn flagellant_entry_heal(state: &mut BattleState, game: &GameData, source: &Acto
     if roll >= 1.0 { return Ok(()); }
     let party = state.actors.clone();
     let resolver = crate::combat_stats::Resolver::new(game)?;
-    for target in party.iter().filter(|a| a.key.side == Side::Heroes && a.key != source.key) {
-        if crate::lifecycle::hero_is_dead(state, target)? {
-            continue;
-        }
+    for target in party.iter().filter(|a| a.key.side == source.key.side && a.key != source.key) {
+        let dead = if target.hero.is_some() {
+            crate::lifecycle::hero_is_dead(state, target)?
+        } else {
+            crate::monster_life::is_dead_for_death_reaction(state, target)?
+        };
+        if dead { continue; }
         // 482cba applies the class effect with Rules, including each
         // recipient's trait gate before its heal roll.
         crate::effects::trait_acceptance(state, raw, target, "Rules")?;
@@ -279,7 +294,7 @@ fn flagellant_entry_heal(state: &mut BattleState, game: &GameData, source: &Acto
         if let Some(roll) = heal.critical_stress_roll {
             crate::effects::self_stress_heal_without_skill(state, game, target.key, "crit_heal_stress_heal", roll)?;
         }
-        if heal.recovery_unavailable {
+        if target.hero.is_some() && heal.recovery_unavailable {
             recover_with_stream(state, game, target, "Rules")?;
         }
         crate::hp_reaction011::cleanup_actor(state, game, target)?;
@@ -381,10 +396,11 @@ fn pressure(
     } else {
         require_active(state, game, &source)?;
     }
+    let side = if steam_route(state) { source.key.side } else { Side::Heroes };
     let heroes = state
         .actors
         .iter()
-        .filter(|a| a.key.side == Side::Heroes && (include_source || a.key != source.key))
+        .filter(|a| a.key.side == side && (include_source || a.key != source.key))
         .cloned()
         .collect::<Vec<_>>();
     let resolver = crate::combat_stats::Resolver::new(game)?;
@@ -396,6 +412,10 @@ fn pressure(
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     let mut out = vec![];
     for target in heroes {
+        if target.hero.is_none() {
+            state.rng.draw("Rules", "Death-door pressure against a Monster", Call::Uniform)?;
+            continue;
+        }
         let dead = crate::lifecycle::hero_is_dead(state, &target)?;
         if target.hero_skill_rank_override != Some(0) || dead && !steam && !state.input_context.stop_at_settlement {
             return Err("无法预测: Death-door pressure death/affliction reaction".into());
@@ -445,10 +465,12 @@ fn pressure(
         let before = state.properties.float(&target.document, &path)?;
         let mut after = before;
         if accepted {
-            let amount = if let Some(skill) = skill {
+            let amount = if steam && source.key.side == Side::Monsters {
+                resolver.contextless_stress_from(state, &source, &target, raw, "deaths_door")?
+            } else if let Some(skill) = skill {
                 resolver.deathdoor_stress_amount(state, &source, &target, skill, raw)?
             } else {
-                resolver.contextless_stress_amount(state, &source, &target, raw)?
+                resolver.contextless_stress_from(state, &source, &target, raw, "deaths_door")?
             };
             if steam {
                 crate::resolve::add_pressure(state, game, skill, &target, amount)?;
@@ -487,7 +509,29 @@ fn pressure(
             buff: None,
         });
     }
+    if steam && source.key.side == Side::Monsters {
+        advance_bark_rng(state)?;
+    }
     Ok(out)
+}
+
+fn advance_bark_rng(state: &mut BattleState) -> Result<(), String> {
+    let Some(rng) = state.input_context.auxiliary_rng.as_mut() else {
+        return Ok(());
+    };
+    if rng.uniform() >= 0.25 || rng.uniform() >= 0.25 {
+        return Ok(());
+    }
+    let mut candidates = 0;
+    for actor in state.actors.iter().filter(|actor| actor.key.side == Side::Heroes && actor.hero.is_some()) {
+        if !actor.is_corpse() && state.hp(actor.key)? >= 0.0 {
+            candidates += 1;
+        }
+    }
+    if candidates > 0 && let Some(rng) = state.input_context.auxiliary_rng.as_mut() {
+        rng.int_n(candidates);
+    }
+    Ok(())
 }
 
 /// Combined component entry retained for existing callers and stale-plan tests.
@@ -664,6 +708,41 @@ mod entry_timeline_tests {
 
 /// Positive ordinary Monster damage against an already-zero-HP Hero.
 /// Reuse the saved survival count and cached resistance for repeat checks.
+pub(crate) fn apply_native_hit(
+    state: &mut BattleState, game: &GameData, attacker: &Actor, target: &Actor,
+    skill: &Skill, received: f32, kind: u32,
+) -> Result<Option<Entered>, String> {
+    if received <= 0.0 {
+        return Ok(None);
+    }
+    let (source, source_type) = if attacker.hero.is_some() {
+        (attacker.key.guid, 6)
+    } else {
+        (dd_data::dson013::hash(&attacker.class), 5)
+    };
+    for (field, value) in [("damage_source_data", source), ("damage_source_type", source_type), ("damage_type", kind)] {
+        state.properties.set(
+            &target.document, &format!("{}/{field}", target.actor_path), Value::Uint32(value),
+        )?;
+    }
+    if crate::lifecycle::hero_is_dead(state, target)? {
+        return Ok(None);
+    }
+    let before = state.hp(target.key)?;
+    let after = before - received;
+    if after > 0.0 {
+        state.properties.set(&target.document, &format!("{}/current_hp", target.actor_path),
+            Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
+        Ok(None)
+    } else if before > 0.0 {
+        let entry = plan_entry(state, game, target)?;
+        commit_entry(state, game, &entry).map(Some)
+    } else {
+        survive_hit(state, game, attacker, target, skill)?;
+        Ok(None)
+    }
+}
+
 pub fn survive_hit(
     state: &mut BattleState,
     game: &GameData,
@@ -671,8 +750,9 @@ pub fn survive_hit(
     target: &Actor,
     skill: &Skill,
 ) -> Result<bool, String> {
-    if attacker.key.side != Side::Monsters
-        || target.key.side != Side::Heroes
+    let native_hero = steam_route(state) && target.hero.is_some();
+    if (native_hero && attacker.key.side == target.key.side)
+        || (!native_hero && (attacker.key.side != Side::Monsters || target.key.side != Side::Heroes))
         || target.hero_skill_rank_override != Some(0)
         || state.hp(target.key)? != 0.0
         || crate::lifecycle::hero_is_dead(state, target)?
@@ -689,7 +769,24 @@ pub fn survive_hit(
     if count != 0 && !state.input_context.stop_at_settlement && !steam_route {
         return Err("无法预测: later survived Death-blow event lifecycle not aligned".into());
     }
-    if crate::prepared_data::deathblow_ignores_door(game, &attacker.class, &skill.id)? {
+    let ignore_door = if native_hero && attacker.hero.is_some() {
+        let hero = attacker.hero.as_ref().unwrap();
+        let rank = hero.skills.iter().find(|entry| entry.id == skill.id).map(|entry| entry.trained_rank.to_string());
+        let doc = game.hero_document(&attacker.class)?;
+        let mut ignores = false;
+        for row in doc.records_keyed("combat_skill").filter(|row| {
+            dd_data::combat::text(row, "id") == Ok(skill.id.as_str())
+                && rank.as_deref().is_none_or(|rank| dd_data::combat::text(row, "level") == Ok(rank))
+        }) {
+            if row.param("ignore_deathsdoor").is_some() {
+                ignores |= crate::effects::flag(row, "ignore_deathsdoor")?;
+            }
+        }
+        ignores
+    } else {
+        crate::prepared_data::deathblow_ignores_door(game, &attacker.class, &skill.id)?
+    };
+    if ignore_door {
         return Err("无法预测: skill ignores Death-door resistance".into());
     }
     let chance = crate::combat_stats::Resolver::new(game)?
@@ -790,7 +887,7 @@ pub fn recover(state: &mut BattleState, game: &GameData, target: &Actor) -> Resu
 }
 
 fn recover_with_stream(state: &mut BattleState, game: &GameData, target: &Actor, stream: &str) -> Result<(), String> {
-    if target.key.side != Side::Heroes
+    if (target.key.side != Side::Heroes && !(steam_route(state) && target.hero.is_some()))
         || target.hero_skill_rank_override != Some(0)
         || crate::lifecycle::hero_is_dead(state, target)?
         || state.hp(target.key)? <= 0.0

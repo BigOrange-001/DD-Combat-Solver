@@ -539,6 +539,12 @@ fn validate_monster_movement(
 ) -> Result<BTreeSet<ActorKey>, String> {
     let mut uncounted = BTreeSet::new();
     for &actor in enemies {
+        if state.input_context.steam_boss_rules && actor.hero.is_some() {
+            if crate::lifecycle::hero_is_dead(state, actor)? {
+                uncounted.insert(actor.key);
+            }
+            continue;
+        }
         if state.hp(actor.key)? <= 0.0 {
             if state.steam_qualification.is_none() && !movers.contains(&actor.key) {
                 return Err("无法预测: movement with another pending Monster death".into());

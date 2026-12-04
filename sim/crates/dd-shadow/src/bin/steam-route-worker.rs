@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: steam-route-worker GAME_DIR".into());
     }
     let model = format!("{:x}", Sha256::digest(fs::read(std::env::current_exe()?)?));
-    let mut importer = Importer::new(root);
+    let mut importer = Importer::for_live_prediction(root);
     let mut routes = Session::default();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
@@ -88,7 +88,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if decision.verify_only {
                 let mut reason = "当前行动点与所选路线的核对点不同".to_owned();
-                if !cancel.exists() && let Some(interval) = &decision.playback_interval {
+                if !cancel.exists() && decision.expected_checkpoints.is_empty()
+                    && let Some(interval) = &decision.playback_interval {
                     match Session::replay_playback_interval(&capture, interval, &decision.settings) {
                         Ok(proof) => return Ok(json!({"status":"snapshot_checkpoint",
                             "sequence":decision.sequence, "checkpoint":proof})),
@@ -98,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(json!({"status":"snapshot_checkpoint_miss", "sequence":decision.sequence,
                     "reason":reason, "actual":Session::playback_checkpoint(&capture)}));
             }
-            let (identity, plan) = routes.solve_with_progress(
+            let (identity, mut plan) = routes.solve_with_progress(
                 &capture,
                 decision.settings,
                 &model,
@@ -118,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|error| error.to_string())
                 },
             )?;
+            plan["applied_mods"] = json!(importer.applied_mods());
             Ok(
                 json!({"status":"snapshot_route","sequence":decision.sequence,"identity":identity,"plan":plan}),
             )

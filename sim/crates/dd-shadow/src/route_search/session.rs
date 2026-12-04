@@ -413,6 +413,7 @@ impl Scale {
 pub(crate) fn is_boss(state: &BattleState, game: &GameData) -> bool {
     state.actors.iter().any(|actor| {
         actor.key.side == Side::Monsters
+            && actor.hero.is_none()
             && !actor.is_corpse()
             && (actor.definition.mechanics.boss.tags.iter().any(|tag| tag == "boss")
                 // Darkest Dungeon 2/3's authored miniboss formations use
@@ -472,6 +473,7 @@ impl Session {
         Some(json!({"battle": {
             "round": state.context.round, "cursor": state.context.cursor, "actor_guid": actor.key.guid,
             "checkpoint": checkpoint.playback, "exact_checkpoint": checkpoint.exact,
+            "checkpoint_details": checkpoint.details,
         }}))
     }
 
@@ -830,7 +832,7 @@ impl Session {
         }
         // A verified Steam continuation already has its next action, even
         // when the cached route ends at a later search or safety boundary.
-        let reuse_available = continued.iter().any(|route| !route.state.input_context.combat_teleported)
+        let reuse_available = continued.iter().any(|route| route.state.input_context.combat_teleport_destination.is_none())
             && (state.steam_qualification.is_some() || check["last"].is_null());
         let (mut finished, mut partial): (Vec<_>, Vec<_>) =
             continued.into_iter().partition(|r| r.ended);
@@ -890,6 +892,7 @@ impl Session {
             if let Some(root) = &execution_root {
                 plan["battle"]["checkpoint"] = json!(root.playback);
                 plan["battle"]["exact_checkpoint"] = json!(root.exact);
+                plan["battle"]["checkpoint_details"] = root.details.clone();
             }
             if let Some(reward) = &farm_reward {
                 plan["battle"]["farm_completion_reward"] = json!(reward);

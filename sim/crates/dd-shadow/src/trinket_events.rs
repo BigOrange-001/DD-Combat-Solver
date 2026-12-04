@@ -495,6 +495,7 @@ fn queue_death_equipment(
         let roll = state.rng.draw("Rules", format_args!("{event} chance (60b336)"), Call::Uniform)?
             .parse::<f32>()?;
         queued.push(Pending {
+            resolved_chance: None, individual_roll: false,
             name: dd_data::combat::text(raw, "name")?.into(),
             performer, target, roll, critical: false, critical_multiplier: None,
         });
@@ -1193,6 +1194,7 @@ impl ReactiveEquipment {
                     let roll = state.rng.draw("Rules", format_args!("{event} chance (60b336)"), Call::Uniform)?
                         .parse::<f32>()?;
                     pending.push(ReactiveEffect { event, pending: Pending {
+                        resolved_chance: None, individual_roll: false,
                         name: dd_data::combat::text(raw, "name")?.into(),
                         performer: target, target: attacker, roll, critical: false, critical_multiplier: None,
                     }});
@@ -1267,8 +1269,7 @@ fn begin_contextless_self_heal(
     // 4c81fe reads the target's maximum HP and multiplies in f32 before
     // invoking the same heal as 4c81ad. Source 6 and the can-crit flag are
     // native defaults. The incoming Riposte critical only affects the gate.
-    let mut stats = resolver.death_door_effect_healing(state, hero, hero)?;
-    stats.source = heal_source.into();
+    let mut stats = resolver.context_healing(state, hero, hero, heal_source)?;
     let amount = if raw.param("heal_percent").is_some() {
         let fraction = crate::native_number::darkest(dd_data::combat::text(raw, "heal_percent")?)?;
         stats.maximum_hp * fraction
@@ -1373,6 +1374,7 @@ impl<'a> SkillEffects<'a> {
                 // The FIFO keeps the original TargetData identity even
                 // for a performer effect. Target expansion happens on drain.
                 pending.push(Pending {
+                    resolved_chance: None, individual_roll: false,
                     name: name.to_owned(),
                     performer,
                     target,
@@ -1427,16 +1429,18 @@ impl<'a> SkillEffects<'a> {
                 let mask = crate::force_effect::enemy_rank_mask(raw)?;
                 if mask & target.formation_mask == 0 { Vec::new() } else { vec![target.clone()] }
             }
-            "target_group" => state.actors.iter().filter(|actor| actor.key.side == target.key.side)
-                .cloned().collect(),
-            "performer_group_other" => state.actors.iter().filter(|actor|
-                actor.key.side == hero.key.side && actor.key != hero.key).cloned().collect(),
+            "target_group" | "target_enemy_group" => state.actors.iter().filter(|actor|
+                (actor.key.side == target.key.side) == (selector.text == "target_group")).cloned().collect(),
+            "performer_group" | "performer_group_other" => state.actors.iter().filter(|actor|
+                actor.key.side == hero.key.side && (selector.text == "performer_group" || actor.key != hero.key)).cloned().collect(),
             _ => return Err("unsupported skill equipment target".into()),
         };
         let mut applied = Vec::new();
-        for actor in actors {
+        let individual = raw.param("individual_target_actor_rolls").is_some() && crate::effects::flag(raw, "individual_target_actor_rolls")?;
+        for (index, actor) in actors.into_iter().enumerate() {
             if crate::effects::target_eligible(state, game, &actor, raw)? {
                 let mut pending = p.clone();
+                pending.individual_roll = individual && index > 0;
                 pending.target = actor.key;
                 applied.push(crate::effects::apply(state, game, skill, &pending)?);
             }
@@ -1564,7 +1568,7 @@ pub(crate) fn round_end(state: &mut BattleState, game: &GameData) -> Result<(), 
         if !eligible.iter().any(|(_, count)| *count > 0) {
             continue; // 480a50 checks the trigger is still active in the bag.
         }
-        let effect = Pending { name: dd_data::combat::text(raw, "name")?.into(), performer: source.key,
+        let effect = Pending { resolved_chance: None, individual_roll: false, name: dd_data::combat::text(raw, "name")?.into(), performer: source.key,
             target: target.key, roll, critical: false, critical_multiplier: None };
         crate::effects::trait_acceptance(state, raw, target, "Battle")?;
         crate::effects::burn(state, game, None, raw, source, target, &effect)?;
@@ -1630,8 +1634,7 @@ pub(crate) fn turn_end(
         crate::effects::trait_acceptance(state, raw, hero, "Battle")?;
         if chance(raw, roll)? {
             let resolver = Resolver::new(game)?;
-            let mut stats = resolver.death_door_effect_healing(state, hero, hero)?;
-            stats.source = "hero_skill".into();
+            let mut stats = resolver.context_healing(state, hero, hero, "hero_skill")?;
             stats.can_crit = raw.param("can_crit_heal").is_none()
                 || crate::effects::flag(raw, "can_crit_heal")?;
             let amount = dd_data::combat::text(raw, "heal")?.parse::<i32>().map_err(|e| e.to_string())?;

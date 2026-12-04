@@ -85,6 +85,10 @@ def route_actions(route):
         position = decision["step"]
         while True:
             step = route["steps"][position]
+            if step.get("preview_only"):
+                if actions:
+                    return actions
+                raise ValueError("当前技能只有部分结算记录，可手动操作查看下一局面。")
             if step["actor_guid"] != decision["actor_guid"] or not decision.get("checkpoint"):
                 raise ValueError("路线缺少可核对的行动点。")
             kind = step["kind"]
@@ -469,6 +473,21 @@ class Playback:
             index += 1
             step = self.actions[index][1]
         return expected
+
+    def checkpoint_difference(self, turn, actual, expected, detail):
+        battle = (actual or {}).get("battle") or {}
+        index = self.index + (self.stage == "settling")
+        position = self.actions[index][0] if index < len(self.actions) else {}
+        predicted = position.get("checkpoint_details") or {}
+        observed = battle.get("checkpoint_details") or {}
+        changes = {name: {"expected": value, "observed": observed.get(name)}
+                   for name, value in predicted.items() if value != observed.get(name)}
+        inventory_only = (bool(position) and self.same_turn(turn, position) and bool(predicted.get("combat"))
+                          and predicted["combat"] == observed.get("combat")
+                          and set(changes) == {"supplies"})
+        return {"reason": "inventory_changed" if inventory_only else "playback_checkpoint",
+                "expected": expected, "actual": actual, "turn": turn, "detail": detail,
+                "differences": changes, "assumptions": self.route.get("assumptions", [])}
 
     def replay_interval(self, turn):
         index = self.index + (self.stage == "settling")

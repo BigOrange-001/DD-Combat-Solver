@@ -57,7 +57,7 @@ pub(crate) fn attack_targets(
             if uint(state,target,&format!("{path}/stat_type"))?!=27{continue}
             let guid=uint(state,target,&format!("{path}/guarded_guid"))?;
             let Some(provider)=state.actors.iter().find(|a|a.key.side==key.side&&a.key.guid==guid) else {continue};
-            let dead=if provider.key.side==Side::Heroes{crate::lifecycle::hero_is_dead(state,provider)?}
+            let dead=if provider.hero.is_some(){crate::lifecycle::hero_is_dead(state,provider)?}
                 else{crate::monster_life::guard_is_dead(state,provider)?};
             if dead||intended.contains(&provider.key)||providers.contains(&provider.key){continue}
             providers.push(provider.key);

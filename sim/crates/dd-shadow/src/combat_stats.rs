@@ -29,6 +29,10 @@ thread_local! {
     static BUFF_CACHE: RefCell<Vec<BuffEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+fn runtime_stat_buff(row: &Node) -> bool {
+    crate::raid_modifier011::is_modifier_row(row) || crate::captor011::is_companion_row(row)
+}
+
 fn area_rule(state: &BattleState, rule: &str) -> Result<bool, String> {
     let kind = state.input_context.combat_area_kind
         .ok_or_else(|| format!("无法预测: current combat area missing for {rule}"))?;
@@ -177,6 +181,12 @@ pub struct HealingStats {
     pub percent: f32,
     pub flat: f32,
     pub can_crit: bool,
+    #[serde(skip)]
+    pub(crate) received_flat: f32,
+    #[serde(skip)]
+    pub(crate) critical_add: f32,
+    #[serde(skip)]
+    pub(crate) critical_multiplier: f32,
     pub source: String,
 }
 impl<'a> Resolver<'a> {
@@ -219,20 +229,21 @@ impl<'a> Resolver<'a> {
         actor: &Actor,
         skill: &Skill,
         can_crit: bool,
+        source: &str,
     ) -> Result<HealingStats, String> {
-        self.monster_effect_healing_context(state, actor, Some(skill), can_crit)
+        self.monster_effect_healing_context(state, actor, Some(skill), can_crit, source)
     }
 
     pub(crate) fn damage_healing(&self, state: &BattleState, actor: &Actor) -> Result<HealingStats, String> {
-        self.monster_effect_healing_context(state, actor, None, false)
+        self.monster_effect_healing_context(state, actor, None, false, "damage_heal")
     }
 
     pub(crate) fn companion_healing(&self, state: &BattleState, actor: &Actor) -> Result<HealingStats, String> {
-        self.monster_effect_healing_context(state, actor, None, true)
+        self.monster_effect_healing_context(state, actor, None, true, "companion")
     }
 
     fn monster_effect_healing_context(
-        &self, state: &BattleState, actor: &Actor, skill: Option<&Skill>, can_crit: bool,
+        &self, state: &BattleState, actor: &Actor, skill: Option<&Skill>, can_crit: bool, source: &str,
     ) -> Result<HealingStats, String> {
         if actor.key.side != Side::Monsters
             || actor.definition.hero
@@ -242,7 +253,7 @@ impl<'a> Resolver<'a> {
             return Err("无法预测: effect healing outside ordinary living Monster context".into());
         }
         let buffs = self.buffs(state, actor)?;
-        if buffs.iter().any(|b| {
+        if !self.game.overlay.steam_28385 && buffs.iter().any(|b| {
             [
                 "hp_heal_received_percent",
                 "hp_heal_percent",
@@ -272,11 +283,14 @@ impl<'a> Resolver<'a> {
         }
         Ok(HealingStats {
             maximum_hp,
-            percent: (1.0 + modifier("hp_heal_received_percent", "")?)
-                + modifier("hp_heal_percent", "")?,
-            flat: modifier("hp_heal_amount", "")?,
+            percent: (1.0 + modifier("hp_heal_received_percent", source)?)
+                + modifier("hp_heal_percent", source)?,
+            flat: modifier("hp_heal_amount", source)?,
+            received_flat: modifier("hp_heal_amount_received", source)?,
+            critical_add: modifier("heal_crit_chance_add", "")?,
+            critical_multiplier: modifier("heal_crit_chance_multiply", "")?,
             can_crit,
-            source: "effect".into(),
+            source: source.into(),
         })
     }
     fn base_maximum_hp(&self, state: &BattleState, actor: &Actor) -> Result<f32, String> {
@@ -289,19 +303,19 @@ impl<'a> Resolver<'a> {
         crate::monster_spawn::steam_scaled_class_hp(self.game, doc)
     }
 
-    /// First ordinary NPC-to-NPC skill-heal scope: no heal/maximum-HP
-    /// modifiers, shared health, or HP reactions. Unknown contexts stay out.
+    /// NPC-to-NPC skill healing uses the same result construction for
+    /// single recipients and Steam shared-health groups.
     pub(crate) fn monster_skill_healing(
         &self,state:&BattleState,actor:&Actor,target:&Actor,skill:&Skill,
     )->Result<HealingStats,String>{
         for unit in [actor,target] {
             if unit.key.side!=Side::Monsters || unit.definition.hero || state.hp(unit.key)?<=0.0
-                || (!state.input_context.stop_at_settlement
+                || (!state.input_context.boss_rules()
                     && unit.definition.mechanics.boss.shared_health.is_some())
                 || self.game.monster_document(&unit.class)?.records_keyed("hp_reaction").next().is_some() {
                 return Err("无法预测: Monster skill healing shared health/life/HP reaction".into());
             }
-            if self.buffs(state,unit)?.iter().any(|b|
+            if !self.game.overlay.steam_28385 && self.buffs(state,unit)?.iter().any(|b|
                 ["hp_heal_received_percent","hp_heal_percent","hp_heal_amount"].contains(&b.stat.as_str())
                 || b.sub=="max_hp") {
                 return Err("无法预测: modified Monster skill healing not aligned".into());
@@ -317,9 +331,23 @@ impl<'a> Resolver<'a> {
                 "true"=>true,"false"=>false,_=>return Err("无法预测: Monster heal critical flag".into()),
             }
         }else{true};
-        let maximum_hp = self.base_maximum_hp(state, target)?;
-        if !maximum_hp.is_finite()||maximum_hp<1.0{return Err("无法预测: Monster heal maximum HP".into())}
-        Ok(HealingStats{maximum_hp,percent:1.0,flat:0.0,can_crit,source:"monster_skill".into()})
+        let modifier = |owner, other, stat, sub| self.effect_modifier(state, owner, other, skill, stat, sub);
+        let source = if skill.target.multi { "monster_skill_multi_target" } else { "monster_skill" };
+        let base = self.base_maximum_hp(state, target)? + modifier(target, actor, "combat_stat_add", "max_hp")?;
+        let maximum_hp = base + base * modifier(target, actor, "combat_stat_multiply", "max_hp")?;
+        if !maximum_hp.is_finite() || maximum_hp < 1.0 {
+            return Err("invalid Monster heal maximum HP".into());
+        }
+        Ok(HealingStats {
+            maximum_hp,
+            percent: (1.0 + modifier(target, actor, "hp_heal_received_percent", source)?)
+                + modifier(actor, target, "hp_heal_percent", source)?,
+            flat: modifier(actor, target, "hp_heal_amount", source)?,
+            received_flat: modifier(target, actor, "hp_heal_amount_received", source)?,
+            critical_add: modifier(actor, target, "heal_crit_chance_add", "")?,
+            critical_multiplier: modifier(actor, target, "heal_crit_chance_multiply", "")?,
+            can_crit, source: source.into(),
+        })
     }
     ///48da09..48daa6: fractional native resolve, interpolated quest penalty,
     /// then base onset minus resolve_check_percent, in f32 source order.
@@ -486,7 +514,7 @@ impl<'a> Resolver<'a> {
         if state.context.phase!=26 || actor.key.side!=Side::Heroes || actor.class!="abomination" || raw!=6.0 {
             return Err("无法预测: mode stress source/phase outside exact ordinary beast".into());
         }
-        self.contextless_self_stress_amount(state, actor, raw)
+        self.contextless_stress_from(state, actor, actor, raw, "mode")
     }
 
     pub(crate) fn contextless_self_stress_amount(
@@ -498,15 +526,23 @@ impl<'a> Resolver<'a> {
     pub(crate) fn contextless_stress_amount(
         &self, state: &BattleState, source: &Actor, target: &Actor, raw: f32,
     ) -> Result<f32, String> {
+        self.contextless_stress_from(state, source, target, raw, "effect")
+    }
+
+    pub(crate) fn contextless_stress_from(&self, state: &BattleState, source: &Actor, target: &Actor, raw: f32, kind: &str) -> Result<f32, String> {
         // Accumulate each side in native Buff order before (1+dealer)+receiver.
-        let dealer = self.contextless_modifier(state, source, "stress_dmg_percent")?;
-        self.contextless_received_stress(state, target, raw, dealer)
+        let dealer = self.contextless_stat(state, source, "stress_dmg_percent", kind)?;
+        self.received_stress_from(state, target, raw, dealer, kind)
     }
 
     pub(crate) fn contextless_received_stress(
         &self, state: &BattleState, target: &Actor, raw: f32, dealer: f32,
     ) -> Result<f32, String> {
-        let receiver = self.contextless_modifier(state, target, "stress_dmg_received_percent")?;
+        self.received_stress_from(state, target, raw, dealer, "effect")
+    }
+
+    pub(crate) fn received_stress_from(&self, state: &BattleState, target: &Actor, raw: f32, dealer: f32, kind: &str) -> Result<f32, String> {
+        let receiver = self.contextless_stat(state, target, "stress_dmg_received_percent", kind)?;
         let penalty=self.stress_difficulty_penalty(state,target)?;
         let light=self.critical_stress_light(state)?;
         let first=((1.0+dealer)+receiver).max(self.game.rules.stress.stress_dmg_buff_min as f32)*raw;
@@ -579,9 +615,9 @@ impl<'a> Resolver<'a> {
                     state.town_activity011.rule(owner.key.guid)?,
                 "in_camp" if owner.key.side == Side::Heroes && !buff.invert => camp_rule(state)?,
                 "stress_above" if owner.key.side == Side::Heroes =>
-                    float(state, owner, "m_Stress")? > buff.threshold,
+                    float(state, owner, "m_Stress")? >= buff.threshold,
                 "stress_below" if owner.key.side == Side::Heroes =>
-                    float(state, owner, "m_Stress")? < buff.threshold,
+                    float(state, owner, "m_Stress")? <= buff.threshold,
                 "virtued" if owner.key.side == Side::Heroes =>
                     !string(state, owner, "virtue_type_id")?.is_empty(),
                 "afflicted" if owner.key.side == Side::Heroes =>
@@ -594,12 +630,46 @@ impl<'a> Resolver<'a> {
                 }
                 // Steam 479dc8 rejects a missing skill before rule inversion.
                 "skill" => continue,
-                // 479d79 rejects target rules before inversion when
-                // the stat cache has no opposing actor in scope.
-                "target_is_burning" | "target_is_stealthed" | "target_is_guarded" | "target_is_vampire"
-                    if state.steam_qualification.is_some() => continue,
+                // The original checks the target pointer before applying rule inversion.
+                "actor_base_class" | "actorStatus" | "target_in_rank" | "target_hpbelow" | "target_hpabove"
+                    | "target_is_burning" | "target_is_stealthed" | "target_is_guarded" | "target_is_vampire"
+                    | "target_is_guarding" | "is_target_corpse" if state.steam_qualification.is_some() => {
+                    let Some(other) = target else { continue };
+                    match buff.rule.as_str() {
+                        "actor_base_class" => crate::monster_ai::matches_base_class(state, other, &buff.text),
+                        "actorStatus" => self.status(state, other, &buff.text)?,
+                        "target_in_rank" => other.formation_mask.trailing_zeros() as f32 == buff.threshold,
+                        "target_is_burning" => self.status(state, other, "burning")?,
+                        "target_is_stealthed" => self.status(state, other, "stealthed")?,
+                        "target_is_guarded" => crate::guarding::is_guarded(state, other)?,
+                        "target_is_guarding" => crate::guarding::is_guarding(state, other.key)?,
+                        "target_is_vampire" => other.hero.is_some() && self.hero_vampire(state, other)?,
+                        "is_target_corpse" => other.is_corpse(),
+                        _ => {
+                            if sub == "max_hp" { return Err("recursive target maximum HP condition".into()); }
+                            let ratio = state.hp(other.key)? / self.hp_reaction_maximum(state, other)?;
+                            if buff.rule == "target_hpbelow" { ratio <= buff.threshold } else { ratio >= buff.threshold }
+                        }
+                    }
+                }
                 "is_stealthed" if state.steam_qualification.is_some() =>
                     crate::conditional_buffs::stealthed(state, owner)?,
+                "is_actor_status" if state.steam_qualification.is_some() => self.status(state, owner, &buff.text)?,
+                "has_buff" if state.steam_qualification.is_some() => self.has_registered_buff(state, owner, &buff.text)?,
+                "in_rank" if owner.formation_mask != 0 => owner.formation_mask.trailing_zeros() as f32 == buff.threshold,
+                "in_mode" => uint(state, owner, "actor/current_mode_id")? == dd_data::dson013::hash(&buff.text),
+                "firstroundonly" => state.context.round == 1,
+                "riposte" => self.riposte_actor == Some(owner.key),
+                "at_deaths_door" if owner.hero.is_some() => state.hp(owner.key)? == 0.0,
+                "ondeathsdoorenter" if state.steam_qualification.is_some() && owner.hero.is_some() =>
+                    state.input_context.deaths_door_entry_actor == Some(owner.key),
+                "activated_first" | "activated_last" if state.steam_qualification.is_some() && owner.hero.is_some() =>
+                    self.initiative_edge(state, owner, buff.rule == "activated_last"),
+                "is_guarded" if state.steam_qualification.is_some() => crate::guarding::is_guarded(state, owner)?,
+                "is_guarding" if state.steam_qualification.is_some() => crate::guarding::is_guarding(state, owner.key)?,
+                "torch_setting" if state.steam_qualification.is_some() =>
+                    matches!(state.properties.value("persist.raid.json", "/base_root/raid_instance/torch_setting")?,
+                             Value::String(name) if name == &buff.text),
                 "any_is_burning" if state.steam_qualification.is_some() =>
                     crate::buffs::any_burning(state)?,
                 _ => return Err(format!("无法预测: contextless {stat} modifier {} rule {}", buff.id, buff.rule)),
@@ -613,7 +683,6 @@ impl<'a> Resolver<'a> {
     /// Native46ae00 uses identical difficulty/light flags for source7
     /// (effect), source9 (Monster critical), and source18 (Death's Door),
     /// initialized at0ab7f1/0ab891/0abb61.
-    /// Scoped source modifiers remain refused; callers handle reactions.
     pub fn monster_stress_amount(
         &self,
         state: &BattleState,
@@ -622,13 +691,17 @@ impl<'a> Resolver<'a> {
         skill: &Skill,
         raw: f32,
     ) -> Result<f32, String> {
+        self.skill_stress_from(state, performer, target, skill, raw, "effect")
+    }
+
+    pub(crate) fn skill_stress_from(&self, state: &BattleState, performer: &Actor, target: &Actor, skill: &Skill, raw: f32, kind: &str) -> Result<f32, String> {
         if target.hero.is_none() {
             return Err("无法预测: Monster stress target".into());
         }
         let penalty=self.stress_difficulty_penalty(state,target)?;
         let buffs = self.buffs(state, performer)?;
         let received = self.buffs(state, target)?;
-        if buffs.iter().chain(received.iter()).any(|b| {
+        if !self.game.overlay.steam_28385 && buffs.iter().chain(received.iter()).any(|b| {
             ["stress_dmg_percent", "stress_dmg_received_percent"].contains(&b.stat.as_str())
                 && !b.sub.is_empty()
         }) {
@@ -642,7 +715,7 @@ impl<'a> Resolver<'a> {
                 skill,
                 &buffs,
                 "stress_dmg_percent",
-                "",
+                kind,
             )?) + self.modifier(
                 state,
                 target,
@@ -650,7 +723,7 @@ impl<'a> Resolver<'a> {
                 skill,
                 &received,
                 "stress_dmg_received_percent",
-                "",
+                kind,
             )?;
         let light = self.critical_stress_light(state)?;
         let first = base.max(self.game.rules.stress.stress_dmg_buff_min as f32) * raw;
@@ -721,6 +794,8 @@ impl<'a> Resolver<'a> {
                         && b.rule == "virtued")
                     && !(b.rule == "walking_backwards"
                         && state.input_context.combat_party_walking_backwards.is_some())
+                    && !(state.steam_qualification.is_some()
+                        && matches!(b.rule.as_str(), "hpbelow" | "hpabove"))
                     && !(state.input_context.stop_at_settlement
                         && matches!(b.rule.as_str(), "walking_backwards" | "hpbelow" | "hpabove"))
             }) {
@@ -730,7 +805,7 @@ impl<'a> Resolver<'a> {
                 ));
             }
         }
-        self.monster_stress_amount(state, source, target, skill, raw)
+        self.skill_stress_from(state, source, target, skill, raw, "deaths_door")
     }
     pub fn torch_increase_modifier(
         &self,
@@ -856,7 +931,7 @@ impl<'a> Resolver<'a> {
         game: &GameData,
         actor: &Actor,
     ) -> Result<(), String> {
-        if actor.key.side != Side::Heroes {
+        if actor.hero.is_none() {
             return Ok(());
         }
         let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
@@ -941,6 +1016,9 @@ impl<'a> Resolver<'a> {
     /// Original DOT processing has no skill/opponent. The native skill rule
     /// is ineligible in this context, independently of its polarity.
     pub fn dot_damage_factor(&self, state: &BattleState, actor: &Actor) -> Result<f32, String> {
+        if self.game.overlay.steam_28385 {
+            return Ok(1.0 + self.contextless_stat(state, actor, "damage_received_percent", "")?);
+        }
         let mut amount = 0.0f32;
         for b in self.buffs(state, actor)?.iter() {
             if b.stat != "damage_received_percent" {
@@ -964,13 +1042,14 @@ impl<'a> Resolver<'a> {
         target: &Actor,
         skill: &Skill,
     ) -> Result<f32, String> {
+        self.stress_relief_from(state, actor, target, skill, "effect")
+    }
+
+    pub(crate) fn stress_relief_from(&self, state: &BattleState, actor: &Actor, target: &Actor, skill: &Skill, kind: &str) -> Result<f32, String> {
         let buffs = self.buffs(state, actor)?;
         let recipient = self.buffs(state, target)?;
-        // The source-index mapping for nonempty stress-heal subtypes has not
-        // been aligned. Refuse those, rather than silently treating them as
-        // an unscoped modifier. Original46b050 adds both percentages.
         for b in buffs.iter().chain(recipient.iter()) {
-            if ["stress_heal_percent", "stress_heal_received_percent"].contains(&b.stat.as_str())
+            if !self.game.overlay.steam_28385 && ["stress_heal_percent", "stress_heal_received_percent"].contains(&b.stat.as_str())
                 && !b.sub.is_empty()
             {
                 return Err("无法预测: scoped stress-heal source not aligned".into());
@@ -984,7 +1063,7 @@ impl<'a> Resolver<'a> {
                 skill,
                 &buffs,
                 "stress_heal_percent",
-                "",
+                kind,
             )?)
             + self.modifier(
                 state,
@@ -993,7 +1072,7 @@ impl<'a> Resolver<'a> {
                 skill,
                 &recipient,
                 "stress_heal_received_percent",
-                "",
+                kind,
             )?)
     }
     /// Start-turn and critical-heal stress relief read the ordinary
@@ -1004,16 +1083,19 @@ impl<'a> Resolver<'a> {
         source: &Actor,
         target: &Actor,
     ) -> Result<f32, String> {
-        Ok((1.0 + self.contextless_modifier(state, source, "stress_heal_percent")?)
-            + self.contextless_modifier(state, target, "stress_heal_received_percent")?)
+        Ok((1.0 + self.contextless_stat(state, source, "stress_heal_percent", "effect")?)
+            + self.contextless_stat(state, target, "stress_heal_received_percent", "effect")?)
     }
 
     pub(crate) fn actout_healing(&self, state: &BattleState, hero: &Actor) -> Result<HealingStats, String> {
         Ok(HealingStats {
             maximum_hp: self.hp_reaction_maximum(state, hero)?,
-            percent: (1.0 + self.contextless_modifier(state, hero, "hp_heal_received_percent")?)
-                + self.contextless_modifier(state, hero, "hp_heal_percent")?,
-            flat: self.contextless_modifier(state, hero, "hp_heal_amount")?,
+            percent: (1.0 + self.contextless_stat(state, hero, "hp_heal_received_percent", "act_out")?)
+                + self.contextless_stat(state, hero, "hp_heal_percent", "act_out")?,
+            flat: self.contextless_stat(state, hero, "hp_heal_amount", "act_out")?,
+            received_flat: self.contextless_stat(state, hero, "hp_heal_amount_received", "act_out")?,
+            critical_add: self.contextless_modifier(state, hero, "heal_crit_chance_add")?,
+            critical_multiplier: self.contextless_modifier(state, hero, "heal_crit_chance_multiply")?,
             source: "act_out".into(),
             can_crit: true,
         })
@@ -1022,12 +1104,19 @@ impl<'a> Resolver<'a> {
     pub(crate) fn death_door_effect_healing(
         &self, state: &BattleState, source: &Actor, target: &Actor,
     ) -> Result<HealingStats, String> {
+        self.context_healing(state, source, target, "effect")
+    }
+
+    pub(crate) fn context_healing(&self, state: &BattleState, source: &Actor, target: &Actor, kind: &str) -> Result<HealingStats, String> {
         Ok(HealingStats {
             maximum_hp: self.hp_reaction_maximum(state, target)?,
-            percent: (1.0 + self.contextless_modifier(state, target, "hp_heal_received_percent")?)
-                + self.contextless_modifier(state, source, "hp_heal_percent")?,
-            flat: self.contextless_modifier(state, source, "hp_heal_amount")?,
-            source: "effect".into(),
+            percent: (1.0 + self.contextless_stat(state, target, "hp_heal_received_percent", kind)?)
+                + self.contextless_stat(state, source, "hp_heal_percent", kind)?,
+            flat: self.contextless_stat(state, source, "hp_heal_amount", kind)?,
+            received_flat: self.contextless_stat(state, target, "hp_heal_amount_received", kind)?,
+            critical_add: self.contextless_modifier(state, source, "heal_crit_chance_add")?,
+            critical_multiplier: self.contextless_modifier(state, source, "heal_crit_chance_multiply")?,
+            source: kind.into(),
             can_crit: true,
         })
     }
@@ -1039,16 +1128,25 @@ impl<'a> Resolver<'a> {
     )->Result<HealingStats,String>{
         let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
         if actor.key.side != Side::Heroes {
-            return Err("无法预测: restoration outside Hero context".into());
-        }
-        let affliction = string(state, actor, "affliction_type_id")?;
-        let virtue = string(state, actor, "virtue_type_id")?;
-        let ineligible = if steam { crate::lifecycle::hero_is_dead(state, actor)? } else { state.hp(actor.key)? <= 0.0 };
-        if ineligible
-            || !(affliction.is_empty() || steam && crate::resolve::steam_affliction(state, affliction))
-            || !(virtue.is_empty() || steam && crate::resolve::supports_virtue(state, virtue))
-        {
-            return Err("无法预测: restoration trait/death-door/non-Hero context not aligned".into());
+            if !steam || actor.hero.is_some() || state.hp(actor.key)? <= 0.0
+                || actor.definition.mechanics.boss.shared_health.is_some()
+
+            {
+                return Err("无法预测: unaligned Monster restoration modifiers or health context".into());
+            }
+            // The DoT caller supplies source 12 and a null performer, and
+            // Monster's Heal virtual applies the same source-specific crit rule.
+            let base = self.base_maximum_hp(state, actor)? + self.contextless_stat(state, actor, "combat_stat_add", "max_hp")?;
+            let maximum_hp = base + base * self.contextless_stat(state, actor, "combat_stat_multiply", "max_hp")?;
+            return Ok(HealingStats {
+                maximum_hp,
+                percent: 1.0 + self.contextless_stat(state, actor, "hp_heal_received_percent", "dot")?,
+                flat: 0.0,
+                received_flat: self.contextless_stat(state, actor, "hp_heal_amount_received", "dot")?,
+                critical_add: 0.0, critical_multiplier: 0.0,
+                can_crit: true,
+                source: "dot".into(),
+            });
         }
         if !steam && self.buffs(state,actor)?.iter().any(|b|
             ["hp_heal_received_percent","hp_heal_percent","hp_heal_amount"].contains(&b.stat.as_str())
@@ -1063,8 +1161,10 @@ impl<'a> Resolver<'a> {
         if !maximum_hp.is_finite() || maximum_hp<1.0 {
             return Err("无法预测: restoration maximum HP outside native range".into());
         }
-        let percent = 1.0 + self.contextless_modifier(state, actor, "hp_heal_received_percent")?;
-        Ok(HealingStats { maximum_hp, percent, flat: 0.0, can_crit: true, source: "dot".into() })
+        let percent = 1.0 + self.contextless_stat(state, actor, "hp_heal_received_percent", "dot")?;
+        Ok(HealingStats { maximum_hp, percent, flat: 0.0, can_crit: true, source: "dot".into(),
+            received_flat: self.contextless_stat(state, actor, "hp_heal_amount_received", "dot")?,
+            critical_add: 0.0, critical_multiplier: 0.0 })
     }
     ///492440 supplies no incoming Skill for Mark Self. Do not substitute the
     ///last equipped skill when evaluating the native Actor+c14 mark block.
@@ -1177,7 +1277,7 @@ impl<'a> Resolver<'a> {
         &self, state: &BattleState, target: &Actor, kind: &str,
         buff: impl FnOnce() -> Result<f32, String>,
     ) -> Result<f32, String> {
-        if target.key.side != Side::Heroes || target.hero_skill_rank_override != Some(0) {
+        if target.hero.is_none() || target.hero_skill_rank_override != Some(0) {
             return Err("无法预测: resistance outside normal Hero context".into());
         }
         let config = crate::combat_config::Config::registered()?;
@@ -1438,10 +1538,19 @@ impl<'a> Resolver<'a> {
         target: &Actor,
         skill: &Skill,
     ) -> Result<HealingStats, String> {
-        if actor.key.side != Side::Heroes || target.key.side != Side::Heroes {
+        let source = if skill.target.multi { "hero_skill_multi_target" } else { "hero_skill" };
+        self.healing_for_source(state, actor, target, skill, source)
+    }
+
+    pub(crate) fn healing_for_source(
+        &self, state: &BattleState, actor: &Actor, target: &Actor, skill: &Skill, source: &str,
+    ) -> Result<HealingStats, String> {
+        let controlled = state.input_context.steam_boss_rules && actor.key.side == Side::Monsters
+            && actor.hero.is_some() && target.key.side == actor.key.side;
+        if !controlled && (actor.key.side != Side::Heroes || target.key.side != Side::Heroes) {
             return Err("无法预测: non-Hero healing execution not implemented yet".into());
         }
-        for hero in [actor,target] {
+        for hero in [actor, target].into_iter().filter(|actor| actor.hero.is_some()) {
             for field in ["affliction_type_id","virtue_type_id"] {
                 let id=string(state,hero,field)?;
                 if !matches!(id,""|"depressed") && !crate::resolve::supports_virtue(state, id)
@@ -1463,9 +1572,9 @@ impl<'a> Resolver<'a> {
         let maximum_hp =
             base + modifier(target, actor, &recipient, "combat_stat_multiply", "max_hp")? * base;
         let percent = 1.0
-            + modifier(target, actor, &recipient, "hp_heal_received_percent", "")?
-            + modifier(actor, target, &buffs, "hp_heal_percent", "")?;
-        let flat = modifier(actor, target, &buffs, "hp_heal_amount", "")?;
+            + modifier(target, actor, &recipient, "hp_heal_received_percent", source)?
+            + modifier(actor, target, &buffs, "hp_heal_percent", source)?;
+        let flat = modifier(actor, target, &buffs, "hp_heal_amount", source)?;
         let hero = actor
             .hero
             .as_ref()
@@ -1488,8 +1597,8 @@ impl<'a> Resolver<'a> {
             .ok_or("original healing skill record absent")?;
         let can_crit = if let Some(p) = r.param("can_crit_heal") {
             match p.values.first().map(|v| v.text.as_str()) {
-                Some("True") => true,
-                Some("False") => false,
+                Some(value) if value.eq_ignore_ascii_case("true") => true,
+                Some(value) if value.eq_ignore_ascii_case("false") => false,
                 _ => return Err("无法预测: invalid original .can_crit_heal".into()),
             }
         } else {
@@ -1499,13 +1608,11 @@ impl<'a> Resolver<'a> {
             maximum_hp,
             percent,
             flat,
+            received_flat: modifier(target, actor, &recipient, "hp_heal_amount_received", source)?,
+            critical_add: modifier(actor, target, &buffs, "heal_crit_chance_add", "")?,
+            critical_multiplier: modifier(actor, target, &buffs, "heal_crit_chance_multiply", "")?,
             can_crit,
-            source: if skill.target.multi {
-                "hero_skill_multi_target"
-            } else {
-                "hero_skill"
-            }
-            .into(),
+            source: source.into(),
         })
     }
     pub(crate) fn live_retarget_impossible(
@@ -1524,6 +1631,21 @@ impl<'a> Resolver<'a> {
         Ok(self.buffs(state, actor)?.iter().all(|buff| {
             buff.stat != "disable_combat_skill_attribute" || buff.amount == 0.0
         }))
+    }
+
+    pub(crate) fn individually_disabled(
+        &self, state: &BattleState, actor: &Actor, skill_id: &str,
+    ) -> Result<bool, String> {
+        let buffs = self.buffs(state, actor)?;
+        let matching = buffs.iter().filter(|buff| buff.stat == "disable_combat_skill" && buff.sub == skill_id);
+        let Some(skill) = actor.definition.skills.iter().find(|skill| skill.id == skill_id) else { return Ok(false) };
+        let mut total = None;
+        for buff in matching {
+            if self.active(state, actor, actor, skill, buff)? {
+                *total.get_or_insert(0.0f32) += buff.amount;
+            }
+        }
+        Ok(total.is_some_and(|amount| amount >= 0.0))
     }
 
     pub(crate) fn disabled_skill_attributes(&self, state: &BattleState, actor: &Actor) -> Result<Option<u32>, String> {
@@ -1669,6 +1791,16 @@ impl<'a> Resolver<'a> {
         Ok(resolver)
     }
     fn enum_name(&self, category: &str, index: u32) -> Result<&str, String> {
+        if self.game.overlay.steam_28385 {
+            let table = match category {
+                "stat_type" => crate::steam_buff_registry::STATS,
+                "rule_type" => crate::steam_buff_registry::RULES,
+                "buff_source" => crate::steam_buff_registry::SOURCES,
+                _ => return Err(format!("Unknown Steam Buff registry {category}")),
+            };
+            return table.get(index as usize).copied()
+                .ok_or_else(|| format!("无法预测: native {category} {index} unrecognized"));
+        }
         self.data.enums["enums"][category]["values"]
             .get(index as usize)
             .and_then(|v| v["name"].as_str())
@@ -1676,6 +1808,7 @@ impl<'a> Resolver<'a> {
     }
     pub(crate) fn steam_passive_trinkets(
         &self, equipped: &[(&str, &[u32])], live: &[Json],
+        assumptions: &mut std::collections::BTreeSet<String>,
     ) -> Result<Vec<crate::trinket_events::EquippedBuff>, String> {
         let library = dd_data::library::json_library_arc(
             &self.game.overlay, "trinkets/", ".entries.trinkets.json", "entries",
@@ -1688,8 +1821,12 @@ impl<'a> Resolver<'a> {
             let entry = dd_data::library::unique_json(&library.0, item, "Steam trinket")?;
             let provider = dd_data::dson013::hash(item);
             if items.insert(item) {
-                crate::trinket_events::qualify(self.game, entry)
-                    .map_err(|reason| format!("{reason}（{item}）"))?;
+                if let Err(reason) = crate::trinket_events::qualify(self.game, entry) {
+                    if !self.game.overlay.estimate_unmodeled {
+                        return Err(format!("{reason}（{item}）"));
+                    }
+                    assumptions.insert(format!("饰品 {item} 的部分触发条件尚待确认，已载入常驻属性（{reason}）"));
+                }
                 let buffs = self.data.trinket_buffs.get(item).ok_or("缺少原版饰品加成。")?;
                 expected.extend(buffs.as_ref().map_err(Clone::clone)?.iter().map(|buff| (6, provider, buff)));
                 if let Some(set) = entry["set_id"].as_str().filter(|id| !id.is_empty()) {
@@ -1753,7 +1890,10 @@ impl<'a> Resolver<'a> {
                 | "ignore_stealth" | "crit_received_chance" | "random_target_attack_chance"
                 | "wildfire_apply_adjacent_targets"
             ) {
-                return Err(format!("尚未支持饰品效果的属性类型（{id}）。"));
+                if !self.game.overlay.estimate_unmodeled {
+                    return Err(format!("尚未支持饰品效果的属性类型（{id}）。"));
+                }
+                assumptions.insert(format!("饰品效果 {id} 已按实机属性 {} 载入，触发结果待确认", buff.stat));
             }
             let enum_field = |field: &str, category| {
                 row[field].as_u64().and_then(|n| u32::try_from(n).ok())
@@ -1786,10 +1926,8 @@ impl<'a> Resolver<'a> {
             if state.steam_qualification.is_none() || state.route_loot.is_none() {
                 return None;
             }
-            if state.live_runtime_buffs.get(&actor.key).is_some_and(|rows| {
-                rows.iter().any(crate::raid_modifier011::is_modifier_row)
-            }) {
-                // Raid effects may update without changing the actor's
+            if state.live_runtime_buffs.get(&actor.key).is_some_and(|rows| rows.iter().any(runtime_stat_buff)) {
+                // Runtime effects may update without changing the actor's
                 // persistent object, the key used by the ordinary cache.
                 return None;
             }
@@ -2008,16 +2146,19 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        let runtime = state.live_runtime_buffs.get(&actor.key).into_iter().flatten()
-            .filter(|row| crate::raid_modifier011::is_modifier_row(row))
+        // The native stat refresh visits active Buffs in group order,
+        // including runtime-only companion and raid modifier rows.
+        let mut runtime = state.live_runtime_buffs.get(&actor.key).into_iter().flatten()
+            .filter(|row| runtime_stat_buff(row))
             .map(|row| {
-                let guid = row.name.parse::<u32>().map_err(|_| "invalid quest modifier Buff GUID")?;
+                let guid = row.name.parse::<u32>().map_err(|_| "invalid runtime stat Buff GUID")?;
                 let Value::String(id) = row.at("id")?.value()? else {
-                    return Err("invalid quest modifier Buff identifier".into());
+                    return Err("invalid runtime stat Buff identifier".into());
                 };
                 Ok((guid, id.as_str()))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        runtime.sort_unstable_by_key(|(guid, _)| *guid);
         let mut runtime = runtime.into_iter().peekable();
         for id in state
             .properties
@@ -2029,7 +2170,7 @@ impl<'a> Resolver<'a> {
                     add_library(&mut out, runtime_id)?;
                 }
                 if runtime.peek().is_some_and(|(runtime_guid, _)| *runtime_guid == guid) {
-                    return Err("无法预测: duplicate quest modifier Buff GUID".into());
+                    return Err("无法预测: duplicate runtime stat Buff GUID".into());
                 }
             }
             let path = format!("actor/buff_group/{id}");
@@ -2094,7 +2235,7 @@ impl<'a> Resolver<'a> {
         if let Some(skill) = actor.definition.skills.first() {
             return self.hp_fraction(state, actor, actor, skill);
         }
-        if state.input_context.stop_at_settlement
+        if (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
             && self.buffs(state, actor)?.iter().all(|buff| buff.sub != "max_hp")
         {
             return Ok(state.hp(actor.key)? / self.base_maximum_hp(state, actor)?);
@@ -2226,6 +2367,53 @@ impl<'a> Resolver<'a> {
             .flat_map(|a|&a.definition.mechanics.enemy_types).filter(|kind|*kind==&b.text).count();
         Ok(count>=b.threshold as usize)
     }
+    // The original predicate queries the untyped stat cache. Riposte has a
+    // separate source-and-duration check and subtype registrations have no flat slot.
+    fn has_registered_buff(&self, state: &BattleState, actor: &Actor, name: &str) -> Result<bool, String> {
+        if name == "riposte" {
+            let path = format!("{}/buff_group", actor.actor_path);
+            let group = state.properties.subtree(&actor.document, &path)?;
+            let mut active = false;
+            for row in group.children()? {
+                if row.at("source")?.value()? == &Value::Uint32(14) {
+                    let Value::Int32(duration) = *row.at("duration")?.value()? else {
+                        return Err("invalid native Riposte Buff duration type".into());
+                    };
+                    active |= duration != 0;
+                }
+            }
+            return Ok(active);
+        }
+        let Some(stat) = crate::steam_buff_registry::STATS.iter().position(|&stat| stat == name) else {
+            return Ok(false);
+        };
+        if crate::steam_buff_registry::subtyped(name) { return Ok(false); }
+        // A Mod can author A depending on B and B depending on A. A private
+        // call stack covers nested resolver instances within the same prediction.
+        thread_local! {
+            static QUERIES: std::cell::RefCell<Vec<(usize, ActorKey, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let key = (std::ptr::from_ref(state) as usize, actor.key, stat);
+        QUERIES.with(|queries| {
+            if queries.borrow().contains(&key) {
+                return Err(format!("无法预测: recursive has_buff condition for {name}"));
+            }
+            queries.borrow_mut().push(key);
+            let amount = self.contextless_stat(state, actor, name, "");
+            queries.borrow_mut().pop();
+            amount.map(|value| value > 0.0)
+        })
+    }
+
+    fn initiative_edge(&self, state: &BattleState, owner: &Actor, last: bool) -> bool {
+        let mut eligible = state.queue.iter().enumerate().filter_map(|(index, slot)| {
+            let actor = state.actors.iter().find(|actor| Some(actor.key) == slot.actor)?;
+            (actor.hero.is_some() == owner.hero.is_some() && !actor.is_corpse()).then_some((index, actor.key))
+        });
+        let slot = if last { eligible.next_back() } else { eligible.next() };
+        slot.is_some_and(|(index, key)| index >= state.context.cursor as usize && key == owner.key)
+    }
+
     fn active(
         &self,
         state: &BattleState,
@@ -2259,27 +2447,25 @@ impl<'a> Resolver<'a> {
                 target.hero.is_some() && self.hero_vampire(state, target)?,
             "target_is_vampire" if state.input_context.stop_at_settlement && target.hero.is_some() =>
                 self.hero_vampire(state, target)?,
+            "is_guarded" if state.steam_qualification.is_some() => crate::guarding::is_guarded(state, actor)?,
+            "is_guarding" if state.steam_qualification.is_some() => crate::guarding::is_guarding(state, actor.key)?,
+            "target_is_guarding" if state.steam_qualification.is_some() => crate::guarding::is_guarding(state, target.key)?,
+            "at_deaths_door" if actor.hero.is_some() => state.hp(actor.key)? == 0.0,
+            "activated_first" | "activated_last" if state.steam_qualification.is_some() && actor.hero.is_some() =>
+                self.initiative_edge(state, actor, b.rule == "activated_last"),
+            "ondeathsdoorenter" if state.steam_qualification.is_some() && actor.hero.is_some() =>
+                state.input_context.deaths_door_entry_actor == Some(actor.key),
+            "torch_setting" if state.steam_qualification.is_some() => {
+                let setting = state.properties.value("persist.raid.json", "/base_root/raid_instance/torch_setting")?;
+                matches!(setting, Value::String(name) if name == &b.text)
+            }
             "target_is_guarded" if state.steam_qualification.is_some() =>
                 crate::guarding::is_guarded(state, target)?,
             // Original59ede9 sets only the counterattacker's +b6c flag;
             // the incoming attacker must keep its ordinary modifier context.
             "riposte" => self.riposte_actor == Some(actor.key),
-            "has_buff" if b.text == "riposte" => {
-                // Native d53359 dispatches to d54040, which scans for
-                // a source-14 instance with nonzero duration.
-                let path = format!("{}/buff_group", actor.actor_path);
-                let group = state.properties.subtree(&actor.document, &path)?;
-                let mut active = false;
-                for row in group.children()? {
-                    if row.at("source")?.value()? == &Value::Uint32(14) {
-                        let Value::Int32(duration) = *row.at("duration")?.value()? else {
-                            return Err("invalid native Riposte Buff duration type".into());
-                        };
-                        active |= duration != 0;
-                    }
-                }
-                active
-            },
+            "has_buff" if state.steam_qualification.is_some() || b.text == "riposte" =>
+                self.has_registered_buff(state, actor, &b.text)?,
             "actorStatus" => self.status(state, target, &b.text)?,
             "is_actor_status" if b.text == "tagged" => self.has_tag(state, actor)?,
             "is_actor_status" => self.status(state, actor, &b.text)?,
@@ -2320,10 +2506,10 @@ impl<'a> Resolver<'a> {
             "target_hpbelow" => self.hp_fraction(state, target, actor, skill)? <= b.threshold,
             "target_hpabove" => self.hp_fraction(state, target, actor, skill)? >= b.threshold,
             "stress_above" if actor.key.side == Side::Heroes => {
-                float(state, actor, "m_Stress")? > b.threshold
+                float(state, actor, "m_Stress")? >= b.threshold
             }
             "stress_below" if actor.key.side == Side::Heroes => {
-                float(state, actor, "m_Stress")? < b.threshold
+                float(state, actor, "m_Stress")? <= b.threshold
             }
             "afflicted" if actor.key.side == Side::Heroes => {
                 !string(state, actor, "affliction_type_id")?.is_empty()
@@ -2331,8 +2517,24 @@ impl<'a> Resolver<'a> {
             "virtued" if actor.key.side == Side::Heroes => {
                 !string(state, actor, "virtue_type_id")?.is_empty()
             }
-            "is_target_corpse" => target.class.starts_with("corpse_"),
+            "is_target_corpse" => state.steam_qualification.as_ref()
+                .map_or_else(|| target.is_corpse(), |bound| bound.has_native_corpse_class(target)),
+            "actor_base_class" if state.steam_qualification.is_some() =>
+                crate::monster_ai::matches_base_class(state, target, &b.text),
             "actor_base_class" => actor.class == b.text,
+            "in_mode" => {
+                uint(state, actor, "actor/current_mode_id")? == dd_data::dson013::hash(&b.text)
+            }
+            "negative_quirk_above" if actor.hero.is_some() => {
+                let mut count = 0;
+                for id in state.properties.children(&actor.document, &format!("{}/quirks", actor.path))? {
+                    let quirk = dd_data::library::unique_json(&self.data.quirks, &id, "native Hero quirk")?;
+                    if quirk["is_disease"] == false && quirk["is_positive"] == false {
+                        count += 1;
+                    }
+                }
+                count as f32 > b.threshold
+            }
             "has_quirk" if actor.key.side == Side::Heroes => state
                 .properties
                 .children(&actor.document, &format!("{}/quirks", actor.path))?
@@ -2441,12 +2643,26 @@ impl<'a> Resolver<'a> {
         if buff.stat != stat {
             return false;
         }
-        if matches!(stat, "riposte_duration_percent" | "buff_duration_percent" | "ignore_guard" | "damage_reflect_percent"
-            | "transfer_buff_from_attacker_chance" | "transfer_debuff_from_attacker_chance"
-            | "guard_duration_percent" | "guard_duration_received_percent") {
-            // Steam 47adb7/47b53f accumulates non-subtyped stats in
-            // the flat cache. 47ad93 excludes inactive riposte-source rows.
-            return !buff.riposte_source || self.riposte_actor == Some(actor.key);
+        if matches!(stat, "stress_dmg_percent" | "stress_dmg_received_percent"
+            | "stress_heal_percent" | "stress_heal_received_percent") {
+            if !self.game.overlay.steam_28385 || sub.is_empty() { return buff.sub.is_empty(); }
+            if !buff.sub.is_empty() { return buff.sub == sub; }
+            // Empty subtype is expanded according to the two native StressSource flags.
+            let relief = matches!(stat, "stress_heal_percent" | "stress_heal_received_percent");
+            return sub != "unkown" && (relief || !matches!(sub, "debug" | "quest_fail"));
+        }
+        if !self.game.overlay.steam_28385 && matches!(stat, "hp_heal_amount" | "hp_heal_percent"
+            | "hp_heal_received_percent" | "hp_heal_amount_received") { return buff.sub.is_empty(); }
+        if self.game.overlay.steam_28385 {
+            if buff.riposte_source && self.riposte_actor != Some(actor.key) { return false; }
+            if stat == "effect_chance" { return buff.sub == sub; }
+            if matches!(stat, "hp_heal_amount" | "hp_heal_percent" | "hp_heal_received_percent" | "hp_heal_amount_received") {
+                // Steam's empty subtype populates all registered healing sources except debug.
+                return buff.sub == sub || buff.sub.is_empty() && sub != "debug";
+            }
+            if crate::steam_buff_registry::STATS.contains(&stat) && !crate::steam_buff_registry::subtyped(stat) {
+                return true;
+            }
         }
         buff.sub == sub
     }
@@ -2469,28 +2685,32 @@ impl<'a> Resolver<'a> {
         }
         Ok(sum)
     }
-    /// Native58b391/58cd0b reads the unrounded speed stat. Initiative has
-    /// no selected skill/target context; only actor-local rules are admitted.
-    pub fn initiative_speed(&self, state: &BattleState, actor: &Actor) -> Result<f32, String> {
+    pub(crate) fn base_initiative_speed(&self, actor: &Actor) -> Result<f32, String> {
         let doc = if actor.hero.is_some() {
             self.game.hero_document(&actor.class)?.clone()
         } else {
             self.game.monster_document(&actor.class)?
         };
-        let base = if let Some(hero) = &actor.hero {
+        if let Some(hero) = &actor.hero {
             let id = format!("{}_weapon_{}", actor.class, hero.weapon_rank);
             let record = doc
                 .records_keyed("weapon")
                 .find(|r| dd_data::combat::text(r, "name").ok() == Some(id.as_str()))
                 .ok_or("missing original initiative weapon")?;
-            number(record, "spd", 0)?
+            number(record, "spd", 0)
         } else {
             let record = doc
                 .records_keyed("stats")
                 .next()
                 .ok_or("missing Monster initiative stats")?;
-            number(record, "spd", 0)?
-        };
+            number(record, "spd", 0)
+        }
+    }
+
+    /// Initiative reads the unrounded speed stat. Initiative has
+    /// no selected skill/target context; only actor-local rules are admitted.
+    pub fn initiative_speed(&self, state: &BattleState, actor: &Actor) -> Result<f32, String> {
+        let base = self.base_initiative_speed(actor)?;
         let mut add = 0.0f32;
         let mut multiply = 0.0f32;
         for buff in self.buffs(state, actor)?.iter() {
@@ -2596,7 +2816,8 @@ impl<'a> Resolver<'a> {
             "is_vampire"|"no_trinkets"|"riposte"|"is_actor_status"|"hpbelow"|"hpabove"|
             "quest_uses_remaining_above"|"has_item_id"|"has_item_type"|
             "stress_above"|"stress_below"|"afflicted"|"virtued"|"actor_base_class"|
-            "has_quirk"|"monster_type_count_min"|"in_activity"|"is_guarded"|"any_is_burning");
+            "has_quirk"|"monster_type_count_min"|"in_activity"|"is_guarded"|"any_is_burning"|
+            "activated_first"|"activated_last"|"ondeathsdoorenter"|"in_mode"|"at_deaths_door"|"is_guarding"|"torch_setting");
         let mut buffs=vec![];
         for b in all.iter() {
             if !["combat_stat_add","combat_stat_multiply"].contains(&b.stat.as_str())
@@ -2605,6 +2826,7 @@ impl<'a> Resolver<'a> {
             // 34/36/40/43/44/52/54 to463c4c: a null context rejects them
             // before inversion. The Hero-specific1/14/45 class predicates
             // likewise need the absent target/incoming Monster.
+            if b.rule == "actor_base_class" && state.steam_qualification.is_some() { continue; }
             if ["monsterSize","monsterType","attacking_monster_type","actorStatus",
                 "target_in_rank","target_is_vampire","target_is_guarded","target_is_stealthed",
                 "target_is_guarding","target_hpbelow","target_hpabove","target_is_burning",
@@ -2878,6 +3100,8 @@ impl<'a> Resolver<'a> {
             crit,
             damage_low: value(weapon_low, "damage_low", 0.0, skill_modifier)?,
             damage_high: value(weapon_high, "damage_high", 0.0, skill_modifier)?,
+            critical_damage_add: modifier(actor, target, &buffs, "crit_dmg_add", "")?,
+            critical_damage_multiplier: modifier(actor, target, &buffs, "crit_dmg_multiply", "")?,
             protection,
             protection_ignore: modifier(actor, target, &buffs, "ignore_protection", "")?,
             light_damage_modifier: if hero {

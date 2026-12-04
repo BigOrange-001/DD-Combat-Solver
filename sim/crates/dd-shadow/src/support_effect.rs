@@ -82,12 +82,19 @@ pub fn apply(
     target: &Actor,
     settle_torch_barks: bool,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
+    apply_record(state, game, skill, p, actor, target, settle_torch_barks, game.effect_source(&p.name)?)
+}
+
+pub(crate) fn apply_record(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    actor: &Actor, target: &Actor, settle_torch_barks: bool, raw: &dd_data::darkest::Record,
+) -> Result<Applied, String> {
     let allowed = [
         "name",
         "target",
         "chance",
         "curio_result_type",
+        "crit_doesnt_apply_to_roll",
         "unstun",
         "untag",
         "torch_increase",
@@ -120,13 +127,8 @@ pub fn apply(
         return Err("无法预测: nonordinary clearing/light effect".into());
     }
     let number = |key: &str| crate::native_number::darkest(dd_data::combat::text(raw, key)?);
-    let threshold = number("chance")?;
-    let roll = p.roll
-        + if p.critical {
-            game.rules.effect_crit_roll_mod as f32
-        } else {
-            0.0
-        };
+    let threshold = p.base_chance(raw)?;
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
     // 4c56eb includes equality when removing stun. Removing a mark is a
     // separate strict gate at 4c7450, even when one effect requests both.
     let mut accepted = if native_unstun { threshold >= roll } else { threshold > roll };
@@ -164,8 +166,10 @@ pub fn apply(
                 remove(state, game, target, 1)?;
             }
         } else if state.input_context.torch_burn_down_enabled != Some(false) {
+            let target_scope = dd_data::combat::text(raw, "target")?;
             if target.key != actor.key
-                || dd_data::combat::text(raw, "target")? != "global"
+                || !(target_scope == "global"
+                    || state.steam_qualification.is_some() && target_scope == "performer")
                 || (state.context.dungeon == "farmstead" && state.input_context.torch_burn_down_enabled.is_none())
                 || raw.param("torch_increase").is_some() == raw.param("torch_decrease").is_some()
             {
@@ -204,10 +208,10 @@ pub fn apply(
 /// Hero eed130 refreshes only after an actual removal; target1 expands
 /// refresh to the Raid. That broader lifecycle remains unqualified here.
 pub(crate) fn clear_mark_target(
-    state:&mut BattleState,game:&GameData,p:&Pending,performer:&Actor,target:&Actor,
+    state:&mut BattleState,game:&GameData,p:&Pending,performer:&Actor,target:&Actor,raw:&dd_data::darkest::Record,
 ) -> Result<Applied,String> {
-    let raw=game.effect_source(&p.name)?;
-    let allowed=["name","target","chance","curio_result_type","untag","on_hit","on_miss","apply_once","queue"];
+    let allowed=["name","target","chance","curio_result_type","untag","on_hit","on_miss","apply_once","queue",
+        "duration","buff_duration_type","crit_doesnt_apply_to_roll","can_apply_on_death"];
     let number=|key:&str|crate::native_number::darkest(dd_data::combat::text(raw,key)?);
     if state.steam_qualification.is_some() {
         if raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
@@ -215,8 +219,8 @@ pub(crate) fn clear_mark_target(
         {
             return Err("无法预测: unaligned mark-removal effect".into());
         }
-        let threshold = number("chance")?;
-        let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+        let threshold = p.base_chance(raw)?;
+        let roll = crate::effects::adjusted_roll(game, raw, p)?;
         let accepted = threshold > roll && remove(state, game, target, 1)?;
         return Ok(Applied { name: p.name.clone(), target: target.key, cached_roll: roll, threshold,
             accepted, stress_before: None, stress_after: None, buff: None });

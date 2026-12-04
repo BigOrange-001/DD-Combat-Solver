@@ -396,7 +396,14 @@ const SKILL_ICONS={
   highwayman:['wicked_slice','pistol_shot','point_blank_shot','grape_shot_blast','take_aim','duelist_advance','opened_vein'],
   arbalest:['sniper_shot','suppressing_fire','sniper_mark','bola','blindfire','battlefield_bandage','flare'],
   occultist:['bloodlet','abyssal_artillery','weakening_curse','wyrd_reconstruction','disruptive_curse','hands_from_abyss','daemons_pull']};
-const combatNames=globalThis.DD_COMBAT_NAMES||{};
+const stockNames=globalThis.DD_COMBAT_NAMES||{};
+let combatNames=stockNames;
+function useModNames(labels){
+  combatNames={...stockNames};
+  for(const [group,values] of Object.entries(labels||{})){
+    if(Object.hasOwn(stockNames,group))combatNames[group]={...stockNames[group],...values};
+  }
+}
 const label=(table,id)=>table&&Object.hasOwn(table,id)?table[id]:undefined;
 const heroSkillName=(hero,id)=>label(combatNames.heroSkills,`${hero}_${id}`);
 const monsterSkillName=id=>label(combatNames.monsterSkills,id);
@@ -455,10 +462,10 @@ document.addEventListener('error',event=>{
 },true);
 if(!IN_GAME)$('stage').style.backgroundImage=`url("${G}dungeons/crypts/crypts.room_wall.altar.png")`;
 
-const unitName=(side,u)=>esc(label(combatNames.heroes,u)||label(combatNames.monsters,u)||(side==='hero'?'英雄':'怪物'));
+const unitName=(side,u)=>esc(label(combatNames.heroes,u)||label(combatNames.monsters,u)||u||(side==='hero'?'英雄':'怪物'));
 const heroOf=guid=>plan?.party?.find(h=>h.guid===guid);
 const actorName=s=>s.side==='hero'?(esc(heroOf(s.actor_guid)?.name)||unitName('hero',s.actor)):unitName(s.side,s.actor);
-const skillName=s=>esc(s.side==='hero'?heroSkillName(s.actor,s.id)||monsterSkillName(s.id):monsterSkillName(s.id)||heroSkillName(s.actor,s.id))||'技能名称未收录';
+const skillName=s=>esc(s.side==='hero'?heroSkillName(s.actor,s.id)||monsterSkillName(s.id):monsterSkillName(s.id)||heroSkillName(s.actor,s.id))||esc(s.id)||'技能名称未收录';
 const bigNumber=n=>n>=1e8?(n/1e8).toFixed(1)+' 亿':n>=1e4?(n/1e4).toFixed(n>=1e5?0:1)+' 万':String(n??0);
 
 function routeName(r,lootOn){
@@ -798,7 +805,7 @@ function displayReason(reason){
   if(Object.hasOwn(searchReasons,reason))return searchReasons[reason];
   return reason.replace(/^([a-zA-Z0-9_]+)：/,(_,id)=>{
     const name=Object.keys(combatNames.heroes||{}).map(hero=>heroSkillName(hero,id)).find(Boolean);
-    return (name||monsterSkillName(id)||'技能名称未收录')+'：';
+    return (name||monsterSkillName(id)||id)+'：';
   });
 }
 function routeStopReasons(plan,routes){
@@ -844,6 +851,7 @@ function banners(r){
     const dv=currentDeviation();
     out.push(dv?[dv.cls,dv.title,dv.text]:['warn','走了另一步',esc(check.note||'已按你的操作重新计算。')]);
   }
+  for(const note of (r?.assumptions||[]))out.push(['warn','近似推演',esc(note)]);
   if(r?.coverage==='partial'&&r.stop?.reason)out.push(['warn','路线到此为止',esc(displayReason(r.stop.reason))]);
   const auto=plan.auto||{},message=controlError||auto.message;
   if(message)out.push([auto.running?'ok':controlError?'bad':'info',auto.running?'自动执行':'提示',esc(message)]);
@@ -1301,6 +1309,7 @@ async function refresh(){
     planTag=response.headers.get('ETag');
     disconnectedSince=null;
     if(next.seq!==plan?.seq){
+      if(JSON.stringify(next.mod_labels)!==JSON.stringify(plan?.mod_labels))useModNames(next.mod_labels);
       if(next.battle?.decision_id!==plan?.battle?.decision_id){
         const selected=plan?.routes?.[sel]?.rank;
         const continued=selected==null?-1:(next.routes||[]).findIndex(route=>route.continued_from===selected);

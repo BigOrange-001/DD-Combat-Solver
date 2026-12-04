@@ -12,6 +12,10 @@ pub struct AttackStats {
     pub crit: f32,
     pub damage_low: f32,
     pub damage_high: f32,
+    #[serde(skip)]
+    pub(crate) critical_damage_add: f32,
+    #[serde(skip)]
+    pub(crate) critical_damage_multiplier: f32,
     pub protection: f32,
     pub protection_ignore: f32,
     pub light_damage_modifier: f32,
@@ -115,6 +119,7 @@ impl RollBatch {
             stats.crit,
             stats.damage_low,
             stats.damage_high,
+            stats.critical_damage_add, stats.critical_damage_multiplier,
             stats.protection,
             stats.protection_ignore,
             stats.light_damage_modifier,
@@ -159,13 +164,10 @@ impl RollBatch {
                 damage: 0.0,
             });
         }
-        // ceilf, not round/floor; the original skips the integer wrapper when
-        // both endpoints are equal, but still consumes its later crit roll.
+        // Steam uses the rounded-up lower bound when the
+        // interval is equal or inverted, then still rolls for a critical hit.
         let low = stats.damage_low.ceil() as i32;
         let high = stats.damage_high.ceil() as i32;
-        if low > high {
-            return Err("无法预测: reversed resolved damage range".into());
-        }
         let raw = if low < high {
             rng.draw(
                 "Battle",
@@ -190,7 +192,8 @@ impl RollBatch {
             None
         };
         let mut damage = if let Some(m) = multiplier {
-            stats.damage_high * m
+            let high = stats.damage_high + stats.critical_damage_add;
+            (high * m * (1.0 + stats.critical_damage_multiplier).max(0.0)).max(0.0)
         } else {
             raw as f32
         };

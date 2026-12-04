@@ -171,6 +171,15 @@ impl Config {
             .find(|h| h.name == name)
             .ok_or("无法预测: unknown native healing source".into())
     }
+    pub(crate) fn steam_heal(&self, name: &str) -> Result<&HealSource, String> {
+        // Steam 28385 appends two single-player sources to the original thirteen.
+        static EXTRA: std::sync::OnceLock<[HealSource; 2]> = std::sync::OnceLock::new();
+        let extra = EXTRA.get_or_init(|| [(13, "flashback"), (14, "damage_heal")].map(|(index, name)| HealSource {
+            index, name: name.into(), critical_chance_bits: 0, critical_multiplier_bits: Vec::new(), flag_0x60: 1,
+        }));
+        extra.iter().find(|row| row.name == name).map_or_else(|| self.heal(name), Ok)
+    }
+
     pub fn resistance(&self, name: &str) -> Result<&Resistance, String> {
         self.resistance
             .iter()

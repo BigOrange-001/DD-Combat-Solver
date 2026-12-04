@@ -19,10 +19,22 @@ pub fn monster_stress(
     skill: &Skill,
     target: &TargetResult,
 ) -> Result<Vec<Applied>, String> {
+    let performer = state.current_actor()?.key;
+    monster_stress_for_actor(state, game, skill, target, performer)
+}
+
+pub(crate) fn monster_stress_for_actor(
+    state: &mut BattleState,
+    game: &GameData,
+    skill: &Skill,
+    target: &TargetResult,
+    performer: crate::battle_state::ActorKey,
+) -> Result<Vec<Applied>, String> {
     if !target.result.hit || !target.result.critical {
         return Ok(vec![]);
     }
-    let performer = state.current_actor()?.clone();
+    let performer = state.actors.iter().find(|actor| actor.key == performer)
+        .ok_or("Monster critical performer absent")?.clone();
     monster_stress_from(state, game, &performer, skill, target)
 }
 
@@ -34,13 +46,16 @@ pub(crate) fn monster_stress_from(
         return Ok(vec![]);
     }
     let victim = target.target;
-    if performer.key.side != Side::Monsters || victim.side != Side::Heroes {
+    let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    let control_involved = steam && (performer.hero.is_some()
+        || state.actors.iter().any(|actor| actor.key.side == Side::Monsters && actor.hero.is_some()));
+    if !steam && (performer.key.side != Side::Monsters || victim.side != Side::Heroes) {
         return Err("无法预测: critical-received sides".into());
     }
     let mut heroes = state
         .actors
         .iter()
-        .filter(|a| a.key.side == Side::Heroes)
+        .filter(|a| a.hero.is_some() && a.key.side == if control_involved { victim.side } else { Side::Heroes })
         .cloned()
         .collect::<Vec<_>>();
     let at = heroes
@@ -48,7 +63,6 @@ pub(crate) fn monster_stress_from(
         .position(|a| a.key == victim)
         .ok_or("critical victim absent")?;
     let victim_actor = heroes.remove(at);
-    let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     // Steam 5bba7d dispatches a slain target to the kill branch before
     // checking the hit and critical flags. A living Hero at 0 HP stays eligible.
     if steam && crate::lifecycle::hero_is_dead(state, &victim_actor)? {
@@ -118,7 +132,7 @@ pub(crate) fn monster_stress_from(
             } else {
                 rules.companion_stress_relief
             } as f32;
-            let amount = resolver.monster_stress_amount(state, performer, &actor, skill, raw)?;
+            let amount = resolver.skill_stress_from(state, performer, &actor, skill, raw, "monster_crit")?;
             after = crate::resolve::limit_pending_affliction_pressure(state, actor.key, before + amount);
             let onset = (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
                 && !afflicted && !virtuous
@@ -186,7 +200,9 @@ pub fn party_relief_for_actor(
         .find(|a| a.key == performer)
         .ok_or("critical performer absent")?
         .clone();
-    if performer.key.side != Side::Heroes {
+    let controlled_battle = state.steam_qualification.is_some() && state.route_loot.is_some()
+        && state.actors.iter().any(|actor| actor.key.side == Side::Monsters && actor.hero.is_some());
+    if performer.hero.is_none() || (performer.key.side != Side::Heroes && !controlled_battle) {
         return Err("无法预测: Monster critical stress".into());
     }
     //5a0c90 ORs every result's critical flag. Then5a0d86 scans all targets
@@ -199,8 +215,16 @@ pub fn party_relief_for_actor(
             .iter()
             .find(|a| a.key == result.target)
             .ok_or("critical target absent")?;
+        if controlled_battle && target.hero.is_some() {
+            eligible = true;
+            break;
+        }
         if target.key.side != Side::Monsters {
             return Err("无法预测: special critical target effects".into());
+        }
+        if state.steam_qualification.is_some() && target.hero.is_some() {
+            eligible = true;
+            break;
         }
         // MonsterClass ctor4bd350 writes1 to+f8f. Parser4bfbd5 replaces it
         // only for an explicit .can_relieve_stress_from_crit field.
@@ -312,7 +336,7 @@ pub fn party_relief_for_actor(
         let before = state.properties.float(&actor.document, &path)?;
         let mut after = before;
         if accepted {
-            let amount = (resolver.stress_heal_factor(state, &performer, &actor, skill)?
+            let amount = (resolver.stress_relief_from(state, &performer, &actor, skill, "hero_crit")?
                 * number(if own {
                     "stress_relief"
                 } else {
@@ -378,7 +402,8 @@ pub(crate) fn class_effects_for_result(
         .iter()
         .find(|a| a.key == result.target)
         .ok_or("无法预测: critical class target absent")?;
-    if target.key.side != Side::Monsters {
+    let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    if !steam && target.key.side != Side::Monsters {
         return Err("无法预测: critical class target side not aligned".into());
     }
     if target
@@ -400,6 +425,53 @@ pub(crate) fn class_effects_for_result(
     }
     class_effects_for_actor(state, game, performer, result.result.target_roll)
 }
+/// Dispatch class effects from the same TargetData as the ordinary skill queue.
+pub(crate) fn steam_class_events(
+    state: &mut BattleState, game: &GameData, skill: &Skill, performer: crate::battle_state::ActorKey,
+    result: &TargetResult, seen: &mut std::collections::BTreeSet<String>,
+) -> Result<(Vec<Applied>, Vec<crate::effects::Pending>), String> {
+    let mut applied = Vec::new();
+    let mut queued = Vec::new();
+    if !result.result.hit || !result.result.critical { return Ok((applied, queued)); }
+    let target = state.actors.iter().find(|a| a.key == result.target).ok_or("critical target absent")?;
+    if target.definition.mechanics.boss.restrictions.no_crit_effects { return Ok((applied, queued)); }
+    let actor = state.actors.iter().find(|a| a.key == performer).ok_or("critical performer absent")?;
+    if actor.hero.is_none() || crate::lifecycle::hero_is_dead(state, actor)? { return Ok((applied, queued)); }
+    let doc = game.hero_document(&actor.class)?;
+    let Some(crit) = doc.records_keyed("crit").next() else { return Ok((applied, queued)) };
+    let Some(names) = crit.param("effects") else { return Ok((applied, queued)) };
+    for value in &names.values {
+        let raw = game.effect_source(&value.text)?;
+        if raw.param("on_hit").is_some() && !crate::effects::flag(raw, "on_hit")? { continue; }
+        if raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")?
+            && !seen.insert(value.text.clone()) { continue; }
+        let scope = dd_data::combat::text(raw, "target")?;
+        let recipients = match scope {
+            "performer" | "global" => vec![performer],
+            "target" => vec![result.target],
+            "performer_group" | "performer_group_other" => state.actors.iter().filter(|actor|
+                actor.key.side == performer.side && (scope == "performer_group" || actor.key != performer))
+                .map(|actor| actor.key).collect(),
+            "target_group" | "target_enemy_group" => state.actors.iter().filter(|actor|
+                (actor.key.side == result.target.side) == (scope == "target_group"))
+                .map(|actor| actor.key).collect(),
+            _ if game.overlay.estimate_unmodeled => {
+                state.input_context.prediction_assumptions.insert(format!("{} 暴击效果 {} 的目标 {} 尚未建模", skill.id, value.text, scope));
+                continue;
+            }
+            _ => return Err(format!("unsupported critical class target {scope}")),
+        };
+        let individual = raw.param("individual_target_actor_rolls").is_some() && crate::effects::flag(raw, "individual_target_actor_rolls")?;
+        for (index, recipient) in recipients.into_iter().enumerate() {
+            let pending = crate::effects::Pending { resolved_chance: None, individual_roll: individual && index > 0, name: value.text.clone(), performer, target: recipient,
+                roll: result.result.target_roll, critical: true, critical_multiplier: result.result.critical_multiplier };
+            if crate::effects::flag(raw, "queue")? { queued.push(pending); }
+            else { applied.push(crate::effects::apply(state, game, skill, &pending)?); }
+        }
+    }
+    Ok((applied, queued))
+}
+
 /// Riposte594b57 ->5a3aa0 ->463922 includes the counterattacker's class
 /// effects. Ordinary59495d uses that same result-cached5a3a42 path.
 pub fn class_effects_for_actor(
@@ -414,8 +486,13 @@ pub fn class_effects_for_actor(
         .find(|a| a.key == performer)
         .cloned()
         .ok_or("critical class performer absent")?;
-    if actor.key.side != Side::Heroes {
+    if actor.hero.is_none() {
         return Err("无法预测: non-Hero critical class effect".into());
+    }
+    if state.steam_qualification.is_some() && actor.key.side == Side::Monsters
+        && crate::lifecycle::hero_is_dead(state, &actor)?
+    {
+        return Ok(vec![]);
     }
     let doc = game.hero_document(&actor.class)?;
     let records = doc.records_keyed("crit").collect::<Vec<_>>();

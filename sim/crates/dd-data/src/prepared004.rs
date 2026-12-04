@@ -192,15 +192,7 @@ impl Overlay {
         }
         let mut files = BTreeMap::new();
         let mut hashes = BTreeMap::new();
-        for relative in self.paths.keys().filter(|p| {
-            crate::overlay::combat_path(p)
-                || crate::overlay::plot_quest_path(p)
-                || crate::initial013::source_path(p)
-                || p.as_str() == "campaign/roster/roster.variables.json"
-                || p.as_str() == "campaign/quest/quest.types.json"
-                || (p.starts_with("campaign/town/districts/")&&p.ends_with(".json"))
-                || crate::overlay::combat_inventory_path(p)
-        }) {
+        for relative in self.paths.keys().filter(|p| crate::overlay::prediction_source_path(p)) {
             for layer in self.sources(relative) {
                 let path = self.layers[layer].root.join(relative);
                 let bytes = crate::telemetry024c::read(&path).map_err(|e| e.to_string())?;
@@ -271,7 +263,8 @@ impl Overlay {
             }
             // Re-inventory at the caller's load/import boundary: additions,
             // removals and mode changes invalidate, even with unchanged sizes.
-            let current = Overlay::load(&self.layers[0].root, self.config.clone())?;
+            let mut current = Overlay::load(&self.layers[0].root, self.config.clone())?;
+            current.mount_mods(&self.mod_layers)?;
             if sources.configuration
                 != format!(
                     "{:?}:{:?}:{:?}",

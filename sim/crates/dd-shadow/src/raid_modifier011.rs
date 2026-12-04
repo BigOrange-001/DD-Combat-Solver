@@ -65,6 +65,22 @@ impl Context {
                     .is_some_and(|wave| wave.kills >= threshold),
             })
     }
+
+    fn accepts_active_modifier(&self, active: Option<u32>) -> bool {
+        let expected = self.selected.as_ref()
+            .filter(|_| self.should_activate()).map(|modifier| modifier.hash);
+        if active == expected {
+            return true;
+        }
+        // Changing area schedules reevaluation. A kill
+        // only advances the counters, so reaching the threshold in this
+        // area can leave its previous modifier in effect until travel.
+        active.is_none() && expected.is_some()
+            && self.selected.as_ref().and_then(|modifier| modifier.threshold)
+                .zip(self.wave.as_ref()).is_some_and(|(threshold, wave)| {
+                    wave.kills.checked_sub(wave.area_kills).is_some_and(|entry| entry < threshold)
+                })
+    }
 }
 
 fn load_modifier(game: &GameData, wanted: u32) -> Result<Arc<Modifier>, String> {
@@ -143,13 +159,7 @@ pub(crate) fn import(
                 active: capture.active.is_some(),
                 wave: capture.wave,
             };
-            if capture.active
-                != context
-                    .selected
-                    .as_ref()
-                    .filter(|_| context.should_activate())
-                    .map(|def| def.hash)
-            {
+            if !context.accepts_active_modifier(capture.active) {
                 return Err("无法预测: active quest modifier differs from the original activation condition".into());
             }
             state.input_context.raid_modifier = Some(context);
@@ -162,6 +172,10 @@ pub(crate) fn import(
         .ok_or("missing Steam actors")?
         .iter();
     let detached = observed["detached_heroes"].as_array().into_iter().flatten();
+    let hag_captor = state.input_context.farm_wave.is_some() && state.actors.iter().any(|body| {
+        body.key.side == Side::Monsters
+            && matches!(body.definition.mechanics.family.as_str(), "cauldron_empty" | "cauldron_full")
+    });
     for actor in actors.chain(detached) {
         let side = match actor["side"].as_u64() {
             Some(0) => Side::Heroes,
@@ -178,20 +192,27 @@ pub(crate) fn import(
             .raid_modifier
             .as_ref()
             .map_or(&[][..], |context| context.active_ids(side));
-        let rows = actor["buffs"]
+        let buffs = actor["buffs"]
             .as_array()
-            .ok_or("missing Steam Buff rows")?
-            .iter()
-            .filter(|row| row["source"] == SOURCE)
-            .collect::<Vec<_>>();
-        let replaced_class = side == Side::Monsters
-            && actor["monster"]["previous_monster_class"]
-                .as_u64()
-                .is_some_and(|previous| previous != 0);
-        // A class replacement can clear the non-status Buffs already on
-        // this instance. A later area modifier change reattaches them.
-        if rows.len() != ids.len() && !(rows.is_empty() && replaced_class) {
-            return Err("无法预测: quest modifier needs all native owner Buffs".into());
+            .ok_or("missing Steam Buff rows")?;
+        let rows = buffs.iter().filter(|row| row["source"] == SOURCE).collect::<Vec<_>>();
+        // Some SetClass calls discard previous_monster_class after clearing
+        // Buffs. Use the captured transition state for those bodies.
+        if rows.len() != ids.len() {
+            let monster = &actor["monster"];
+            let replaced_class = side == Side::Monsters
+                && (monster["previous_monster_class"].as_u64().is_some_and(|previous| previous != 0)
+                    || state.actors.iter().any(|body| {
+                        body.key == key && (crate::farm_wave::is_crystal(state, body)
+                            || crate::captor011::has_native_class_switch(state, body, monster))
+                    }));
+            // Steam snapshots show both area-owned sources missing on the
+            // prisoner and still absent after return to the party.
+            let hag_prisoner = hag_captor && side == Side::Heroes && actor["native_hero"] == true
+                && !buffs.iter().any(|row| row["source"] == crate::farm_wave::LIGHT_SOURCE);
+            if !rows.is_empty() || !(replaced_class || hag_prisoner) {
+                return Err("无法预测: quest modifier needs all native owner Buffs".into());
+            }
         }
         for (row, id) in rows.into_iter().zip(ids) {
             let guid = row["guid"]
@@ -373,53 +394,16 @@ pub(crate) fn record_deaths(
         wave.kills = wave.kills.wrapping_add(1);
         wave.area_kills = wave.area_kills.wrapping_add(1);
     }
-    refresh(state, game)
+    Ok(())
 }
 
-pub(crate) fn sync_farm_deaths(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+pub(crate) fn sync_farm_deaths(state: &mut BattleState, _game: &GameData) -> Result<(), String> {
     // Native 515770 updates WaveLogic once, including deaths followed by
     // a class change. The modifier reads those same counters (616320).
     let (kills, area_kills) = crate::farm_wave::death_counts(state)?;
     if let Some(wave) = state.input_context.raid_modifier.as_mut().and_then(|context| context.wave.as_mut()) {
         wave.kills = kills;
         wave.area_kills = area_kills;
-    }
-    refresh(state, game)
-}
-
-fn refresh(state: &mut BattleState, game: &GameData) -> Result<(), String> {
-    let Some(context) = state.input_context.raid_modifier.as_mut() else {
-        return Ok(());
-    };
-    let active = context.should_activate();
-    if active == context.active {
-        return Ok(());
-    }
-    context.active = active;
-    let context = context.clone();
-    // 616320 first removes the old source for each side and then attaches
-    // the newly selected definition in declared order to that side.
-    let members = state.actors.clone();
-    for side in [Side::Heroes, Side::Monsters] {
-        for actor in members.iter().filter(|actor| actor.key.side == side) {
-            crate::buffs::remove_status(state, game, actor, |row| Ok(is_modifier_row(row)))?;
-        }
-        for actor in members.iter().filter(|actor| actor.key.side == side) {
-            let path = format!("{}/buff_group_next_guid", actor.actor_path);
-            let mut counter = state.properties.subtree(&actor.document, &path)?;
-            let rows = allocate(game, context.active_ids(side), &mut counter)?;
-            if !rows.is_empty() {
-                state
-                    .properties
-                    .set(&actor.document, &path, counter.value()?.clone())?;
-                state
-                    .live_runtime_buffs
-                    .entry(actor.key)
-                    .or_default()
-                    .extend(rows);
-                crate::buffs::refresh_after_status_change(state, game, actor, false)?;
-            }
-        }
     }
     Ok(())
 }

@@ -98,6 +98,9 @@ pub fn prepare(game: &GameData) -> Result<(), String> {
     deathblow_skill_table(game)?;
     deathdoor_classes(game)?;
     crate::native_localization::prepare(game)?;
+    if game.overlay.config.packages.iter().any(|package| package == "crimson_court") {
+        game.actor_dot("egg")?;
+    }
     Ok(())
 }
 

@@ -35,30 +35,6 @@ pub(crate) fn class_skill(actor:&Actor)->Option<&Skill>{
 
 /// The incoming Hero hit can break Siren control before 59ecb0 reaches the
 /// former target. The original still evaluates its Hero Riposte gate.
-pub(crate) fn require_no_control_release_counter(
-    state: &mut BattleState, game: &GameData, performer: &Actor, target: &Actor, incoming: &Skill,
-) -> Result<(), String> {
-    let Some(skill) = class_skill(target) else { return Ok(()); };
-    if !incoming.tactical.can_be_riposted || state.properties.float(&target.document, &format!("{}/stunned", target.actor_path))? > 0.0 {
-        return Ok(());
-    }
-    if !skill.tactical.valid_modes.is_empty() {
-        return Err("无法预测: controlled Hero alternate Riposte mode".into());
-    }
-    let config = crate::combat_config::Config::registered()?;
-    let name = "riposte_on_hit_chance";
-    let bounds = config.riposte_gate.get(name).ok_or("missing Riposte bounds")?;
-    let resolver = Resolver::for_riposte(game, target.key)?;
-    let add = resolver.effect_modifier(state, target, performer, skill, "combat_stat_add", name)?;
-    let multiply = resolver.effect_modifier(state, target, performer, skill, "combat_stat_multiply", name)?;
-    let chance = (add + multiply * add).clamp(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
-    let roll = state.rng.draw("Battle", "released Hero Riposte gate (59ef3e)", dd_rng_exact::trace::Call::Uniform)?
-        .parse::<f32>()?;
-    if chance >= roll {
-        return Err("无法预测: released Hero Riposte execution is not aligned".into());
-    }
-    Ok(())
-}
 /// Native59ecb0 after incoming Timeline damage. This only constructs
 /// counterattack results, without
 /// resolving their later effects, barks, deaths or next-decision scheduling.
@@ -97,6 +73,11 @@ pub(crate) fn build_for_attack(
     if !does_damage || !incoming_skill.tactical.can_be_riposted {
         return Ok(vec![]);
     }
+    let controlled_battle = state.steam_qualification.is_some() && state.route_loot.is_some()
+        && state.actors.iter().any(|actor| actor.key.side == Side::Monsters && actor.hero.is_some());
+    if controlled_battle && actor_is_dead(state, enemy)? {
+        return Ok(vec![]);
+    }
     let config = crate::combat_config::Config::registered()?;
     let mut out = vec![];
     for result in incoming_results {
@@ -112,8 +93,8 @@ pub(crate) fn build_for_attack(
         let monster = actor.hero.is_none();
         let steam_monster = steam_monster_counter(state, &actor);
         if actor.key.side == enemy.key.side
-            || monster && (!(state.input_context.stop_at_settlement || steam_monster) || enemy.hero.is_none())
-            || !monster && (actor.key.side != Side::Heroes || enemy.key.side != Side::Monsters)
+            || !controlled_battle && (monster && (!(state.input_context.stop_at_settlement || steam_monster) || enemy.hero.is_none())
+                || !monster && (actor.key.side != Side::Heroes || enemy.key.side != Side::Monsters))
         {
             return Err("无法预测: counterattack outside ordinary Hero vs Monster".into());
         }
@@ -226,6 +207,44 @@ pub(crate) fn consume_buffs(
     crate::conditional_buffs::consume_on_rule(state, game, &actor, 25)
 }
 
+fn actor_is_dead(state: &BattleState, actor: &Actor) -> Result<bool, String> {
+    if actor.hero.is_some() {
+        crate::lifecycle::hero_is_dead(state, actor)
+    } else {
+        crate::monster_life::is_dead_for_death_reaction(state, actor)
+    }
+}
+
+/// Apply a constructed counterattack against the Hero interface, regardless
+/// of its current faction. Its pressure callback remains in the caller FIFO.
+pub(crate) fn apply_to_hero(
+    state: &mut BattleState, game: &GameData, reaction: &Counterattack, effects: &mut Vec<Applied>,
+) -> Result<Option<crate::death_door::Entered>, String> {
+    let Some(result) = &reaction.target else { return Ok(None); };
+    if !result.result.hit { return Ok(None); }
+    let actor = state.actors.iter().find(|actor| actor.key == reaction.performer)
+        .ok_or("counterattacker no longer present")?.clone();
+    let target = state.actors.iter().find(|actor| actor.key == result.target)
+        .ok_or("counterattack recipient no longer present")?.clone();
+    let skill = class_skill(&actor).ok_or("counterattack skill missing")?;
+    let resolver = Resolver::for_riposte(game, actor.key)?;
+    let received = (result.result.damage * resolver.damage_received(state, &actor, &target, skill)?).round();
+    let mut entered = None;
+    if received > 0.0 && !crate::health_damage_block::consume(state, &target, received, 17)? {
+        let before = state.hp(target.key)?;
+        let dead = crate::lifecycle::hero_is_dead(state, &target)?;
+        entered = crate::death_door::apply_native_hit(state, game, &actor, &target, skill, received, 17)?;
+        if !dead && !crate::lifecycle::hero_is_dead(state, &target)? {
+            effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
+        }
+        if !dead {
+            crate::damage_reflect::accumulate(state, &resolver, &actor, &target, skill, result.result.damage, before)?;
+        }
+    }
+    crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, skill)?;
+    Ok(entered)
+}
+
 pub(crate) fn apply_monster_damage(
     state: &mut BattleState,
     game: &GameData,
@@ -290,7 +309,10 @@ const RIPOSTE_STATS: [&str; 10] = [
 pub(crate) fn buff_rows(record: &dd_data::darkest::Record, duration: i32) -> Result<Vec<crate::native_tree::Node>, String> {
     // Original4acc06 constructs status26 first, then4aa967 constructs the
     // stat rows with rule25, regardless of source or finite duration.
-    let mut rows = vec![stat_buff_node(26, "", 1.0, duration, 14, 0, "")];
+    let effect = record.param("riposte_effect")
+        .map(|_| dd_data::combat::text(record, "riposte_effect"))
+        .transpose()?.unwrap_or("");
+    let mut rows = vec![stat_buff_node(26, effect, 1.0, duration, 14, 0, "")];
     for stat in RIPOSTE_STATS {
         for (suffix, kind) in [("add", 2), ("multiply", 3)] {
             let name = format!("{stat}_{suffix}");
@@ -325,6 +347,7 @@ pub fn apply(
         "on_miss",
         "apply_once",
         "riposte_validate",
+        "riposte_effect",
         "queue",
     ];
     let friendly_grant = performer.hero.is_none() && target.hero.is_none()
@@ -366,15 +389,8 @@ pub fn apply(
     if !steam {
         resolver.require_unmodified_buff_duration(state, target)?;
     }
-    let threshold = number("chance")?;
-    //4b1093..4b10a1 adjusts the cached roll before4aae10; Effect+3ae
-    // defaults to0 (4d8602). Explicit overrides remain outside allowed.
-    let roll = p.roll
-        + if p.critical {
-            game.rules.effect_crit_roll_mod as f32
-        } else {
-            0.0
-        };
+    let threshold = p.base_chance(r)?;
+    let roll = crate::effects::adjusted_roll(game, r, p)?;
     let accepted = threshold > roll;
     let buff = if accepted {
         let mut status_multiplier = multiplier;
@@ -413,4 +429,127 @@ pub fn apply(
         stress_after: None,
         buff,
     })
+}
+
+/// Resolve effects attached to active Riposte rows using the counter's own
+/// TargetData. The incoming attack's effect roll belongs to a different list.
+pub(crate) fn attached_effects(
+    state: &BattleState,
+    game: &GameData,
+    actor: &Actor,
+    skill: &Skill,
+    roll: &crate::action::EffectRoll,
+) -> Result<Vec<Pending>, String> {
+    if state.steam_qualification.is_none() {
+        return Ok(Vec::new());
+    }
+    let path = format!("{}/buff_group", actor.actor_path);
+    let group;
+    let rows = match state.properties.object_block(&actor.document, &path) {
+        Some(rows) => rows.as_ref(),
+        None => {
+            group = state.properties.subtree(&actor.document, &path)?;
+            group.children()?
+        }
+    };
+    let mut effects = Vec::new();
+    for row in rows {
+        if row.at("stat_type")?.value()? != &Value::Uint32(26)
+            || row.at("source")?.value()? != &Value::Uint32(14)
+            || row.at("duration")?.value()? == &Value::Int32(0)
+        {
+            continue;
+        }
+        let Value::String(name) = row.at("stat_sub_type")?.value()? else {
+            return Err("Invalid Riposte effect name".into());
+        };
+        if !name.is_empty() {
+            effects.push(game.effect(name)?);
+        }
+    }
+    if effects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut attached = skill.clone();
+    attached.effects = effects;
+    crate::effects::plan_vector(state, game, &attached, actor.key, std::slice::from_ref(roll))
+}
+
+pub(crate) enum HeroCounterEffect {
+    Skill(Pending),
+    Equipment(Pending),
+}
+
+pub(crate) struct HeroCounterEffects<'a> {
+    skill: Skill,
+    equipment: crate::trinket_events::SkillEffects<'a>,
+}
+
+impl<'a> HeroCounterEffects<'a> {
+    pub(crate) fn new(skill: Skill, equipment: crate::trinket_events::SkillEffects<'a>) -> Self {
+        Self { skill, equipment }
+    }
+    pub(crate) fn settle(
+        &mut self, state: &mut BattleState, game: &GameData, pending: &HeroCounterEffect,
+        effects: &mut Vec<Applied>, healing: &mut Vec<crate::healing::HealResult>,
+    ) -> Result<(), String> {
+        match pending {
+            HeroCounterEffect::Skill(pending) => {
+                effects.push(crate::effects::apply_in_battle_queue(state, game, &self.skill, pending)?);
+                Ok(())
+            }
+            HeroCounterEffect::Equipment(pending) => {
+                self.equipment.settle_riposte(state, game, &self.skill, pending, effects, healing)
+            }
+        }
+    }
+}
+
+pub(crate) fn effects_against_hero<'a>(
+    state: &mut BattleState, game: &'a GameData, reaction: &Counterattack,
+    effects: &mut Vec<Applied>, healing: &mut Vec<crate::healing::HealResult>,
+    dispatched_once: &mut std::collections::BTreeSet<String>,
+) -> Result<(HeroCounterEffects<'a>, Vec<HeroCounterEffect>), String> {
+    let result = reaction.target.as_ref().ok_or("counterattack result absent")?;
+    let actor = state.actors.iter().find(|actor| actor.key == reaction.performer)
+        .ok_or("counterattacker no longer present")?;
+    let hero = actor.hero.is_some();
+    let skill = class_skill(actor).ok_or("counterattack skill missing")?.clone();
+    let hit = &result.result;
+    let roll = crate::action::EffectRoll::attack(result.target, hit);
+    let attached = attached_effects(state, game, actor, &skill, &roll)?;
+    effects.extend(crate::critical::monster_stress_for_actor(state, game, &skill, result, reaction.performer)?);
+    let declared = crate::effects::plan(game, &skill, reaction.performer, result.target, hit.target_roll,
+        hit.hit, hit.critical, hit.critical_multiplier)?;
+    let mut equipment = crate::trinket_events::SkillEffects::collect_riposte(state, game, reaction.performer, hit.critical)?;
+    let equipped = equipment.plan(reaction.performer, result.target, &roll)?;
+    let buffs = crate::effects::plan_attack_buff_effects(state, game, &skill, reaction.performer, result.target, hit)?;
+    let mut queued = Vec::new();
+    for (equipment_effect, pending) in declared.into_iter().map(|entry| (false, entry))
+        .chain(attached.into_iter().map(|entry| (false, entry)))
+        .chain(equipped.into_iter().map(|entry| (true, entry))).chain(buffs.into_iter().map(|entry| (false, entry)))
+    {
+        let raw = game.effect_source(&pending.name)?;
+        if raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")?
+            && !dispatched_once.insert(pending.name.clone())
+        {
+            continue;
+        }
+        if crate::effects::flag(raw, "queue")? {
+            queued.push(if equipment_effect { HeroCounterEffect::Equipment(pending) }
+                else { HeroCounterEffect::Skill(pending) });
+        } else if equipment_effect {
+            equipment.settle_riposte(state, game, &skill, &pending, effects, healing)?;
+        } else {
+            effects.push(crate::effects::apply(state, game, &skill, &pending)?);
+        }
+    }
+    if hero && state.steam_qualification.is_some() {
+        let (now, later) = crate::critical::steam_class_events(state, game, &skill, reaction.performer, result, dispatched_once)?;
+        effects.extend(now);
+        queued.extend(later.into_iter().map(HeroCounterEffect::Skill));
+    } else if hero {
+        effects.extend(crate::critical::class_effects_for_result(state, game, reaction.performer, result)?);
+    }
+    Ok((HeroCounterEffects { skill, equipment }, queued))
 }

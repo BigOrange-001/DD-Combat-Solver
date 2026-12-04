@@ -249,7 +249,7 @@ pub(crate) fn refresh_monster_auras(state: &mut BattleState) -> Result<(), Strin
                     "combat_stat_add" => 2,
                     "combat_stat_multiply" => 3,
                     "disable_combat_skill_attribute" => 33,
-                    _ => return Err("无法预测: Monster class aura stat".into()),
+                    stat => crate::steam_buff_registry::index(crate::steam_buff_registry::STATS, stat)?,
                 };
                 if buff.rule_type != "always" || buff.is_false_rule || buff.duration.is_some()
                     || buff.duration_type.is_some() || buff.activation.remove_if_not_active

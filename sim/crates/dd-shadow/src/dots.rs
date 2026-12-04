@@ -39,13 +39,14 @@ pub fn before_turn(state: &mut BattleState, game: &GameData) -> Result<Vec<Tick>
     let actor = state.current_actor()?.clone();
     let slot = &state.queue[state.context.cursor as usize];
     let monster_bonus = (state.input_context.boss_rules()
-        || crate::initiative::supports_corpse_bonus(state, &actor))
+        || crate::initiative::supports_corpse_bonus(state, &actor) || crate::initiative::registered_bonus_slot(state, &actor))
         && slot.is_bonus == 1 && actor.key.side == Side::Monsters && actor.hero.is_none();
     if !monster_bonus && (slot.is_bonus != 0 || slot.skill_override != 0) {
         return Err("无法预测: bonus/overridden next turn is not implemented".into());
     }
     for field in ["controlling_actor_guid", "controlling_duration"] {
-        if u32_value(
+        if !(state.input_context.steam_boss_rules && actor.hero.is_some() && actor.key.side == Side::Monsters)
+            && u32_value(
             state,
             &actor.document,
             &format!("{}/{field}", actor.actor_path),
@@ -62,7 +63,7 @@ pub fn before_turn(state: &mut BattleState, game: &GameData) -> Result<Vec<Tick>
     }
     let ticks=hp_ticks(state,game,&actor,false)?;
     state.context.phase=19;
-    if actor.key.side == Side::Heroes && state.hp(actor.key)? < 0.0 {
+    if actor.hero.is_some() && state.hp(actor.key)? < 0.0 {
         shuffle_before_turn(state, game, &actor)?;
         return Ok(ticks);
     }
@@ -160,7 +161,7 @@ fn shuffle_before_turn(state: &mut BattleState, game: &GameData, actor: &Actor) 
         .parse::<f32>().map_err(|error| error.to_string())?;
     let index = ((roll * candidates as f32) as usize).min(candidates - 1);
     let to = index + usize::from(index >= from);
-    if actor.key.side == Side::Heroes && crate::lifecycle::hero_is_dead(state, actor)? {
+    if actor.hero.is_some() && crate::lifecycle::hero_is_dead(state, actor)? {
         return Ok(());
     }
     // 60a506 sweeps the requested path before the ordinary Party reranker
@@ -284,7 +285,6 @@ fn hp_ticks(
         {
             return Ok(ticks);
         }
-        require_dot_health_callback(state, game, actor)?;
         if (damage_type != 19 && ![4, 5, 6].contains(&source_type))
             || (damage_type == 19 && source_type != 0)
         {
@@ -293,8 +293,9 @@ fn hp_ticks(
         let resolver = Resolver::new(game)?;
         let received = (resolver.dot_damage_factor(state, actor)? * raw_amount).round();
         let before = state.hp(actor.key)?;
+        require_dot_health_callback(state, game, actor, before > received)?;
         let supported_monster_source = source_type == 6 || damage_type == 19;
-        let ordinary_corpse_death=actor.key.side==Side::Monsters
+        let ordinary_corpse_death=actor.hero.is_none() && actor.key.side==Side::Monsters
             && actor.class.starts_with("corpse_") && actor.definition.mechanics.lifecycle.turns==0
             && supported_monster_source;
         // CanDieFromDamage=false keeps the current class alive at zero HP.
@@ -307,17 +308,17 @@ fn hp_ticks(
         let hero_enters = state.steam_qualification.is_some() && actor.key.side == Side::Heroes
             && before > 0.0 && received >= before;
         let hero_tests_death = state.steam_qualification.is_some() && state.route_loot.is_some()
-            && actor.key.side == Side::Heroes && before == 0.0 && received > 0.0;
+            && actor.hero.is_some() && before == 0.0 && received > 0.0;
         let shared_health = state.input_context.steam_boss_rules && actor.definition.mechanics.boss.shared_health.is_some();
         if !hero_tests_death && !awaits_phase && (before <= 0.0
             || (received >= before && !ordinary_corpse_death && !ordinary_dot_death && !hero_enters && !shared_health))
         {
-            if actor.key.side == Side::Monsters {
+            if actor.hero.is_none() && actor.key.side == Side::Monsters {
                 return Err("无法预测: lethal Monster DOT lifecycle not aligned".into());
             }
             return Err("无法预测: DOT death-door/death processing not implemented".into());
         }
-        if actor.key.side==Side::Monsters && received==0.0 && crate::monster_life::available(state){
+        if actor.hero.is_none() && actor.key.side==Side::Monsters && received==0.0 && crate::monster_life::available(state){
             return Err("无法预测: rounded-zero Monster DOT source private fields not aligned".into());
         }
         let mut after = if hero_tests_death {
@@ -361,11 +362,17 @@ fn hp_ticks(
                     Value::Uint32(value),
                 )?;
             }
-            if actor.key.side == Side::Monsters && before > 0.0 && after <= 0.0
+            if actor.hero.is_none() && actor.key.side == Side::Monsters && before > 0.0 && after <= 0.0
                 && !crate::monster_life::awaits_death_skill(state, actor)
             {
-                crate::monster_life::dispatch_monster_death(state, actor)?;
-                crate::loot::start_monster_death(state, game, actor);
+                // Death cleanup resolves the hero GUID of lethal DOT damage.
+                if source_type == 6 {
+                    let killer = crate::battle_state::ActorKey { side: Side::Heroes, guid: source_data };
+                    crate::monster_life::begin_damage_death(state, game, killer, actor)?;
+                } else {
+                    crate::monster_life::dispatch_monster_death(state, game, actor)?;
+                    crate::loot::start_monster_death(state, game, actor);
+                }
                 let wildfire = match burn {
                     Some((stacks, retained)) => {
                         // 47c70b spreads once using the retained amount.
@@ -380,7 +387,7 @@ fn hp_ticks(
             }
             // Linux d56b13 runs the same old/new HP threshold hook after
             // combined DOT damage; d56b21 then removes inactive Buffs.
-            if actor.key.side==Side::Heroes && after >= 0.0 {
+            if actor.hero.is_some() && after >= 0.0 {
                 crate::hp_reaction011::after_damage(state,game,actor,before,true)?;
             }
             if let Some(entered) = entered {
@@ -401,14 +408,30 @@ fn hp_ticks(
     }
     Ok(ticks)
 }
-fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
+fn require_dot_health_callback(
+    state: &BattleState, game: &GameData, actor: &Actor, nonlethal: bool,
+) -> Result<(), String> {
     if actor.key.side == Side::Monsters {
         let raw = game.monster_document(&actor.class)?;
         if ["shared_health", "shape_shifter", "controller", "companion", "captor_empty", "captor_full", "hp_reaction"]
             .iter().any(|name| raw.records_keyed(name).next().is_some()
-                && !(state.input_context.steam_boss_rules && matches!(*name, "shared_health" | "shape_shifter")))
+                && !(state.input_context.steam_boss_rules && match *name {
+                    "shared_health" | "shape_shifter" => true,
+                    // Control applies pressure on the Hero turn and releases
+                    // members on death. A nonlethal DOT uses ordinary HP damage.
+                    "controller" => nonlethal && actor.definition.mechanics.boss.controller_stress.is_some(),
+                    // Phase 38 companion upkeep and an empty captor's skill
+                    // do not replace the Monster's damage callback.
+                    "companion" => actor.definition.mechanics.boss.companion.is_some(),
+                    "captor_empty" => actor.definition.mechanics.boss.empty.is_some(),
+                    // A captor with an attached prisoner runs its release
+                    // in death cleanup. The captor redirects Burn only for the
+                    // separately handled cauldron and pyre.
+                    "captor_full" => crate::captor011::releases_attached_on_death(actor),
+                    _ => false,
+                }))
         {
-            return Err("无法预测: Monster DOT special health reaction not aligned".into());
+            return Err(format!("无法预测: Monster DOT special health reaction not aligned ({})", actor.class));
         }
     }
     Ok(())
@@ -421,8 +444,8 @@ pub(crate) fn finish_burn_turn(
 ) -> Result<bool, String> {
     let Some((row, stacks)) = crate::buffs::burn_row(state, actor)? else { return Ok(true); };
     let before = state.hp(actor.key)?;
-    if before < 0.0 || actor.key.side == Side::Monsters && before == 0.0
-        || actor.key.side == Side::Heroes && crate::lifecycle::hero_is_dead(state, actor)?
+    if before < 0.0 || actor.hero.is_none() && actor.key.side == Side::Monsters && before == 0.0
+        || actor.hero.is_some() && crate::lifecycle::hero_is_dead(state, actor)?
     {
         return Ok(true);
     }
@@ -436,11 +459,11 @@ pub(crate) fn finish_burn_turn(
     }
     let damage = (stacks as f32 * resolver.dot_damage_factor(state, actor)?).round();
     if damage <= 0.0 { return Ok(true); }
-    require_dot_health_callback(state, game, actor)?;
+    require_dot_health_callback(state, game, actor, before > damage)?;
     let mut entered = None;
-    if actor.key.side == Side::Heroes && before == 0.0 {
+    if actor.hero.is_some() && before == 0.0 {
         crate::death_door::survive_dot(state, game, actor)?;
-    } else if actor.key.side == Side::Heroes && damage >= before {
+    } else if actor.hero.is_some() && damage >= before {
         let plan = crate::death_door::plan_entry(state, game, actor)?;
         entered = Some(crate::death_door::commit_entry(state, game, &plan)?);
     } else {
@@ -452,7 +475,7 @@ pub(crate) fn finish_burn_turn(
     for (field, value) in [("damage_type", 19), ("damage_source_data", 0), ("damage_source_type", 0)] {
         state.properties.set(&actor.document, &format!("{}/{field}", actor.actor_path), Value::Uint32(value))?;
     }
-    if actor.key.side == Side::Heroes {
+    if actor.hero.is_some() {
         crate::hp_reaction011::after_damage(state, game, actor, before, true)?;
     }
     if let Some(entered) = entered {
@@ -466,7 +489,7 @@ pub(crate) fn finish_burn_turn(
     };
     if dead {
         if actor.hero.is_none() {
-            crate::monster_life::dispatch_monster_death(state, actor)?;
+            crate::monster_life::dispatch_monster_death(state, game, actor)?;
             crate::loot::start_monster_death(state, game, actor);
         }
         // The native spread sees the current formation, before dead actors
@@ -477,7 +500,7 @@ pub(crate) fn finish_burn_turn(
         // At 76a698 the carrier still exists through the ActorDot part of
         // this phase, even if the preceding Burn callback marked it dead.
         crate::actor_dot::finish_turn(state, game, actor)?;
-        if actor.key.side == Side::Heroes {
+        if actor.hero.is_some() {
             crate::lifecycle::finish_hero_death(state, game, None, actor.key)?;
         } else if !crate::monster_spawn::pending_death_class(state, game, actor)?
             && crate::victory::try_finish(state, game, &[actor.key])?

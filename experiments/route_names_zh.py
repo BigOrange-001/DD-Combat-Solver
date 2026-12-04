@@ -1,6 +1,7 @@
 """Load display-only combat names from the local single-player installation."""
 
 import re
+from pathlib import Path
 from xml.etree import ElementTree
 
 
@@ -169,3 +170,46 @@ def combat_names(game_root):
     labels["itemArt"] = item_art(game_root)
     labels["duelistEffects"] = duelist_effect_names(duelist_terms)
     return labels
+
+
+def active_mod_roots(game, mods):
+    """Return only active, locally installed content layers, low precedence first."""
+    roots = []
+    for name, source in reversed(mods):
+        if not name or Path(name).name != name or name in (".", ".."):
+            continue
+        parent = (game.parent.parent / "workshop/content/262060" if source == "Steam" and name.isascii()
+                  and name.isdecimal() else game / "mods").resolve()
+        root = (parent / name).resolve()
+        if root.parent == parent and root.is_dir():
+            roots.append(root)
+    return tuple(roots)
+
+
+def mod_names(roots):
+    labels = {key: {} for key in PREFIXES}
+    labels["heroArt"] = {}
+    for root in roots:
+        fallback, chinese = {}, {}
+        for path in sorted((root / "localization").glob("*.xml")):
+            if not path.resolve().is_relative_to(root):
+                continue
+            try:
+                doc = ElementTree.parse(path).getroot()
+            except (OSError, ElementTree.ParseError):
+                continue
+            for lang in doc.iterfind("language"):
+                table = chinese if lang.get("id") == "schinese" else fallback if lang.get("id") == "english" else None
+                if table is None:
+                    continue
+                for entry in lang.iterfind("entry"):
+                    key, value = entry.get("id", ""), (entry.text or "").strip()
+                    if key and value:
+                        table[key] = TOOLTIP_MARKUP.sub("", value)
+        for key, value in (fallback | chinese).items():
+            for category, prefix in PREFIXES.items():
+                if key.startswith(prefix):
+                    labels[category][key[len(prefix):]] = value
+                    break
+        labels["heroArt"].update(hero_art(root))
+    return {key: table for key, table in labels.items() if table}

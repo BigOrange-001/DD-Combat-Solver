@@ -28,6 +28,8 @@ pub mod differential;
 pub mod disease_effect;
 pub mod dots;
 pub(crate) mod restoration011;
+mod effect_dispatch;
+mod steam_buff_registry;
 pub mod effects;
 pub mod feed_effects;
 pub mod force_effect;

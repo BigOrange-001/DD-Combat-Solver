@@ -125,6 +125,13 @@ pub(crate) fn add_pressure(
         return Err("无法预测: unresolved Hero already at the stress threshold".into());
     }
     set_stress(state, hero, after)?;
+    if state.steam_qualification.is_some() && state.route_loot.is_some()
+        && hero.key.side == Side::Monsters
+        && [50.0, 75.0, 90.0].into_iter().any(|threshold| before < threshold && after > threshold)
+        && let Some(rng) = state.input_context.auxiliary_rng.as_mut()
+    {
+        rng.uniform();
+    }
     if onset {
         begin_pending_with(state, game, skill, hero)?;
     }
@@ -647,6 +654,7 @@ pub(crate) fn prepare_timeline(
             format_args!("HealStressVirtuedParty -> {target:?}: cached effect roll (5edbb3)"),
         )?;
         pending.push(Pending {
+            resolved_chance: None, individual_roll: false,
             name: "HealStressVirtuedParty".into(),
             performer: target,
             target,

@@ -7,7 +7,7 @@ use crate::{
 };
 use dd_data::combat::{GameData, Skill};
 use dd_rng_exact::trace::Call;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Original Hero vslot158 ->4623b0: HP<0 OR Hero+1294. Zero HP is
@@ -87,11 +87,13 @@ pub(crate) fn finish_hero_death(
             let path = format!("{}/m_Stress", actor.path);
             // The original death callback has no dealing Actor. Reusing
             // the recipient's stress cache is valid only without outgoing modifiers.
-            if resolver.has_buff_stat(state, actor, "stress_dmg_percent")? {
+            if !game.overlay.steam_28385 && resolver.has_buff_stat(state, actor, "stress_dmg_percent")? {
                 return Err("无法预测: outgoing modifier on unattributed Hero death stress".into());
             }
             let raw = policy.death_party_stress_damage as f32;
-            let amount = if let Some(skill) = skill {
+            let amount = if game.overlay.steam_28385 {
+                resolver.received_stress_from(state, actor, raw, 0.0, "hero_death")?
+            } else if let Some(skill) = skill {
                 resolver.deathdoor_stress_amount(state, actor, actor, skill, raw)?
             } else {
                 resolver.contextless_stress_amount(state, actor, actor, raw)?
@@ -131,7 +133,7 @@ pub(crate) fn unattributed_kill(state: &BattleState, target: &Actor) -> Result<b
 }
 
 pub(crate) fn has_fallen_heroes(state: &BattleState) -> Result<bool, String> {
-    for hero in state.actors.iter().filter(|actor| actor.key.side == Side::Heroes) {
+    for hero in state.actors.iter().filter(|actor| actor.hero.is_some()) {
         if hero_is_dead(state, hero)? {
             return Ok(true);
         }
@@ -180,6 +182,7 @@ fn queue_class_death_effects(
                 .parse::<f32>()?;
             // 47ed16/47ed1b passes the living recipient in both Actor slots.
             queue.push(crate::effects::Pending {
+                resolved_chance: None, individual_roll: false,
                 name: effect.name.clone(), performer: target.key, target: target.key,
                 roll, critical: false, critical_multiplier: None,
             });
@@ -195,6 +198,24 @@ pub(crate) fn settle_steam_hero_deaths(
 ) -> Result<Vec<ActorKey>, String> {
     let mut removed = Vec::new();
     loop {
+        let mut controlled = Vec::new();
+        for actor in state.actors.iter().rev().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_some()) {
+            if hero_is_dead(state, actor)? {
+                controlled.push(actor.key);
+            }
+        }
+        for key in controlled {
+            if state.route_loot == Some(true) && state.route_loot_error.is_none()
+                && !state.party.heroes.is_empty()
+                && let Err(reason) = crate::loot_inventory::recover_fallen_equipment(state, key)
+            {
+                state.route_loot_error = Some(reason);
+            }
+            crate::guarding::clear_control_links(state, key)?;
+            detach_hero(state, key)?;
+            clear_fallen_hero_input(state, key);
+            removed.push(key);
+        }
         let mut batch = Vec::new();
         for actor in state.actors.iter().rev().filter(|actor| actor.key.side == Side::Heroes) {
             if hero_is_dead(state, actor)? {
@@ -219,11 +240,7 @@ pub(crate) fn settle_steam_hero_deaths(
             crate::guarding::clear(state, key, Some(key.guid))?;
             crate::captor011::remember_attached_prisoner_death(state, key.guid)?;
             detach_hero(state, key)?;
-            state.live_runtime_buffs.remove(&key);
-            state.input_context.round_trinket_targets.remove(&key.guid);
-            state.input_context.passive_trinket_changes.insert(key.guid, Default::default());
-            state.input_context.retained_skills.remove(&key);
-            state.input_context.fallen_at_deaths_door.remove(&key);
+            clear_fallen_hero_input(state, key);
         }
         removed.extend(batch);
         let party = state.actors.clone();
@@ -233,8 +250,8 @@ pub(crate) fn settle_steam_hero_deaths(
             let roll = state.rng.draw("Battle", "party stress after Hero death", Call::Uniform)?
                 .parse::<f32>()?;
             if roll <= policy.death_party_stress_chance as f32 && !hero_is_dead(state, hero)? {
-                let amount = resolver.contextless_received_stress(
-                    state, hero, policy.death_party_stress_damage as f32, 0.0,
+                let amount = resolver.received_stress_from(
+                    state, hero, policy.death_party_stress_damage as f32, 0.0, "hero_death",
                 )?;
                 crate::resolve::add_pressure(state, game, skill, hero, amount)?;
             }
@@ -282,7 +299,19 @@ pub(crate) fn detach_hero(state: &mut BattleState, fallen: ActorKey) -> Result<(
         slot.raw.get_mut(..8).ok_or("invalid physical Hero initiative record")?.fill(0);
         slot.actor = None;
     }
-    crate::movement::remove_fallen_hero(state, fallen)
+    if fallen.side == Side::Monsters {
+        crate::controlled011::remove_fallen(state, fallen)
+    } else {
+        crate::movement::remove_fallen_hero(state, fallen)
+    }
+}
+
+fn clear_fallen_hero_input(state: &mut BattleState, key: ActorKey) {
+    state.live_runtime_buffs.remove(&key);
+    state.input_context.round_trinket_targets.remove(&key.guid);
+    state.input_context.passive_trinket_changes.insert(key.guid, Default::default());
+    state.input_context.retained_skills.remove(&key);
+    state.input_context.fallen_at_deaths_door.remove(&key);
 }
 
 /// Shared Raid death credit for victory, corpse replacement and DOT deaths.
@@ -368,11 +397,9 @@ pub fn killing_blow(
     if target.side != Side::Monsters || performer.side != Side::Heroes {
         return Err("无法预测: nonordinary killing-blow source/target".into());
     }
-    if state.input_context.steam_boss_rules && victim.definition.mechanics.family == "cauldron_full"
-        && crate::captor011::steam_death_release_captor(state, &victim)
-    {
-        // Breaking the cauldron releases its prisoner and changes its class.
-        // The defeat does not roll the ordinary killing-blow stress relief.
+    if crate::captor011::steam_death_release_captor(state, &victim) {
+        // Breaking an occupied captor releases its prisoner and switches
+        // class before the ordinary killing-blow relief gate.
         return Ok(());
     }
     let doc = game.monster_document(&victim.class)?;
@@ -457,7 +484,7 @@ pub fn killing_blow(
         return Err("无法预测: killing-blow conflicting traits".into());
     }
     let amount = (crate::combat_stats::Resolver::new(game)?
-        .stress_heal_factor(state, &hero, &hero, skill)?
+        .stress_relief_from(state, &hero, &hero, skill, "hero_killing_blow")?
         * number("killing_blow_stress_relief")?)
     .round();
     let path = format!("{}/m_Stress", hero.path);
@@ -754,17 +781,34 @@ fn clear_after_damage_with_credit_policy(
         .filter(|a| a.key.side == Side::Monsters)
         .cloned()
         .collect::<Vec<_>>();
-    let mut rank = 0u32;
-    for actor in &enemies {
-        let size = actor.definition.size;
-        if size == 0
-            || size > 4
-            || rank + size as u32 > 4
-            || actor.formation_mask != ((1u32 << size) - 1) << rank
-        {
+    let contiguous = |omitted: &BTreeSet<ActorKey>| {
+        let mut rank = 0u32;
+        enemies.iter().filter(|actor| !omitted.contains(&actor.key)).all(|actor| {
+            let size = u32::from(actor.definition.size);
+            if size == 0 || size > 4 || rank + size > 4 {
+                return false;
+            }
+            let matches = actor.formation_mask == ((1u32 << size) - 1) << rank;
+            rank += size;
+            matches
+        })
+    };
+    if !contiguous(&BTreeSet::new()) {
+        // Forced movement can compact the living formation before the
+        // cleared corpse leaves the physical list. Its old mask is retained.
+        let mut omitted = BTreeSet::new();
+        if state.steam_qualification.is_some() {
+            for actor in enemies.iter().filter(|actor| actor.is_corpse()
+                && dead.contains(&actor.key) && no_credit.contains(&actor.key))
+            {
+                if !crate::monster_life::pending_death_counts_for_rerank(state, game, actor)? {
+                    omitted.insert(actor.key);
+                }
+            }
+        }
+        if omitted.is_empty() || !contiguous(&omitted) {
             return Err("无法预测: corpse removal outside contiguous native enemy order".into());
         }
-        rank += size as u32;
     }
     let mut replacements = BTreeMap::new();
     for key in dead {
@@ -791,12 +835,18 @@ fn clear_after_damage_with_credit_policy(
             ]
             .iter()
             .any(|name| doc.records_keyed(name).next().is_some() && !(released && *name == "captor_full")
-                && !(state.input_context.steam_boss_rules && *name == "additional_effect"
-                    && crate::monster_life::only_trinket_exclusions(&doc)))
+                && !(state.input_context.steam_boss_rules && match *name {
+                    // These definitions participate in living-turn callbacks.
+                    // The native death scan uses the same death-class check.
+                    "companion" => actor.definition.mechanics.boss.companion.is_some(),
+                    "captor_empty" => actor.definition.mechanics.boss.empty.is_some(),
+                    "additional_effect" => crate::monster_life::only_trinket_exclusions(&doc),
+                    _ => false,
+                }))
                 || (!state.input_context.boss_rules() && actor.definition.mechanics.boss.death_damage.is_some())
             {
                 return Err(
-                    "无法预测: living-monster death/replacement corpse special mechanism".into(),
+                    format!("无法预测: living-monster death/replacement corpse special mechanism ({})", actor.class),
                 );
             }
             // The class may name a potential master even in ordinary fights
@@ -898,9 +948,9 @@ fn clear_after_damage_with_credit_policy(
                                 // with the other non-status modifiers.
                                 (Ok(Value::Uint32(12 | 55)), Ok(Value::Uint32(0))) =>
                                     state.steam_qualification.is_some(),
-                                // Death clears non-status modifiers by stat
-                                // class, even if their target-status rule is false.
-                                (Ok(Value::Uint32(2 | 3)), Ok(Value::Uint32(13))) =>
+                                // The native predicate uses the stat
+                                // category for both HP and target-status rules.
+                                (Ok(Value::Uint32(2 | 3)), Ok(Value::Uint32(4 | 13))) =>
                                     state.steam_qualification.is_some()
                                     && b.at("remove_if_not_active").and_then(Node::value) == Ok(&Value::Bool(false)),
                                 _ => false,
@@ -1119,7 +1169,7 @@ fn clear_after_damage_with_credit_policy(
         .filter(|a| a.key.side == Side::Heroes)
         .cloned()
         .collect::<Vec<_>>();
-    rank = 0;
+    let mut rank = 0;
     for (index, mut actor) in survivors.into_iter().enumerate() {
         if let Some((class, definition, _, _)) = replacements.get(&actor.key) {
             actor.class = class.clone();

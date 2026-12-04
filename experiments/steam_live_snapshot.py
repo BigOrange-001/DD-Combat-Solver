@@ -658,6 +658,19 @@ def capture_campaign_guid_base(memory):
     return memory.unpack("<I", campaign + 0x58)[0] if campaign else None
 
 
+def capture_hero_history(memory, address, guid):
+    selected, = memory.unpack("<Q", address + 0x8E0)
+    affliction, virtue, pending_affliction, pending_virtue = memory.unpack("<4I", address + 0x1250)
+    return {
+        "address": address, "guid": guid, "selected_pointer": selected,
+        "selected_skill": identifier(memory, selected + 8) if selected else None,
+        "affliction": affliction, "virtue": virtue,
+        "pending_affliction": pending_affliction, "pending_virtue": pending_virtue,
+        "afflictions": dict(word_map(memory, address + 0x1260)),
+        "virtues": dict(word_map(memory, address + 0x1270)),
+    }
+
+
 def capture_actor_observation(memory, address, side, index, guid, hero, state):
     buffs, buff_count = read_rows(memory, address + 0x460, BUFF_STRIDE, 256)
     dots, dot_count = read_rows(memory, address + 0x10E0, DOT_STRIDE, 256)
@@ -694,6 +707,14 @@ def capture_actor_observation(memory, address, side, index, guid, hero, state):
         if memory.read(movement + 8, 5) == b"move\0" and memory.read(movement + 0x3AC, 1) == b"\x01":
             actor["movement_address"] = movement
         actor["hero"] = capture_hero_state(memory, address)
+        if side == 1:
+            # H2 records the player party only, even when the opposite party
+            # contains the very same native Hero under a controller.
+            selected, = memory.unpack("<Q", address + 0x8E0)
+            actor["controlled_selection"] = {
+                "pointer": selected,
+                "skill": identifier(memory, selected + 8) if selected else None,
+            }
         if any(item in ("pile_of_ash", "rw_charcoal_effigy", "rw_warm_scarf") for item in actor["hero"]["trinkets"]):
             targets, _ = read_rows(memory, address + 0x8F0, 8, 32)
             actor["round_trinket_targets"] = [pointer for (pointer,) in struct.iter_unpack("<Q", targets)]
@@ -701,6 +722,8 @@ def capture_actor_observation(memory, address, side, index, guid, hero, state):
         counters, _ = read_rows(memory, address + 0x1578, 12, 64)
         actor["sequential_supplies"] = list(struct.iter_unpack("<III", counters))
         actor["maximum_hp_stat"] = capture_maximum_hp(memory, address)
+        if side == 1:
+            actor["history"] = capture_hero_history(memory, address, guid)
     else:
         actor["monster"] = capture_monster_state(memory, address, definition)
     return actor
@@ -753,16 +776,7 @@ def capture_detached_heroes(memory, actors, actor_addresses):
         actor_addresses[address] = [0, guid]
         row["release_death_flag"] = memory.unpack("<B", address + 0x1302)[0]
         row["damage_received_percent_bits"] = memory.unpack("<I", address + 0xBE0)[0]
-        selected, = memory.unpack("<Q", address + 0x8E0)
-        affliction, virtue, pending_affliction, pending_virtue = memory.unpack("<4I", address + 0x1250)
-        row["history"] = {
-            "address": address, "guid": guid, "selected_pointer": selected,
-            "selected_skill": identifier(memory, selected + 8) if selected else None,
-            "affliction": affliction, "virtue": virtue,
-            "pending_affliction": pending_affliction, "pending_virtue": pending_virtue,
-            "afflictions": dict(word_map(memory, address + 0x1260)),
-            "virtues": dict(word_map(memory, address + 0x1270)),
-        }
+        row["history"] = capture_hero_history(memory, address, guid)
         rows.append(row)
     if {row["guid"] for row in rows} != removed or {row["guid"] for row in fallen} != absent_attached:
         raise ValueError("缺少被关押英雄的运行状态。")
@@ -1258,7 +1272,9 @@ def route_search_snapshot_key(sample, *, loot_preview):
         if amount <= 0:
             continue
         kind = row[4:0x44].split(b"\0", 1)[0]
-        if not loot_preview and kind in (b"supply", b"provision", b"gem", b"gold", b"heirloom"):
+        if not loot_preview and kind in (b"gold", b"gem", b"heirloom"):
+            continue
+        if not loot_preview and kind in (b"supply", b"provision"):
             pooled[row[4:]] += amount
         else:
             stacks.append(row)

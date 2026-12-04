@@ -20,29 +20,35 @@ pub(crate) fn equipment_attachment(raw: &Record) -> Result<bool, String> {
 pub(crate) fn attach(
     state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,
 )->Result<Applied,String>{
-    let r=game.effect_source(&p.name)?;
-    let allowed=["name","target","curio_result_type","chance","dotHpHeal","duration","on_hit","on_miss","queue"];
-    let monster = state.input_context.stop_at_settlement
-        && actor.key.side == Side::Monsters && target.key.side == Side::Monsters;
+    attach_record(state,game,skill,p,actor,target,game.effect_source(&p.name)?)
+}
+
+pub(crate) fn attach_record(
+    state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,r:&Record,
+)->Result<Applied,String>{
+    let allowed=["name","target","curio_result_type","chance","dotHpHeal","duration","on_hit","on_miss","queue",
+        "crit_doesnt_apply_to_roll","can_apply_on_death","apply_once"];
+    let monster = state.input_context.boss_rules()
+        && actor.key.side == Side::Monsters && target.key.side == Side::Monsters
+        && actor.hero.is_none() && target.hero.is_none();
     let steam = state.steam_qualification.is_some();
-    let steam_hero = steam && state.route_loot.is_some() && target.key.side == Side::Heroes;
+    let steam_hero = steam && state.route_loot.is_some() && target.hero.is_some();
     let equipment = steam_hero && equipment_attachment(r)?;
     let dead = if steam_hero { crate::lifecycle::hero_is_dead(state, target)? } else { state.hp(target.key)? <= 0.0 };
-    if (!monster && (actor.key.side!=Side::Heroes || target.key.side!=Side::Heroes))
-        || dead
-        || !equipment && (dd_data::combat::text(r,"target")? != "target"
-            || (dd_data::combat::text(r,"curio_result_type").ok() != Some("positive")
-                && !(monster && r.param("curio_result_type").is_none()))
-            || r.params.iter().any(|v|!allowed.contains(&v.name.as_str()))) {
+    if dead || (!steam && !monster && (actor.key.side!=Side::Heroes || target.key.side!=Side::Heroes))
+        || !equipment && (r.params.iter().any(|v|!allowed.contains(&v.name.as_str()))
+            || !steam && (dd_data::combat::text(r,"target")? != "target"
+                || (dd_data::combat::text(r,"curio_result_type").ok() != Some("positive")
+                    && !(monster && r.param("curio_result_type").is_none())))) {
         return Err("无法预测: nonordinary restoration effect attachment".into());
     }
     let resolver = Resolver::new(game)?;
     let number=|key|crate::native_number::darkest(dd_data::combat::text(r,key)?);
     let mut threshold=number("chance")?;
     if steam {
-        threshold += resolver.effect_modifier(state, actor, target, skill, "effect_chance", &p.name)?;
+        threshold = p.chance_in_context(&resolver, state, actor, target, Some(skill), r)?;
     }
-    let roll=p.roll+if p.critical{game.rules.effect_crit_roll_mod as f32}else{0.0};
+    let roll = crate::effects::adjusted_roll(game, r, p)?;
     if !threshold.is_finite() || !roll.is_finite(){return Err("无法预测: restoration chance/roll not finite".into())}
     // d867e1 accepts equality; restoration has no resistance term.
     let accepted=threshold>=roll;
@@ -98,7 +104,7 @@ pub(crate) fn tick(state:&mut BattleState,game:&GameData,actor:&Actor,amount:f32
             state, game, actor.key, "crit_heal_stress_heal", roll,
         )?;
     }
-    if outcome.recovery_unavailable {
+    if actor.hero.is_some() && outcome.recovery_unavailable {
         crate::death_door::recover(state, game, actor)?;
     }
     Ok(())

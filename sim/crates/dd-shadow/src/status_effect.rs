@@ -15,7 +15,13 @@ pub fn apply(
     actor: &Actor,
     target: &Actor,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
+    apply_record(state, game, skill, p, actor, target, game.effect_source(&p.name)?)
+}
+
+pub(crate) fn apply_record(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    actor: &Actor, target: &Actor, raw: &Record,
+) -> Result<Applied, String> {
     let allowed = [
         "name",
         "target",
@@ -28,34 +34,40 @@ pub fn apply(
         "on_miss",
         "queue",
         "dotPoison",
+        "dot_irresistible",
         "dotShuffle",
         "can_apply_on_death",
         "apply_once",
         "buff_duration_type",
+        "crit_doesnt_apply_to_roll",
     ];
     let poisoning = raw.param("dotPoison").is_some();
     let shuffling = raw.param("dotShuffle").is_some();
+    let steam_self_mark = state.steam_qualification.is_some() && actor.key.side == Side::Heroes
+        && actor.key == target.key && raw.param("tag").is_some()
+        && dd_data::combat::text(raw, "target")? == "performer"
+        && crate::effects::flag(raw, "queue")?;
     // The combat-stat handler validates every inline stat before invoking the
     // tag suboperation with the same cached roll.
-    let compound_tag = (state.input_context.stop_at_settlement
+    let compound_tag = (steam_self_mark || state.input_context.stop_at_settlement
         || crate::stat_effect::steam_monster_ally_buff(state, actor, target))
         && raw.param("combat_stat_buff").is_some() && raw.param("tag").is_some();
     let ordinary_hero_attack = actor.key.side == Side::Heroes && target.key.side == Side::Monsters
         && (raw.param("tag").is_some() || raw.param("stun").is_some() || poisoning);
     // Native d8753f..d876d8 has no party-side branch. Keep the existing
     // ordinary status shapes; add only a friendly Hero's noncritical tag.
-    let friendly_hero_mark = actor.key.side == Side::Heroes && target.key.side == Side::Heroes
+    let friendly_hero_mark = actor.hero.is_some() && actor.key.side == target.key.side
         && skill.target.friendly && raw.param("tag").is_some();
     let friendly_monster_mark = compound_tag && actor.key.side == Side::Monsters
         && target.key.side == Side::Monsters;
     let bulwark_self_mark = actor.class == "crusader"
-        && actor.key.side == Side::Heroes && actor.key == target.key
+        && actor.hero.is_some() && actor.key == target.key
         && skill.id == "bulwark_of_faith" && p.name == "Crusader Bulwark Mark"
         && dd_data::combat::text(raw, "target")? == "performer"
         && crate::effects::flag(raw, "queue")?;
     // Intimidate queues a separate mark on the performer after a hit.
     // The native tag check and Buff constructor operate on that resolved actor.
-    let intimidate_self_mark = actor.key.side == Side::Heroes
+    let intimidate_self_mark = actor.hero.is_some()
         && actor.key == target.key && actor.class == "leper" && skill.id == "intimidate"
         && p.name == "Leper Intimidate Mark" && !skill.target.friendly
         && !skill.target.multi && !skill.target.random && raw.param("tag").is_some()
@@ -69,11 +81,14 @@ pub fn apply(
         && !skill.target.friendly && (!skill.target.multi || state.input_context.stop_at_settlement)
         && !skill.target.random
         && raw.param("target").is_some_and(|v| v.values.len() == 1 && v.values[0].text == "target");
-    if (!ordinary_hero_attack && !friendly_hero_mark && !friendly_monster_mark && !intimidate_self_mark && !bulwark_self_mark
+    let steam_target = state.steam_qualification.is_some();
+    if !steam_target && ((!ordinary_hero_attack && !friendly_hero_mark && !friendly_monster_mark && !intimidate_self_mark && !bulwark_self_mark
+        && !steam_self_mark
         && (actor.key.side != Side::Monsters || target.key.side != Side::Heroes))
         || (p.critical && !poisoning && raw.param("stun").is_none()
             && !hostile_single_mark && !intimidate_self_mark)
-        || raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")?
+        || !steam_self_mark && raw.param("apply_once").is_some()
+            && crate::effects::flag(raw, "apply_once")?)
         || raw
             .params
             .iter()
@@ -95,15 +110,16 @@ pub fn apply(
     let number = |key: &str| crate::native_number::darkest(dd_data::combat::text(raw, key)?);
     let resolver = Resolver::new(game)?;
     if shuffling {
-        if !(state.input_context.stop_at_settlement || state.steam_qualification.is_some())
-            || actor.hero.is_some() || target.hero.is_none()
-        {
+        let steam = state.steam_qualification.is_some();
+        if !steam && (!state.input_context.stop_at_settlement || actor.hero.is_some() || target.hero.is_none()) {
             return Err("无法预测: alternate shuffle DOT".into());
         }
-        let threshold = (number("chance")?
-            + resolver.effect_modifier(state, actor, target, skill, "move_chance", "")?)
-            - resolver.effect_resistance(state, actor, target, skill, "move")?;
-        let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+        let resistance = if steam && raw.param("dot_irresistible").is_some() && crate::effects::flag(raw, "dot_irresistible")? {
+            0.0
+        } else { resolver.effect_resistance(state, actor, target, skill, "move")? };
+        let threshold = (resolver.effect_modifier(state, actor, target, skill, "move_chance", "")?
+            + p.base_chance(raw)?) - resistance;
+        let roll = crate::effects::adjusted_roll(game, raw, p)?;
         let accepted = threshold >= roll;
         let buff = if accepted {
             // Steam 4c5ddc/4ca310 use the shuffle-specific duration cache,
@@ -140,25 +156,25 @@ pub fn apply(
     if raw.param("stun").is_some() {
         return apply_stun(state, game, Some(skill), p, actor, target, raw);
     }
-    let threshold = number("chance")?;
+    let threshold = p.base_chance(raw)?;
     // Linux d8753f..d876d8 uses the same actor operation for either side:
     // chance > cached roll, GetCanBeTagged (d56f10: tag_blocked<=0), then
     // stat kind1/value1 with Effect+1cc duration through d8b280. There is
     // no Hero/Monster side branch or resistance/random draw in this path.
     // Native4ac453 marking is strict >.
-    let roll = p.roll
-        + if p.critical {
-            game.rules.effect_crit_roll_mod as f32
-        } else {
-            0.0
-        };
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
     let accepted = threshold > roll
         && resolver.effect_modifier(state, target, actor, skill, "tag_blocked", "")? <= 0.0;
     let mut buff = None;
     if accepted {
-        resolver.require_unmodified_buff_duration(state, target)?;
-        resolver.require_unmodified_buff_duration(state, actor)?;
-        let duration = number("duration")?;
+        let duration = if state.steam_qualification.is_some() {
+            let bonus = resolver.attachment_duration_modifier(state, actor, target, Some(skill), 0)?;
+            (number("duration")? * (1.0 + bonus)).round()
+        } else {
+            resolver.require_unmodified_buff_duration(state, target)?;
+            resolver.require_unmodified_buff_duration(state, actor)?;
+            number("duration")?
+        };
         if number("tag")? != 1.0
             || duration < 1.0
             || duration.fract() != 0.0
@@ -224,10 +240,10 @@ pub(crate) fn apply_stun(
         None => resolver.effect_resistance_without_skill(state, actor, target, "stun")?,
     };
     if steam {
-        chance += modifier("effect_chance", &p.name)?;
+        chance = p.chance_in_context(&resolver, state, actor, target, skill, raw)?;
     }
     let threshold = (chance + modifier("stun_chance", "")?) - resistance;
-    let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
     let accepted = threshold >= roll;
     if accepted {
         crate::turns::apply_ordinary_stun(state, game, target)?;
@@ -248,16 +264,20 @@ pub(crate) fn apply_poison(
         Some(skill) => resolver.effect_modifier(state, owner, other, skill, stat, sub),
         None => resolver.stat_without_skill(state, owner, Some(other), stat, sub),
     };
-    let resistance = match skill {
-        Some(skill) => resolver.effect_resistance(state, actor, target, skill, "poison")?,
-        None => resolver.effect_resistance_without_skill(state, actor, target, "poison")?,
+    let resistance = if steam && raw.param("dot_irresistible").is_some() && crate::effects::flag(raw, "dot_irresistible")? {
+        0.0
+    } else {
+        match skill {
+            Some(skill) => resolver.effect_resistance(state, actor, target, skill, "poison")?,
+            None => resolver.effect_resistance_without_skill(state, actor, target, "poison")?,
+        }
     };
     let mut chance = number("chance")?;
     if steam {
-        chance += modifier(actor, target, "effect_chance", &p.name)?;
+        chance = p.chance_in_context(&resolver, state, actor, target, skill, raw)?;
     }
     let threshold = (modifier(actor, target, "poison_chance", "")? + chance) - resistance;
-    let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
     let accepted = threshold >= roll;
     let mut buff = None;
     if accepted {
