@@ -84,10 +84,14 @@ fn known(r: &Record, keys: &[&str]) -> Result<()> {
 }
 fn effects(g: &GameData, r: &Record, k: &str) -> Result<Vec<Effect>> {
     r.param(k)
-        .map(|p| p.values.iter().map(|v| g.effect(&v.text)).collect())
+        .map(|p| p.values.iter().map(|v| g.hero_event_effect(&v.text)).collect())
         .unwrap_or(Ok(vec![]))
 }
 pub fn parse(g: &GameData, d: &Document) -> Result<HeroRules> {
+    parse_with_notes(g, d, &mut Vec::new())
+}
+
+pub(crate) fn parse_with_notes(g: &GameData, d: &Document, assumptions: &mut Vec<String>) -> Result<HeroRules> {
     let mut h = HeroRules::default();
     for r in d.records_keyed("tag") {
         known(r, &["id"])?;
@@ -196,10 +200,20 @@ pub fn parse(g: &GameData, d: &Document) -> Result<HeroRules> {
     }
     for r in d.records_keyed("death_reaction") {
         known(r, &["target_allies", "target_enemies", "effects"])?;
+        let mut reactions = Vec::new();
+        for name in r.param("effects").into_iter().flat_map(|param| &param.values) {
+            if g.overlay.steam_28385 && g.overlay.estimate_unmodeled
+                && g.effect_source(&name.text).err() == Some(format!("missing effect {}", name.text))
+            {
+                assumptions.push(format!("职业死亡反应引用未定义效果 {}，按已载入效果推演", name.text));
+                continue;
+            }
+            reactions.push(g.hero_event_effect(&name.text)?);
+        }
         h.death.push(DeathReaction {
             allies: flag(r, "target_allies", false)?,
             enemies: flag(r, "target_enemies", false)?,
-            effects: effects(g, r, "effects")?,
+            effects: reactions,
         });
     }
     if let Some(r) = d.records_keyed("overstressed_modifier").next() {
@@ -238,12 +252,18 @@ pub fn parse(g: &GameData, d: &Document) -> Result<HeroRules> {
             .map(|(id, _)| crate::library::unique_json(&g.traits, id, "class trait").cloned())
             .collect::<Result<Vec<_>>>()?;
         let rules = g.overlay.json("shared/rules.json")?;
-        h.override_defs = crate::mechanics::CombatGlobals::load_explicit(
+        let definitions = crate::mechanics::CombatGlobals::load_explicit(
             &rules,
             &g.buffs,
             &serde_json::json!({"traits":defs}),
-        )?
-        .traits;
+        );
+        match definitions {
+            Ok(resolved) => h.override_defs = resolved.traits,
+            Err(reason) if g.overlay.steam_28385 && g.overlay.estimate_unmodeled => {
+                assumptions.push(format!("自定义压力爆发定义待确认（{reason}）"));
+            }
+            Err(reason) => return Err(reason),
+        }
     }
     Ok(h)
 }

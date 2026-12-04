@@ -290,7 +290,7 @@ pub struct Target {
 }
 impl Target {
     pub fn parse(s: &str) -> Result<Self> {
-        if s.is_empty() {
+        if matches!(s, "" | "@") {
             return Ok(Self {
                 ranks: vec![],
                 friendly: true,
@@ -430,7 +430,7 @@ impl Condition {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status(s)
-                if ["tagged", "poisoned", "stunned", "bleeding", "burning"]
+                if ["tagged", "poisoned", "stunned", "bleeding", "burning", "dazed"]
                     .contains(&s.as_str()) =>
             {
                 Ok(())
@@ -644,6 +644,16 @@ pub fn steam_effect_gate(field: &str) -> bool {
         // native parser discards them and still executes the payload.
         | "requires_not_tagged_target" | "requires_poisoned_target"
         | "individual_target_actor_rolls" | "description_tooltip_id" | "suppress_resist_popup" | "suppress_zero_heal_popup")
+}
+
+pub fn steam_adjacent_target(scope: &str) -> bool {
+    matches!(scope, "performer_adjacents" | "performer_adjacent_front" | "performer_adjacent_behind"
+        | "target_adjacents" | "target_adjacent_front" | "target_adjacent_behind")
+}
+
+pub fn steam_random_effect_target(scope: &str) -> bool {
+    matches!(scope, "target_enemy_random" | "target_hero_random"
+        | "performer_adjacent_random" | "target_adjacent_random")
 }
 
 pub fn steam_recovery_operation(raw: &Record) -> bool {
@@ -1003,8 +1013,10 @@ impl GameData {
         observed: bool,
     ) -> Result<Blueprint> {
         safe_id(id)?;
-        if equipped.is_empty() || equipped.len() > 7 {
-            return Err("equip 1..7 skills within the class limit".into());
+        // The Steam capture recognizes up to 32 physical skill slots.
+        let capacity = if observed { 32 } else { 7 };
+        if equipped.is_empty() || equipped.len() > capacity {
+            return Err(format!("equip 1..{capacity} skills within the class limit"));
         }
         let d = self.hero_document(id)?.clone();
         let mut assumptions = if self.overlay.estimate_unmodeled {
@@ -1019,7 +1031,7 @@ impl GameData {
             .map(|r| integer(r, "number_of_selected_combat_skills_max"))
             .transpose()?
             .unwrap_or(4);
-        if equipped.len() > maximum as usize && !observed {
+        if equipped.len() > maximum as usize && !observed && !self.overlay.steam_28385 {
             return Err("too many equipped skills for class".into());
         }
         let w = named(&d, "weapon", &format!("{id}_weapon_{weapon}"))?;
@@ -1043,20 +1055,43 @@ impl GameData {
             move_resist: number(r, "move")?,
         };
         let mut skills = vec![];
+        let mut counted = 0;
         for (name, level) in equipped {
             if skills.iter().any(|s: &Skill| s.id == *name) {
                 return Err("duplicate equipped skill".into());
             }
-            let r = d
+            let mut rows = d
                 .records
                 .iter()
-                .find(|r| {
+                .filter(|r| {
                     r.key == "combat_skill"
                         && text(r, "id").ok() == Some(*name)
                         && integer(r, "level").ok() == Some(*level)
-                })
+                });
+            let r = rows.next()
                 .ok_or_else(|| format!("missing skill {name} level {level}"))?;
-            skills.push(self.skill(r, Some(&stats))?);
+            if self.overlay.steam_28385 && !observed && flag(r, "counts_towards_skill_limit", true)? {
+                counted += 1;
+                if counted > maximum as usize {
+                    return Err("too many equipped skills for class".into());
+                }
+            }
+            if self.overlay.steam_28385 && let Some(first_tail) = rows.next() {
+                let mut combined = r.clone();
+                // An additional line can carry more effects for the same
+                // skill and level. It must agree with the primary attributes.
+                let effect_param = |p: &darkest::Param| p.name == "effect" || p.name.ends_with("_effects");
+                for continuation in std::iter::once(first_tail).chain(rows) {
+                    if continuation.params.iter().all(|p| effect_param(p) || r.param(&p.name) == Some(p)) {
+                        combined.params.extend(continuation.params.iter().filter(|p| effect_param(p)).cloned());
+                    } else {
+                        assumptions.push(format!("{name} 的同等级技能定义有冲突，沿用首条定义"));
+                    }
+                }
+                skills.push(self.skill(&combined, Some(&stats))?);
+            } else {
+                skills.push(self.skill(r, Some(&stats))?);
+            }
         }
         let m = one(&d, "combat_move_skill")?;
         let movement = if m.param("move").is_none() && self.overlay.estimate_unmodeled {
@@ -1064,7 +1099,7 @@ impl GameData {
         } else { pair(m, "move")? };
         let mut mechanics = self.hero_mechanics(&d, id)?;
         mechanics.assumptions.append(&mut assumptions);
-        mechanics.hero = crate::hero010::parse(self, &d)?;
+        mechanics.hero = crate::hero010::parse_with_notes(self, &d, &mut mechanics.assumptions)?;
         for t in &mechanics.hero.override_defs {
             for name in t
                 .turn_acts
@@ -1189,9 +1224,9 @@ impl GameData {
         }
         let mut families = std::collections::BTreeSet::new();
         for path in self.overlay.combat_files("monsters/", ".info.darkest") {
-            let p = path.split('/').collect::<Vec<_>>();
-            if p.len() == 4 && p[2] == id && p[3] == format!("{id}.info.darkest") {
-                families.insert(p[1].to_string());
+            let (family, class) = crate::library::unit_path(&path, false)?;
+            if class == id {
+                families.insert(family.to_owned());
             }
         }
         if families.len() != 1 {
@@ -1584,6 +1619,15 @@ impl GameData {
             })
         };
         for p in &r.params {
+            if self.overlay.steam_28385 && hero.is_some()
+                && matches!(p.name.as_str(), "ai_valid" | "counts_towards_skill_limit" | "skill_visible" | "force_selection")
+            {
+                // The live equipment list already includes forced selections.
+                // Visibility affects character/upgrade menus; the skill remains
+                // visible to the combat UI. Controlled AI checks ai_valid.
+                flag(r, &p.name, false)?;
+                continue;
+            }
             if !allowed.contains(&p.name.as_str()) && !mode_field(&p.name) {
                 if !self.overlay.estimate_unmodeled {
                     return Err(format!("{id}: unsupported skill parameter .{}", p.name));
@@ -1596,18 +1640,25 @@ impl GameData {
         // already define their operation. Explicit unknown types are rejected.
         if r.param("type").is_some() {
             let skill_type = text(r, "type")?;
-            if !["melee", "ranged", "heal", "", "0", "teleport"].contains(&skill_type) {
+            if !["melee", "ranged", "heal", "", "0", "teleport"].contains(&skill_type)
+                && !(r.key == "combat_move_skill" && skill_type == "move")
+            {
                 return Err(format!("{id}: unsupported skill type {skill_type}"));
             }
         }
         let effects = self.skill_effects(&id, r.params_named("effect"), &mut assumptions)?;
-        let mode_effects = r.params.iter().filter(|p| mode_field(&p.name))
-            .map(|p| {
-                let key = p.name.trim_end_matches("_effects").to_owned();
-                Ok((key, self.skill_effects(&id, std::iter::once(p), &mut assumptions)?))
-            }).collect::<Result<BTreeMap<_, _>>>()?;
+        let mut mode_effects: BTreeMap<String, Vec<Effect>> = BTreeMap::new();
+        for p in r.params.iter().filter(|p| mode_field(&p.name)) {
+            let key = p.name.trim_end_matches("_effects").to_owned();
+            let effects = self.skill_effects(&id, std::iter::once(p), &mut assumptions)?;
+            if self.overlay.steam_28385 {
+                mode_effects.entry(key).or_default().extend(effects);
+            } else {
+                mode_effects.insert(key, effects);
+            }
+        }
         let implicit_self = if r.param("target").is_none() {
-            hero.is_none()
+            r.key == "combat_move_skill" || hero.is_none()
                 && !effects.is_empty()
                 && effects.iter().all(|e| e.target == EffectTarget::Performer)
                 && pair(r, "dmg").ok() == Some([0, 0])
@@ -1676,7 +1727,7 @@ impl GameData {
             1.
         } else {
             r.param("atk").map(|_| number(r, "atk")).transpose()?
-                .or_else(|| (r.key == "combat_move_skill" && target.friendly).then_some(0.0))
+                .or_else(|| target.friendly.then_some(0.0))
                 .ok_or_else(|| format!("{id}: missing attack rating"))? + hero.map_or(0., |h| h.accuracy)
         };
         let crit = if heal.is_some() || !flag(r, "is_crit_valid", true)? {
@@ -1822,7 +1873,10 @@ impl GameData {
 
     /// Exact selected source record, including fields omitted by legacy views.
     pub fn actor_dot(&self, id: &str) -> Result<std::sync::Arc<crate::special::ActorDot>> {
-        self.overlay.cached(&format!("combat:actor_dot:{id}"), &[], || boss_effects::actor_dot(self, id))
+        let result = self.overlay.cached(&format!("combat:actor_dot:{id}"), &[], || {
+            Ok(boss_effects::actor_dot(self, id).map(std::sync::Arc::new))
+        })?;
+        (*result).clone()
     }
 
     pub fn stock_effect_choice(&self, name: &str) -> Option<&str> {
@@ -1928,6 +1982,16 @@ impl GameData {
         blueprint.mechanics.extra_effects = effects;
         Ok(())
     }
+    pub(crate) fn hero_event_effect(&self, name: &str) -> Result<Effect> {
+        self.effect(name).or_else(|error| {
+            if self.overlay.steam_28385 && self.overlay.estimate_unmodeled {
+                self.live_effect_record(name).map_err(|_| error)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
     /// A live native action can still resolve a readable operation after the
     /// typed simulator rejects a compound. Keep the original ID and dispatch
     /// flags so the native-record interpreter sees the same queue entry.
@@ -1940,6 +2004,11 @@ impl GameData {
             "performer_group_other" => EffectTarget::PartyOther,
             "target_group" => EffectTarget::TargetParty,
             "target_enemy_group" => EffectTarget::TargetEnemies,
+            "target_enemy_random" if self.overlay.steam_28385 => EffectTarget::EnemyRandom,
+            // The Steam dispatcher reads the original target scope before
+            // it associates the effect with any particular recipient.
+            scope if self.overlay.steam_28385
+                && (steam_adjacent_target(scope) || steam_random_effect_target(scope)) => EffectTarget::Target,
             _ => return Err("special target requires its native callback".into()),
         };
         Ok(Effect {
@@ -2033,6 +2102,29 @@ impl GameData {
                 return Ok(e);
             }
             let r = &normalized;
+            if self.overlay.steam_28385 && let Ok(scope) = text(r, "target")
+                && (steam_adjacent_target(scope)
+                    || steam_random_effect_target(scope) && scope != "target_enemy_random")
+            {
+                if r.param("keyStatus").is_some() || r.param("monsterType").is_some() {
+                    return Err("unsupported expanded effect target with a legacy condition".into());
+                }
+                return self.live_effect_record(name);
+            }
+            if self.overlay.steam_28385
+                && (r.param("health_damage").is_some() || r.param("health_damage_percent").is_some())
+            {
+                for field in ["health_damage", "health_damage_percent"] {
+                    if r.param(field).is_some() {
+                        number(r, field)?;
+                    }
+                }
+                return self.live_effect_record(name);
+            }
+            if self.overlay.steam_28385 && r.param("gain_loot").is_some() {
+                text(r, "gain_loot")?;
+                return self.live_effect_record(name);
+            }
             if self.overlay.steam_28385 && let Some(parts) = steam_status_operations(r)?
                 && !parts.is_empty() {
                 let children = parts.iter().map(|part| self.effect_from_record(part, name))

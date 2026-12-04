@@ -864,6 +864,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
         }
     }
     let mut dead = vec![];
+    let mut counter_killing_relief = std::collections::BTreeSet::new();
     crate::dots::begin_wildfire_queue(state);
     for counter in &ripostes {
         let Some(r) = &counter.target else {
@@ -956,7 +957,11 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                     effects.extend(crate::monster_life::begin_damage_death(state, game, actor.key, &target)?);
                     crate::dots::request_monster_death_wildfire(state, game, &resolver, &target, 0)?;
                 }
-                crate::lifecycle::killing_blow(state, game, rp, actor.key, target.key)?;
+                if state.steam_qualification.is_some() {
+                    counter_killing_relief.insert((actor.key, target.key));
+                } else {
+                    crate::lifecycle::killing_blow(state, game, rp, actor.key, target.key)?;
+                }
                 dead.push(target.key);
             }
             crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
@@ -1122,6 +1127,15 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     let mut counter_effects_seen = std::collections::BTreeSet::new();
     for counter in &ripostes {
         if let Some(r) = &counter.target {
+            // Settle critical stress from the incoming attack before
+            // the counterattack awards killing-blow relief.
+            if counter_killing_relief.remove(&(counter.performer, r.target)) {
+                let actor = state.actors.iter().find(|actor| actor.key == counter.performer)
+                    .ok_or("Riposte relief actor absent")?;
+                let skill = crate::riposte::class_skill(actor)
+                    .ok_or("Riposte relief skill absent")?.clone();
+                crate::lifecycle::killing_blow(state, game, &skill, counter.performer, r.target)?;
+            }
             if controlled_hero {
                 let (entry, pending) = crate::riposte::effects_against_hero(
                     state, game, counter, &mut effects, &mut healing, &mut counter_effects_seen,
@@ -1138,9 +1152,14 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 .ok_or("Riposte Buff owner absent")?;
             let skill = crate::riposte::class_skill(actor).ok_or("Riposte Buff effect skill absent")?.clone();
             let roll = crate::action::EffectRoll::attack(r.target, &r.result);
-            let attached = crate::riposte::attached_effects(state, game, actor, &skill, &roll)?;
+            let mut immediate = crate::riposte::attached_effects(state, game, actor, &skill, &roll)?;
+            if state.steam_qualification.is_some() {
+                immediate.extend(crate::effects::plan_vector(
+                    state, game, &skill, counter.performer, std::slice::from_ref(&roll),
+                )?);
+            }
             let mut queued_counter = Vec::new();
-            for pending in attached {
+            for pending in immediate {
                 let raw = game.effect_source(&pending.name)?;
                 if crate::effects::flag(raw, "queue")? {
                     queued_counter.push(crate::riposte::HeroCounterEffect::Skill(pending));

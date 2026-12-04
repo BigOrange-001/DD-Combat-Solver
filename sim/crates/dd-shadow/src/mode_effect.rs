@@ -79,6 +79,7 @@ pub(crate) enum ModeSkillEvent {
 pub(crate) struct ForcedModeSkill {
     performer: ActorKey,
     skill: Skill,
+    victory_move: bool,
 }
 
 impl ForcedModeSkill {
@@ -117,7 +118,9 @@ impl ForcedModeSkill {
             .any(|row| dd_data::combat::text(row, "id") == Ok(id));
         if !skill.target.friendly || skill.target.multi || skill.target.random
             || !skill.target.ranks.is_empty() || !skill.tactical.self_target_valid
-            || skill.move_back != 0 || skill.move_forward != 0 || skill.heal.is_some()
+            || (!move_definition && (skill.move_back != 0 || skill.move_forward != 0))
+            || (move_definition && skill.move_back != skill.move_forward)
+            || skill.heal.is_some()
             || (!move_definition
                 && !bound.original_zero_heal_range(state, game, actor, id)?)
         {
@@ -134,14 +137,26 @@ impl ForcedModeSkill {
         state.input_context.retained_skills.insert(actor.key, id.to_string());
         crate::skill_buffs::refresh_for_actor(state, game, &skill, actor)?;
         crate::skill_buffs::refresh_execution_for(state, game, &skill, actor)?;
-        // The out-of-turn dispatcher uses the sole target directly, bypassing
-        // UI use gates and retargeting; 5bf866 still draws the zero heal range.
+        let victory_move = move_definition && matches!(event, ModeSkillEvent::BattleVictory);
+        if !victory_move {
+            Self::roll_healing(state)?;
+        }
+        Ok(Some(Self { performer: actor.key, skill, victory_move }))
+    }
+
+    pub(crate) fn is_victory_move(&self) -> bool {
+        self.victory_move
+    }
+
+    pub(crate) fn roll_healing(state: &mut BattleState) -> Result<(), String> {
+        // The forced dispatcher uses the sole target directly but still
+        // constructs the zero heal range before its effects.
         state.rng.draw("Battle", "forced mode skill heal range (5bf866)", Call::IntRange(0, 0))?;
-        Ok(Some(Self { performer: actor.key, skill }))
+        Ok(())
     }
 
     pub(crate) fn settle(self, state: &mut BattleState, game: &GameData) -> Result<Vec<Applied>, String> {
-        let Self { performer, skill } = self;
+        let Self { performer, skill, .. } = self;
         let roll = state.rng.draw("Battle", "forced mode skill effect roll (5c0cb5)", Call::Uniform)?
             .parse::<f32>().map_err(|error| error.to_string())?;
         let result = crate::action::EffectRoll {
@@ -291,6 +306,7 @@ pub fn apply(
     let unavailable = !(steam && hero) && state.hp(target.key)? <= 0.0;
     let allowed = [
         "name", "target", "set_mode", "chance", "on_hit", "on_miss", "queue", "apply_once",
+        "has_description",
     ];
     if performer.key != target.key
         || (target.key.side != Side::Monsters && !hero)

@@ -327,6 +327,59 @@ pub(crate) fn sort_after_summon(state: &mut BattleState) -> Result<(), String> {
     sort_remaining_initiative(state, true)
 }
 
+pub(crate) fn append_steam_rolled_turn(
+    state: &mut BattleState, game: &GameData, key: crate::battle_state::ActorKey,
+    base_speed: bool, roll: u32,
+) -> Result<(), String> {
+    let actor = state.actors.iter().find(|actor| actor.key == key)
+        .ok_or("rolled initiative actor absent")?;
+    let resolver = Resolver::new(game)?;
+    let speed = if base_speed {
+        // A summon enters the initiative queue before receiving the
+        // raid's persistent light and modifier buffs.
+        resolver.base_initiative_speed(actor)?
+    } else {
+        resolver.initiative_speed(state, actor)?
+    };
+    let mut priority = roll as f32 + speed * f32::from_bits(0x3f8020c5);
+    let cursor = state.context.cursor as usize;
+    let ceiling = f32::from_bits(state.queue.get(cursor)
+        .ok_or("missing current initiative for new turn")?.priority_bits);
+    // Fold an extra turn above the current one back below it.
+    if priority > ceiling {
+        let mut maximum = 0.0_f32;
+        for slot in &state.queue {
+            let Some(queued) = slot.actor else { continue };
+            let queued = state.actors.iter().find(|actor| actor.key == queued)
+                .ok_or("missing queued actor for rolled initiative")?;
+            maximum = maximum.max(resolver.initiative_speed(state, queued)? + game.rules.initiative_base as f32);
+        }
+        priority = ceiling - (1.0 - (priority / maximum).min(0.99).abs());
+    }
+    let priority_bits = priority.to_bits();
+    let mut raw = vec![0; 24];
+    raw[8..12].copy_from_slice(&priority_bits.to_le_bytes());
+    state.queue.push(QueueSlot {
+        actor: Some(key), priority_bits, is_bonus: 0, skill_override: 0, raw,
+    });
+    Ok(())
+}
+
+pub(crate) fn add_effect_turns(
+    state: &mut BattleState, game: &GameData, target: &crate::battle_state::Actor, count: u32,
+) -> Result<(), String> {
+    let bound = u32::try_from(game.rules.initiative_base).map_err(|_| "invalid initiative base")?;
+    if count as usize > 32usize.saturating_sub(state.queue.len()) {
+        return Err("无法预测: effect initiative exceeds the supported queue size".into());
+    }
+    for _ in 0..count {
+        let roll = state.rng.draw("Battle", "effect-granted ordinary initiative", Call::IntN(bound))?
+            .parse::<u32>().map_err(|error| error.to_string())?;
+        append_steam_rolled_turn(state, game, target.key, false, roll)?;
+    }
+    sort_remaining_initiative(state, true)
+}
+
 fn previous_skill_performer(state: &BattleState) -> Result<Option<u32>, String> {
     let uses = state.input_context.hero_skill_uses.as_deref()
         .ok_or("无法预测: repeated Monster initiative history absent")?;
@@ -763,13 +816,13 @@ fn install_round_queue(next: &mut BattleState, round: u32, queue: Vec<QueueSlot>
 }
 
 
-pub(crate) fn remove_monster_turns(
+pub(crate) fn remove_turns(
     state: &mut BattleState,
     actor: crate::battle_state::ActorKey,
     count: u32,
 ) -> Result<(), String> {
-    if actor.side != Side::Monsters || count == 0 {
-        return Err("invalid Monster initiative reduction".into());
+    if count == 0 {
+        return Err("invalid initiative reduction".into());
     }
     let cursor = state.context.cursor as usize;
     let mut removed = 0;
@@ -789,7 +842,7 @@ pub(crate) fn remove_monster_turns(
     if state.steam_qualification.is_some() {
         return sort_remaining_initiative(state, false);
     }
-    save_queue_side(state, Side::Monsters)
+    save_queue_side(state, actor.side)
 }
 
 fn accept_override(

@@ -232,8 +232,26 @@ impl BossOp {
 #[serde(deny_unknown_fields)]
 pub struct ActorDot {
     pub id: String,
+    #[serde(default, skip_serializing_if = "ActorDotClock::is_attack")]
+    pub clock: ActorDotClock,
     pub stages: Vec<ActorDotStage>,
 }
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorDotClock {
+    #[default]
+    Attack,
+    AttackKill,
+    Friendly,
+}
+
+impl ActorDotClock {
+    fn is_attack(&self) -> bool {
+        *self == Self::Attack
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ActorDotStage {
@@ -243,9 +261,9 @@ pub struct ActorDotStage {
 }
 impl ActorDot {
     pub fn validate(&self) -> Result<()> {
-        if self.id != "egg"
+        if self.id.is_empty()
             || self.stages.is_empty()
-            || self.stages.len() > 64
+            || u32::try_from(self.stages.len()).is_err()
             || self.stages.last().is_none_or(|s| s.chance != 1.)
             || self.stages.iter().any(|s| !(0. ..=1.).contains(&s.chance))
         {
@@ -287,7 +305,7 @@ impl BossSkill {
             || self
                 .rank_damage
                 .iter()
-                .any(|n| !n.is_finite() || !(-1. ..=1000.).contains(n))
+                .any(|n| !(-1000. ..=1000.).contains(n))
             || self.damage_heal.iter().any(|s| s.is_empty())
         {
             return Err("invalid boss skill".into());

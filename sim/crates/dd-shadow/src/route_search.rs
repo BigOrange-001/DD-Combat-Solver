@@ -306,12 +306,14 @@ fn choices(
     for row in &matrix.skills {
         let skill = current.definition.skills.iter().find(|s| s.id == row.skill);
         let group = if let Some(skill) = skill {
-            let stance_switch = state.steam_qualification.is_some()
-                && matches!((current.class.as_str(), skill.id.as_str()),
-                    ("duelist", "anticipation") | ("abomination", "transform"));
-            let supports_random = state.steam_qualification.is_some()
-                && crate::action::supports_steam_random_attack(skill);
-            if skill.target.random && !supports_random || skill.tactical.continue_turn && !stance_switch {
+            let steam = state.steam_qualification.is_some();
+            let single_hostile = crate::action::supports_steam_random_attack(skill);
+            let self_only = skill.target.friendly && skill.target.ranks.is_empty()
+                && !skill.target.multi && skill.tactical.extra_targets_count == 0;
+            let continues = steam && !skill.target.random && (single_hostile || self_only);
+            if skill.target.random && !(steam && single_hostile)
+                || skill.tactical.continue_turn && !continues
+            {
                 skipped.insert(format!("{}：随机目标或连续行动未覆盖", row.skill));
                 continue;
             }

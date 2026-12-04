@@ -5,6 +5,7 @@ use crate::{
     effects::{Applied, Pending, flag},
 };
 use dd_data::combat::{EffectTarget, GameData, Skill, text};
+use dd_rng_exact::trace::Call;
 use std::collections::BTreeSet;
 
 fn hero_result_scope(
@@ -127,8 +128,65 @@ fn for_each_recipient(
         "target_group" | "target_enemy_group" => state.actors.iter()
             .filter(|actor| (actor.key.side == target.side) == (scope == "target_group"))
             .map(|actor| actor.key).for_each(visit),
+        scope if dd_data::combat::steam_adjacent_target(scope) =>
+            adjacent_targets(state, scope, performer, target).into_iter().for_each(visit),
+        // Random selection belongs to effect execution, including queued
+        // effects. Carry the reference forward without advancing Rules here.
+        "target_adjacent_random" => visit(target),
+        "performer_adjacent_random" | "target_hero_random" | "target_enemy_random" => visit(performer),
         _ => unreachable!(),
     }
+}
+
+fn adjacent_targets(
+    state: &BattleState, scope: &str, performer: ActorKey, target: ActorKey,
+) -> Vec<ActorKey> {
+    let anchor = if scope.starts_with("performer_") { performer } else { target };
+    let Some(actor) = state.actors.iter().find(|actor| actor.key == anchor) else { return Vec::new(); };
+    let neighbors = adjacent_mask(actor.formation_mask, scope);
+    state.actors.iter().filter(|candidate| candidate.key.side == anchor.side
+            && candidate.key != anchor && candidate.formation_mask & neighbors != 0)
+        .map(|candidate| candidate.key).collect()
+}
+
+fn adjacent_mask(mask: u32, scope: &str) -> u32 {
+    let mask = mask & 0xF;
+    if mask == 0 { return 0; }
+    let front = (mask & mask.wrapping_neg()) >> 1;
+    let behind = (1 << (u32::BITS - mask.leading_zeros())) & 0xF;
+    if scope.ends_with("_front") { front }
+    else if scope.ends_with("_behind") { behind }
+    else { front | behind }
+}
+
+pub(crate) fn random_target(
+    state: &mut BattleState, game: &GameData, raw: &dd_data::darkest::Record, scope: &str,
+    performer: ActorKey, target: ActorKey,
+) -> Result<Option<ActorKey>, String> {
+    let candidates = match scope {
+        "target_hero_random" | "target_enemy_random" => {
+            let side = if scope == "target_hero_random" { Side::Heroes } else { Side::Monsters };
+            // Full-party selection draws before it checks target eligibility.
+            state.actors.iter().filter(|actor| actor.key.side == side).map(|actor| actor.key).collect()
+        }
+        _ => {
+            let neighbors = adjacent_targets(state, scope, performer, target);
+            let mut eligible = Vec::new();
+            for key in neighbors {
+                let actor = state.actors.iter().find(|actor| actor.key == key)
+                    .ok_or("Adjacent effect recipient is absent")?;
+                if crate::effects::target_eligible(state, game, actor, raw)? {
+                    eligible.push(key);
+                }
+            }
+            if eligible.len() <= 1 { return Ok(eligible.first().copied()); }
+            eligible
+        }
+    };
+    if candidates.is_empty() { return Ok(None); }
+    let roll = state.rng.draw("Rules", "random effect recipient", Call::IntN(candidates.len() as u32))?;
+    let index = roll.parse::<u32>()? as usize;
+    candidates.get(index).copied().map(Some).ok_or_else(|| "Random effect index outside target party".into())
 }
 
 /// Special callbacks keep their existing dispatchers. Ordinary effects are
@@ -161,6 +219,8 @@ pub(crate) fn ordinary(
         if !effect.conditions.is_empty() && !crate::skill_buffs::instant(raw)?
             || !matches!(scope, "target" | "performer" | "performer_group" | "performer_group_other" |
                 "target_group" | "target_enemy_group" | "global")
+                && !dd_data::combat::steam_adjacent_target(scope)
+                && !dd_data::combat::steam_random_effect_target(scope)
             || effect.name == "clear_corpses"
             || scope == "global" && raw.param("torch_increase").is_none() && raw.param("torch_decrease").is_none()
             || skill.target.multi && kill_gate && !defer_once
@@ -199,4 +259,20 @@ pub(crate) fn ordinary(
         });
     }
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adjacent_mask;
+
+    #[test]
+    fn adjacent_scopes_use_the_outside_edges_of_the_entire_body() {
+        assert_eq!(adjacent_mask(0b0110, "target_adjacents"), 0b1001);
+        assert_eq!(adjacent_mask(0b0110, "target_adjacent_front"), 0b0001);
+        assert_eq!(adjacent_mask(0b0110, "target_adjacent_behind"), 0b1000);
+        assert_eq!(adjacent_mask(0b0011, "performer_adjacent_random"), 0b0100);
+        assert_eq!(adjacent_mask(0b1100, "performer_adjacent_random"), 0b0010);
+        assert_eq!(adjacent_mask(0b1111, "target_adjacents"), 0);
+        assert_eq!(adjacent_mask(0, "target_adjacents"), 0);
+    }
 }

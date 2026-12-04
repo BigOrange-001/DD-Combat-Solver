@@ -174,11 +174,23 @@ pub fn execute_monster_reaction(
 fn reopen_after_extra_action(next: &mut BattleState, actor: ActorKey, skill: &dd_data::combat::Skill) -> Result<(), String> {
     // The native selection reset clears an unavailable skill
     // before accepting another input on the same initiative slot.
-    if next.steam_qualification.is_some() && let Some(limit) = skill.tactical.per_turn_limit
-        && crate::action_context::uses_this_turn(next, actor, &skill.id)
-            .ok_or("limited turn history missing after use")? >= limit as usize
-    {
-        crate::skill_buffs::clear_retained_skill(next, actor);
+    if next.steam_qualification.is_some() {
+        let current = next.current_actor()?;
+        let mode = next.properties.value(
+            &current.document, &format!("{}/current_mode_id", current.actor_path),
+        )?;
+        let crate::native_schema::Value::Uint32(mode) = mode else {
+            return Err("invalid mode after continuing action".into());
+        };
+        let exhausted = if let Some(limit) = skill.tactical.per_turn_limit {
+            crate::action_context::uses_this_turn(next, actor, &skill.id)
+                .ok_or("limited turn history missing after use")? >= limit as usize
+        } else {
+            false
+        };
+        if exhausted || !crate::legal_actions::mode_selects_skill(*mode, &skill.tactical.valid_modes) {
+            crate::skill_buffs::clear_retained_skill(next, actor);
+        }
     }
     let seed = next.rng.snapshot()["Battle"];
     next.properties.set(
@@ -329,8 +341,14 @@ fn execute(
                 .effects
                 .iter()
                 .map(|effect| {
-                    game.effect_source(&effect.name)
-                        .and_then(crate::skill_buffs::instant)
+                    let raw = game.effect_source(&effect.name)?;
+                    let instant = crate::skill_buffs::instant(raw)?;
+                    let tooltip_only = state.steam_qualification.is_some() && self_only
+                        && raw.param("buff_ids").is_some_and(|ids| !ids.values.is_empty()
+                            && ids.values.iter().all(|id|
+                                game.buffs.get(&id.text).is_some_and(|buff|
+                                    buff["stat_type"] == "upgrade_discount")));
+                    Ok::<_, String>(instant && !tooltip_only)
                 })
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
@@ -1209,13 +1227,22 @@ fn execute(
                 }
             }
         }
+        let initiative_before_relief = defer_killing_relief && skill.effects.iter().any(|effect| {
+            game.effect_source(&effect.name).is_ok_and(|raw| raw.param("initiative_change").is_some()
+                && !crate::effects::flag(raw, "queue").unwrap_or(true)
+                && dd_data::combat::text(raw, "initiative_change").and_then(crate::native_number::darkest)
+                    .is_ok_and(|count| count > 0.0))
+        });
+        deferred_killing_relief.retain(|victim| !transformed.contains(victim));
         if defer_killing_relief {
             // Steam applies damage and its death events before
             // PostSkillSideEffects. That callback processes critical relief
             // before the killing-blow checks.
             effects.extend(crate::critical::party_relief(&mut next, game, skill, &results)?);
-            for victim in deferred_killing_relief.into_iter().filter(|victim| !transformed.contains(victim)) {
-                crate::lifecycle::killing_blow(&mut next, game, skill, actor.key, victim)?;
+            if !initiative_before_relief {
+                for victim in deferred_killing_relief.drain(..) {
+                    crate::lifecycle::killing_blow(&mut next, game, skill, actor.key, victim)?;
+                }
             }
         }
         if controlled_battle && !stop_at_reaction {
@@ -1425,6 +1452,9 @@ fn execute(
             }
             queued.extend(added);
         }
+        for victim in deferred_killing_relief {
+            crate::lifecycle::killing_blow(&mut next, game, skill, actor.key, victim)?;
+        }
         // 5b10ec drains the requests in death order after immediate
         // TargetData effects, before 5b117d dispatches deferred effects.
         crate::dots::drain_wildfire_queue(&mut next, game)?;
@@ -1454,7 +1484,9 @@ fn execute(
                 DeferredAttack::Skill(origin, pending) => (origin, pending),
             };
             let effect = game.effect_source(&pending.name)?;
-            if pending.performer == pending.target && effect.param("heal").is_some() {
+            if pending.performer == pending.target
+                && (effect.param("heal").is_some() || effect.param("heal_percent").is_some())
+            {
                 deferred_healing.push((origin, pending));
             } else {
                 effects.push(crate::effects::apply(&mut next, game, &origin, &pending)?);

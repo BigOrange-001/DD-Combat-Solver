@@ -101,6 +101,13 @@ pub fn prepare(game: &GameData) -> Result<(), String> {
     if game.overlay.config.packages.iter().any(|package| package == "crimson_court") {
         game.actor_dot("egg")?;
     }
+    for effect in game.effects.records_keyed("effect").filter(|row| row.param("actor_dot").is_some()) {
+        if let Ok(id) = dd_data::combat::text(effect, "actor_dot") {
+            // The cache retains a definition error for the affected effect.
+            // Unsupported clocks in one mod must not prevent other actions.
+            let _ = game.actor_dot(id);
+        }
+    }
     Ok(())
 }
 

@@ -232,7 +232,7 @@ pub(crate) fn targets(state:&BattleState,game:&GameData,actor:&Actor,skill:&Skil
 pub(crate) fn apply(state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,performer:&Actor,target:&Actor)->Result<Applied,String>{
     let r=game.effect_source(&p.name)?;
     let allowed=["name","target","curio_result_type","chance","guard","clearguarding","clearguarded",
-        "on_hit","on_miss","duration","has_description","queue","can_apply_on_death","can_apply_on_corpse",
+        "on_hit","on_miss","duration","has_description","queue","apply_once","can_apply_on_death","can_apply_on_corpse",
         "affliction_blockable_chance","virtue_blockable_chance","swap_source_and_target"];
     if r.params.iter().any(|x|!allowed.contains(&x.name.as_str())){
         return Err("无法预测: combined/critical guard operation".into());

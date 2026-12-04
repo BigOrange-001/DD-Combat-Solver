@@ -53,6 +53,7 @@ pub fn heal(
         "on_hit",
         "on_miss",
         "queue",
+        "has_description",
     ];
     let pod_heal = state.input_context.boss_rules() && p.name == "Egg Heal Hero"
         && performer.class == "ancestor_pod_D" && target.hero.is_some() && !p.critical;

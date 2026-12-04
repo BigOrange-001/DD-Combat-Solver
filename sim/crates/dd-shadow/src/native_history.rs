@@ -235,7 +235,7 @@ impl Input {
                     actor: ActorKey { side: if row[0]!=0 {Side::Heroes}else{Side::Monsters}, guid:word(row,4) },
                     skill_hash: word(row,0x28),
                     cursor: word(row,0x84),
-                    actor_dot_clock: crate::action_context::ActorDotClock::from_flags(row[0x2c], row[0x2d]),
+                    actor_dot_clock: crate::action_context::actor_dot_clock(row[0x2c], row[0x2d]),
                 });
                 previous = round;
             }

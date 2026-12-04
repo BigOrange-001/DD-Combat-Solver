@@ -197,21 +197,30 @@ pub(crate) fn effects_and_mod_names(overlay: &Overlay, include_mode_effects: boo
     }
     Ok((result, priorities.into_keys().collect()))
 }
+pub(crate) fn unit_path(path: &str, heroes: bool) -> Result<(&str, &str)> {
+    let parts: Vec<_> = path.split('/').collect();
+    let (family, id, file) = match parts.as_slice() {
+        ["heroes", id, file] if heroes => (*id, *id, *file),
+        ["monsters", wrappers @ .., family, id, file] if !heroes
+            && wrappers.iter().all(|part| !matches!(*part, "" | "." | "..")) => {
+            // Workshop asset packs can nest a complete family below another folder.
+            (*family, *id, *file)
+        }
+        _ => return Err(format!("unsupported combat unit path {path}")),
+    };
+    if file.strip_suffix(".info.darkest") != Some(id) {
+        return Err(format!("unit filename mismatch {path}"));
+    }
+    Ok((family, id))
+}
+
 pub fn units(overlay: &Overlay, heroes: bool) -> Result<BTreeMap<String, Vec<Document>>> {
     let mut units: BTreeMap<String, Vec<Document>> = BTreeMap::new();
     for path in overlay.combat_files(
         if heroes { "heroes/" } else { "monsters/" },
         ".info.darkest",
     ) {
-        let parts = path.split('/').collect::<Vec<_>>();
-        let expected = if heroes { 3 } else { 4 };
-        if parts.len() != expected {
-            return Err(format!("unsupported combat unit path {path}"));
-        }
-        let id = parts[parts.len() - 2];
-        if parts.last().unwrap() != &format!("{id}.info.darkest") {
-            return Err(format!("unit filename mismatch {path}"));
-        }
+        let (_, id) = unit_path(&path, heroes)?;
         for bytes in overlay.read_versions(&path)? {
             let d = parse_document(&bytes, &path)?;
             let variants = units.entry(id.to_owned()).or_default();
