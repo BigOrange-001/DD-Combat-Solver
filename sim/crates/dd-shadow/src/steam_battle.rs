@@ -1151,6 +1151,11 @@ fn actor_state(
             // Rejoin runtime-only companion Buffs from a checked definition.
             continue;
         }
+        let timed_companion_effect = source == crate::captor011::COMPANION_SOURCE
+            && row["native_hero"] == true;
+        if timed_companion_effect {
+            check_timed_companion_effect(game, buff)?;
+        }
         if source == crate::raid_modifier011::SOURCE {
             // Reconstructed and verified against original definitions after
             // the battle tree is built. This source is live, never saved.
@@ -1183,7 +1188,9 @@ fn actor_state(
                 return Err(format!("实机农庄灯光效果与原版定义不符（{id}）。"));
             }
         }
-        if buff["saved"] != true && source != 2 && !ordinary_supply && !bloodlight && !farm_light {
+        if buff["saved"] != true && source != 2 && !ordinary_supply && !bloodlight && !farm_light
+            && !timed_companion_effect
+        {
             if row["native_hero"] == true && source == 21
                 && buff["stat_type"] == 18 && buff["stat_sub_type"] == ""
             {
@@ -1287,7 +1294,34 @@ fn first_permanent_mismatch<'a>(actual: &Json, expected: &'a Node) -> Result<Opt
     Ok(None)
 }
 
+fn check_timed_companion_effect(game: &GameData, raw: &Json) -> Result<(), String> {
+    let id = raw["id"].as_str().ok_or("missing timed companion Buff ID")?;
+    let source = crate::captor011::COMPANION_SOURCE;
+    // An authored effect may select this source without a monster-provider
+    // link. Its timer belongs in the actor's ordinary battle Buff list.
+    if raw["saved"] != false || raw["sourcedata_number"] != 0
+        || raw["duration"].as_i64().is_none_or(|n| n <= 0)
+        || !matches!(raw["duration_type"].as_str(),
+            Some("after_turn" | "before_turn" | "combat_end" | "quest_end"))
+    {
+        return Err(format!("无法预测: invalid timed companion effect ({id})"));
+    }
+    let mut template = crate::skill_buffs::permanent_runtime_node(
+        game, id, uint(&raw["guid"])?, source, 0,
+    )?;
+    // The attaching effect may override these fields on the named template.
+    template.children_mut()?.retain(|field| !matches!(field.name.as_str(),
+        "duration" | "duration_type" | "fx" | "is_clear_debuff_valid" | "has_description"));
+    if let Some(field) = first_permanent_mismatch(raw, &template)? {
+        return Err(format!("无法预测: timed companion effect differs ({id}/{field})"));
+    }
+    Ok(())
+}
+
 fn bind_companion_buffs(state: &mut BattleState, game: &GameData, key: ActorKey, row: &Json) -> Result<(), String> {
+    if row["native_hero"] == true {
+        return Ok(());
+    }
     let source = crate::captor011::COMPANION_SOURCE;
     let mut live = array(&row["buffs"])?.iter().filter(|buff| buff["source"] == source);
     let Some(first) = live.next() else { return Ok(()); };

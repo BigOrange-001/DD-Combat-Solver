@@ -503,10 +503,9 @@ pub fn inventory(g: &GameData) -> Result<Report> {
     for (id, node) in &report.nodes {
         if node.kind == "monster" {
             for source in &node.sources {
-                let parts = source.path.split('/').collect::<Vec<_>>();
-                if parts.len() == 4 && parts[0] == "monsters" {
+                if let Ok((family, _)) = crate::library::unit_path(&source.path, false) {
                     families
-                        .entry(parts[1].into())
+                        .entry(family.into())
                         .or_default()
                         .push(id.clone());
                 }

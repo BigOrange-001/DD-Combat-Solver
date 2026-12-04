@@ -53,6 +53,7 @@ pub(crate) fn apply_in_context(
         "buff_duration_type",
         "buff_is_clear_debuff_valid",
         "crit_doesnt_apply_to_roll",
+        "has_description",
     ];
     let presentation=raw.param("curio_result_type").map(|_|dd_data::combat::text(raw,"curio_result_type")).transpose()?;
     let burn = state.steam_qualification.is_some() && raw.param("dotBurn").is_some();
@@ -293,7 +294,7 @@ pub(crate) fn apply_in_context(
                 && b["description_tooltip_id"] == "buff_tooltip_duelist_touche";
             let presentation_only = |key: &str| match key {
                 "description_tooltip_id" => b[key].is_string(),
-                "suppress_apply_poptext" | "force_positive" => b[key].is_boolean(),
+                "suppress_apply_poptext" | "force_positive" | "has_description" => b[key].is_boolean(),
                 _ => false,
             };
             let ordinary_rank_override = friendly && [
@@ -469,10 +470,12 @@ pub(crate) fn apply_in_context(
                 .unwrap_or(false);
             row.at_mut("remove_on_battle_complete")?
                 .set(Value::Bool(remove))?;
-            if steam_refresh {
+            if steam_refresh || ordinary {
                 let described = b.get("has_description").map(|v| v.as_bool()
                     .ok_or("invalid native Buff description flag")).transpose()?.unwrap_or(true);
                 row.at_mut("has_description")?.set(Value::Bool(described))?;
+            }
+            if steam_refresh {
                 row.at_mut("remove_if_not_active")?.set(Value::Bool(b["remove_if_not_active"] == true))?;
             }
             let prior_stealth = if steam_refresh && stat == 43 {

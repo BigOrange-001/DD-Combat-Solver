@@ -296,7 +296,9 @@ fn finish_battle(
                 Value::Uint32(id) => crate::turns::plain_hero_input_mode(game, &actor.class, *id).is_ok()
                     || crate::mode_effect::duelist_stance(game, &actor.class, *id)?
                     || state.steam_qualification.is_some()
-                        && crate::mode_effect::abomination_form(game, &actor.class, *id),
+                        && (crate::mode_effect::abomination_form(game, &actor.class, *id)
+                            || game.overlay.estimate_unmodeled
+                                && crate::mode_effect::ordinary_hero_round_mode(game, &actor.class, *id).is_ok()),
                 _ => false,
             };
             if !supported {
@@ -426,10 +428,16 @@ fn finish_battle(
     if farm_room.is_none_or(|(_, entered)| entered) {
         crate::trinket_events::victory(state, game, &heroes)?;
     }
-    // 76d418 queues the mode timelines before 5ccd10 applies the Hero
-    // victory callbacks. The mode timelines execute before loot generation.
+    // A victory move builds its heal result before loot. The move's
+    // effect timeline runs after loot, unlike ordinary forced combat skills.
+    let mut victory_moves = Vec::new();
     for skill in mode_skills {
-        skill.settle(state, game)?;
+        if skill.is_victory_move() {
+            crate::mode_effect::ForcedModeSkill::roll_healing(state)?;
+            victory_moves.push(skill);
+        } else {
+            skill.settle(state, game)?;
+        }
     }
     let loot = match state.route_loot {
         _ if farm_room.is_some() => crate::loot::Generated { codes: vec![], items: vec![], darkness_bonus: false },
@@ -449,6 +457,9 @@ fn finish_battle(
         }
         Some(_) => crate::loot::Generated { codes: vec![], items: vec![], darkness_bonus: false },
     };
+    for skill in victory_moves {
+        skill.settle(state, game)?;
+    }
     for actor in &heroes {
         state.properties.set(
             &actor.document,

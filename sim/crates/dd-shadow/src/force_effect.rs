@@ -54,6 +54,7 @@ pub fn apply(
         "apply_once",
         "queue",
         "is_trigger_effect",
+        "has_description",
     ];
     let target_kind = text(raw, "target")?;
     let steam = state.steam_qualification.is_some();
@@ -83,8 +84,8 @@ pub fn apply(
     let own_shuffle_target = state.input_context.boss_rules() && raw.param("shuffletarget").is_some()
         && performer.key == target.key && dd_data::combat::text(raw, "target")? == "performer";
     // Hostile party shuffle is an Effect operation shared by all skills.
-    let hostile_shuffle = performer.key.side == Side::Monsters
-        && target.key.side == Side::Heroes
+    let hostile_shuffle = performer.key.side != target.key.side
+        && (steam || performer.key.side == Side::Monsters)
         && dd_data::combat::text(raw, "target")? == "target";
     if !own_shuffle && !own_shuffle_target
         && (performer.key.side == target.key.side && !instant_shuffle

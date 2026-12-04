@@ -2242,7 +2242,7 @@ impl<'a> Resolver<'a> {
         }
         Err("无法预测: AI health ratio actor has no skill context".into())
     }
-    fn maximum_hp(
+    pub(crate) fn maximum_hp(
         &self,
         state: &BattleState,
         actor: &Actor,
@@ -2570,6 +2570,9 @@ impl<'a> Resolver<'a> {
         }
         if status == "stunned" {
             return Ok(float(state, actor, "actor/stunned")? > 0.0);
+        }
+        if status == "dazed" && state.steam_qualification.is_some() {
+            return Ok(crate::daze::timer(state, actor)? > 0.0);
         }
         let stat = match status {
             "poisoned" => "hp_dot_poison",

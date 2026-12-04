@@ -674,34 +674,13 @@ fn roll_summon_initiative(state: &mut BattleState, game: &GameData) -> Result<u3
 }
 
 fn add_summon_initiative_for(state: &mut BattleState, game: &GameData, key: ActorKey, roll: u32) -> Result<(), String> {
-    let actor = state.actors.iter().find(|actor| actor.key == key).ok_or("summoned initiative actor absent")?;
-    let resolver = crate::combat_stats::Resolver::new(game)?;
-    let speed = if state.steam_qualification.is_some() {
-        // Summoning adds the newborn's first initiative before the raid
-        // assigns lighting and modifier Buffs.
-        resolver.base_initiative_speed(actor)?
-    } else {
-        resolver.initiative_speed(state, actor)?
-    };
-    let mut priority = roll as f32 + speed * f32::from_bits(0x3f8020c5);
     if state.steam_qualification.is_some() {
-        let current = state.queue.get(state.context.cursor as usize)
-            .ok_or("missing current initiative for Steam summon")?;
-        let ceiling = f32::from_bits(current.priority_bits);
-        // Steam 5a8d62-5a8de1 folds rolls above the current turn
-        // back below it, scaling against the fastest queued actor plus the roll bound.
-        if priority > ceiling {
-            let mut maximum = 0.0_f32;
-            for slot in &state.queue {
-                let Some(queued) = slot.actor else { continue };
-                let queued = state.actors.iter().find(|actor| actor.key == queued)
-                    .ok_or("missing queued actor for Steam summon initiative")?;
-                maximum = maximum.max(resolver.initiative_speed(state, queued)? + game.rules.initiative_base as f32);
-            }
-            priority = ceiling - (1.0 - (priority / maximum).min(0.99).abs());
-        }
+        crate::initiative::append_steam_rolled_turn(state, game, key, true, roll)?;
+        return crate::initiative::sort_after_summon(state);
     }
-    add_summon_initiative(state, key, priority)
+    let actor = state.actors.iter().find(|actor| actor.key == key).ok_or("summoned initiative actor absent")?;
+    let speed = crate::combat_stats::Resolver::new(game)?.initiative_speed(state, actor)?;
+    add_summon_initiative(state, key, roll as f32 + speed * f32::from_bits(0x3f8020c5))
 }
 
 fn add_summon_initiative(state: &mut BattleState, actor: ActorKey, priority: f32) -> Result<(), String> {

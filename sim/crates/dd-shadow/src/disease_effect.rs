@@ -216,7 +216,7 @@ fn can_replace(definition: &serde_json::Value, node: &Node) -> Result<bool, Stri
     }
 }
 
-fn insert_disease(
+fn insert_quirk(
     state: &mut BattleState, game: &GameData, resolver: &Resolver<'_>,
     target: &Actor, quirks: &mut Node, disease: &str,
 ) -> Result<(), String> {
@@ -302,9 +302,14 @@ fn apply_steam_disease(
         disease.to_owned()
     };
     let definition = resolver.quirk_definition(&chosen)?;
-    if definition["is_disease"] != true {
-        return Err(format!("无法预测: {chosen} does not define a disease"));
-    }
+    let category = |row: &serde_json::Value| -> Result<(bool, bool), String> {
+        let disease = row["is_disease"].as_bool().ok_or("quirk disease flag missing")?;
+        let positive = !disease && row["is_positive"].as_bool().ok_or("quirk polarity missing")?;
+        Ok((disease, positive))
+    };
+    let (is_disease, positive) = category(definition)?;
+    let capacity = if is_disease { game.rules.quirks_max_diseases }
+        else if positive { game.rules.quirks_max_positive } else { game.rules.quirks_max_negative };
     let mut conflicts = Vec::new();
     for (index, node) in quirks.children()?.iter().enumerate() {
         let existing = resolver.quirk_definition(&node.name)?;
@@ -325,7 +330,9 @@ fn apply_steam_disease(
         state.properties.replace_subtree(&target.document, &path, quirks.clone())?;
     }
 
-    let resistance = resolver.disease_resistance(state, target)?;
+    // AddQuirk's resistance argument still draws for a named non-disease,
+    // but the positive and negative quirk branches initialize resistance to zero.
+    let resistance = if is_disease { resolver.disease_resistance(state, target)? } else { 0.0 };
     let bonus = if critical { game.rules.effect_crit_disease_resist_roll_mod as f32 } else { 0.0 };
     if resistance >= draw_resistance(state, &result)? + bonus {
         return Ok(result);
@@ -335,7 +342,7 @@ fn apply_steam_disease(
     let mut removable = Vec::new();
     for (index, node) in quirks.children()?.iter().enumerate() {
         let existing = resolver.quirk_definition(&node.name)?;
-        if existing["is_disease"] == true {
+        if category(existing)? == (is_disease, positive) {
             let size = slot_size(existing)?;
             slots += size;
             if can_replace(existing, node)? {
@@ -343,7 +350,7 @@ fn apply_steam_disease(
             }
         }
     }
-    let mut needed = (slots + slot_size(definition)?).saturating_sub(game.rules.quirks_max_diseases.into());
+    let mut needed = (slots + slot_size(definition)?).saturating_sub(capacity.into());
     let mut removed = Vec::new();
     while needed > 0 {
         if removable.is_empty() {
@@ -360,7 +367,7 @@ fn apply_steam_disease(
     for index in removed.into_iter().rev() {
         quirks.children_mut()?.remove(index);
     }
-    insert_disease(state, game, &resolver, target, &mut quirks, &chosen)?;
+    insert_quirk(state, game, &resolver, target, &mut quirks, &chosen)?;
     result.accepted = true;
     Ok(result)
 }
@@ -374,7 +381,7 @@ pub(crate) fn evolve_steam_curse(
     // TransitionQuirks removes the source stage before calling AddQuirk with
     // resistance and replacement disabled.
     quirks.children_mut()?.retain(|row| row.name != current);
-    insert_disease(state, game, resolver, hero, &mut quirks, next)
+    insert_quirk(state, game, resolver, hero, &mut quirks, next)
 }
 
 pub(crate) fn remove_steam_curse(
@@ -506,6 +513,8 @@ pub fn apply(
         "on_miss",
         "crit_doesnt_apply_to_roll",
         "queue",
+        "apply_once",
+        "has_description",
     ];
     let disease = dd_data::combat::text(raw, "disease")?;
     let passive = disease == PASSIVE
@@ -516,12 +525,14 @@ pub fn apply(
         && raw.param("curio_result_type").is_none()
         && raw.param("crit_doesnt_apply_to_roll").is_none();
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    let selector = dd_data::combat::text(raw, "target")?;
+    let self_quirk = steam && performer.key == target.key && selector == "performer";
+    let enemy_status = performer.key.side == Side::Monsters && selector == "target";
     if (!steam && !passive && disease != "any"
             && !(state.input_context.boss_rules() && !disease.is_empty()))
         || disease.is_empty()
-        || performer.key.side != Side::Monsters
         || target.key.side != Side::Heroes
-        || dd_data::combat::text(raw, "target")? != "target"
+        || !(enemy_status || self_quirk)
         || (!steam && !gnaw && (dd_data::combat::text(raw, "curio_result_type")? != "negative"
             || dd_data::combat::text(raw, "crit_doesnt_apply_to_roll")? != "true"))
         || raw

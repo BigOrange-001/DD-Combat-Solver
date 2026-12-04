@@ -122,6 +122,10 @@ fn build_catalog(game: &GameData, activation_order: &[String]) -> Result<Vec<Def
             }
             let rank = if layer.package == "base" {
                 0
+            } else if layer.id.starts_with("mod:") {
+                // Workshop layers are mounted after the DLC layers. Actual random
+                // loot still takes its candidate order from the live catalog.
+                activation_order.len() + index
             } else {
                 activation_order.len()
                     - activation_order
@@ -211,6 +215,11 @@ pub(crate) fn candidates(
             rows.push(*row);
         }
         rows
+    } else if game.overlay.combat_files("trinkets/", ".entries.trinkets.json")
+        .iter().any(|path| game.overlay.sources(path).iter()
+            .any(|&index| game.overlay.layers[index].id.starts_with("mod:")))
+    {
+        return Err("无法预测: mod trinket loot needs the original catalog and ownership counts".into());
     } else {
         definitions.iter().collect()
     };

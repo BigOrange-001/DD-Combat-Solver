@@ -221,11 +221,19 @@ pub(crate) fn conditional_group_once(game: &GameData, skill: &Skill) -> Result<b
 
 fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>, String> {
     let allowed = ["name", "target", "skill_instant", "chance", "buff_ids", "on_hit", "on_miss",
-        "queue", "duration", "buff_duration_type", "buff_is_clear_debuff_valid"];
+        "queue", "duration", "buff_duration_type", "buff_is_clear_debuff_valid",
+        "apply_once", "curio_result_type", "has_description"];
     if effect.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         || text(effect, "target")? != "performer"
     {
         return Err("无法预测: alternate named instant Buff effect".into());
+    }
+    // These fields belong to result dispatch and presentation. The instant
+    // selection callback builds the templates once before resolving targets.
+    for key in ["apply_once", "has_description"] {
+        if effect.param(key).is_some() {
+            crate::effects::flag(effect, key)?;
+        }
     }
     let ids = effect.param("buff_ids").ok_or("missing instant Buff IDs")?;
     let duration = effect.param("duration").map(|_| number(effect, "duration")).transpose()?;
@@ -239,7 +247,8 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
             .ok_or_else(|| format!("无法预测: missing named instant Buff {}", id.text))?;
         let keys = ["id", "stat_type", "stat_sub_type", "amount", "duration", "duration_type",
             "rule_type", "is_false_rule", "remove_if_not_active", "rule_data",
-            "is_clear_debuff_valid", "has_description", "description_tooltip_id"];
+            "is_clear_debuff_valid", "has_description", "description_tooltip_id",
+            "remove_on_battle_complete"];
         let stat = match (buff["stat_type"].as_str(), buff["stat_sub_type"].as_str()) {
             (Some("combat_stat_add"), Some("attack_rating" | "crit_chance")) => 2,
             (Some("combat_stat_multiply"), Some("damage_low" | "damage_high")) => 3,
@@ -294,6 +303,7 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         row.at_mut("duration_type")?.set(Value::String(clock.into()))?;
         row.at_mut("is_false_rule")?.set(Value::Bool(invert))?;
         row.at_mut("remove_if_not_active")?.set(Value::Bool(remove_inactive))?;
+        row.at_mut("remove_on_battle_complete")?.set(Value::Bool(bool_field("remove_on_battle_complete", false)?))?;
         row.at_mut("is_clear_debuff_valid")?.set(Value::Bool(effect_clear && bool_field("is_clear_debuff_valid", true)?))?;
         row.at_mut("has_description")?.set(Value::Bool(bool_field("has_description", true)?))?;
         rows.push(row);

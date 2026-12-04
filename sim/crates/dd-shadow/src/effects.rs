@@ -64,11 +64,10 @@ fn number(r: &Record, name: &str) -> Result<f32, String> {
     crate::native_number::darkest(text)
 }
 pub(crate) fn flag(r: &Record, name: &str) -> Result<bool, String> {
-    // Original Effect constructor4d8586 zeroes2cc (.queue). Explicit
-    // on_hit/on_miss and other flags retain their existing strict checks.
+    // Omitted scheduling flags use the original false defaults.
     let optional_capture_miss = name == "on_miss" && r.param("capture").is_some()
         && dd_data::combat::text(r, "name").ok() == Some("Burn Hero 1");
-    if (optional_capture_miss || ["queue","can_apply_on_death","can_apply_on_corpse"].contains(&name))
+    if (optional_capture_miss || ["queue","apply_once","can_apply_on_death","can_apply_on_corpse"].contains(&name))
         && r.param(name).is_none()
     {
         return Ok(false);
@@ -659,7 +658,8 @@ pub(crate) fn apply_immobilization(
     performer: &Actor, target: &Actor,
 ) -> Result<Applied, String> {
     let allowed = ["name", "target", "chance", "immobilize", "unimmobilize", "duration",
-        "on_hit", "on_miss", "apply_once", "queue", "can_apply_on_death", "can_apply_on_corpse"];
+        "on_hit", "on_miss", "apply_once", "queue", "can_apply_on_death", "can_apply_on_corpse",
+        "has_description", "curio_result_type"];
     if raw.params.iter().any(|param| !allowed.contains(&param.name.as_str())) {
         return Err("无法预测: unaligned compound immobilization effect".into());
     }
@@ -684,7 +684,7 @@ pub(crate) fn apply_health_damage_blocks(
     state: &mut BattleState, game: &GameData, target: &Actor, r: &Record, roll: f32, threshold: f32,
 ) -> Result<(f32, bool), String> {
     let allowed = ["name", "target", "chance", "health_damage_blocks", "on_hit", "on_miss",
-        "queue", "apply_once", "crit_doesnt_apply_to_roll", "apply_with_result"];
+        "queue", "apply_once", "crit_doesnt_apply_to_roll", "apply_with_result", "has_description"];
     let charges = number(r, "health_damage_blocks")?;
     if state.steam_qualification.is_none()
         || !matches!(dd_data::combat::text(r, "target")?, "performer" | "target" | "performer_group" |
@@ -825,7 +825,18 @@ fn apply_health_damage(
     let resolver = Resolver::new(game)?;
     let threshold = p.chance_in_context(&resolver, state, performer, target, Some(skill), raw)?;
     let roll = adjusted_roll(game, raw, p)?;
-    let amount = number(raw, "health_damage")?;
+    let amount = match (raw.param("health_damage"), raw.param("health_damage_percent")) {
+        (Some(_), None) => number(raw, "health_damage")?,
+        (None, Some(_)) => {
+            let fraction = number(raw, "health_damage_percent")?;
+            if fraction <= 0.0 || threshold <= roll {
+                0.0
+            } else {
+                fraction * resolver.maximum_hp(state, target, performer, skill)?
+            }
+        }
+        _ => return Err("无法预测: compound fixed and percentage HP damage".into()),
+    };
     let eligible = amount > 0.0 && threshold > roll;
     let mut accepted = false;
     if eligible {
@@ -941,9 +952,8 @@ fn steam_requirements(
     if let Some(status) = raw.param("requires_status").and_then(|param| param.values.first()) {
         let resolver = Resolver::new(game)?;
         let present = match status.text.as_str() {
-            "tagged" | "bleeding" | "poisoned" | "burning" | "stunned" =>
+            "tagged" | "bleeding" | "poisoned" | "burning" | "stunned" | "dazed" =>
                 resolver.status(state, target, &status.text)?,
-            "dazed" => crate::daze::timer(state, target)? > 0.0,
             "transformed" => state.properties.value(&target.document, &format!("{}/current_mode_id", target.actor_path))? != &Value::Uint32(0),
             "afflicted" | "virtued" if target.hero.is_none() => false,
             "afflicted" | "virtued" => {
@@ -1009,12 +1019,24 @@ fn apply_internal(
     stream: &str, settle_torch_barks: bool,
 ) -> Result<Applied, String> {
     let r = game.effect_source(&p.name)?;
+    let skipped = |p: &Pending| -> Result<Applied, String> {
+        Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
+            threshold: if r.param("chance").is_some() { number(r, "chance")? } else { 1.0 },
+            accepted: false, stress_before: None, stress_after: None, buff: None })
+    };
+    let selected;
+    let p = if state.steam_qualification.is_some() && let Ok(scope) = dd_data::combat::text(r, "target")
+        && dd_data::combat::steam_random_effect_target(scope)
+    {
+        let Some(target) = crate::effect_dispatch::random_target(state, game, r, scope, p.performer, p.target)?
+            else { return skipped(p); };
+        selected = Pending { target, ..p.clone() };
+        &selected
+    } else { p };
     let mut performer = actor(state, p.performer)?;
     let mut target = actor(state, p.target)?;
     if !target_eligible(state, game, &target, r)? {
-        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
-            threshold: if r.param("chance").is_some() { number(r, "chance")? } else { 1.0 },
-            accepted: false, stress_before: None, stress_after: None, buff: None });
+        return skipped(p);
     }
     let independent;
     let p = if p.individual_roll {
@@ -1185,12 +1207,43 @@ fn apply_operation(
     if state.steam_qualification.is_some() && r.param("actor_dot").is_some() {
         return crate::actor_dot::attach(state, game, skill, p, r, &performer, &target);
     }
-    if state.steam_qualification.is_some() && r.param("health_damage").is_some() {
-        let allowed = ["name", "target", "chance", "health_damage", "damage_type",
+    if state.steam_qualification.is_some() && r.param("gain_loot").is_some() {
+        let envelope = ["name", "target", "chance", "on_hit", "on_miss", "queue", "apply_once",
+            "can_apply_on_death", "can_apply_on_corpse", "crit_doesnt_apply_to_roll", "gain_loot"];
+        if r.params.iter().any(|param| !envelope.contains(&param.name.as_str())) {
+            return Err("无法预测: gain_loot has additional operations".into());
+        }
+        let table = dd_data::combat::text(r, "gain_loot")?;
+        let roll = adjusted_roll(game, r, p)?;
+        let threshold = p.base_chance(r)?;
+        let accepted = state.context.phase != 0 && !table.is_empty() && threshold > roll;
+        if accepted {
+            crate::loot::append_battle_codes(&mut state.properties, vec![table.to_owned()])?;
+        }
+        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: roll, threshold,
+            accepted, stress_before: None, stress_after: None, buff: None });
+    }
+    if state.steam_qualification.is_some()
+        && (r.param("health_damage").is_some() || r.param("health_damage_percent").is_some())
+    {
+        let allowed = ["name", "target", "chance", "health_damage", "health_damage_percent", "damage_type",
             "damage_source_type", "damage_source_data", "on_hit", "on_miss", "queue", "apply_once",
-            "crit_doesnt_apply_to_roll"];
+            "crit_doesnt_apply_to_roll", "has_description", "curio_result_type"];
         if r.params.iter().any(|param| !allowed.contains(&param.name.as_str())) {
             return Err("无法预测: authored HP damage has additional operations".into());
+        }
+        if r.param("health_damage").is_some() && r.param("health_damage_percent").is_some() {
+            // The two independently authored amounts use the same chance.
+            // Flat damage is applied first; the second handler reads max HP
+            // after the flat hit and its ordinary damage callbacks.
+            let mut flat = r.clone();
+            flat.params.retain(|param| param.name != "health_damage_percent");
+            let mut percent = r.clone();
+            percent.params.retain(|param| param.name != "health_damage");
+            let mut applied = apply_health_damage(state, game, skill, p, &flat, &performer, &target, stream)?;
+            let second = apply_health_damage(state, game, skill, p, &percent, &performer, &target, stream)?;
+            applied.accepted |= second.accepted;
+            return Ok(applied);
         }
         return apply_health_damage(state, game, skill, p, r, &performer, &target, stream);
     }
@@ -1337,8 +1390,11 @@ fn apply_operation(
         && (state.input_context.boss_rules() || state.steam_qualification.is_some())
     {
         let allowed = ["name", "target", "chance", "curio_result_type", "stealth", "on_hit", "on_miss",
-            "queue", "apply_once", "duration", "buff_duration_type", "can_apply_on_death"];
-        if !matches!(dd_data::combat::text(r, "target")?, "performer" | "target")
+            "queue", "apply_once", "duration", "buff_duration_type", "can_apply_on_death", "has_description"];
+        let scope = dd_data::combat::text(r, "target")?;
+        let steam_party = state.steam_qualification.is_some() && performer.key.side == target.key.side
+            && (scope == "performer_group" || scope == "performer_group_other" && performer.key != target.key);
+        if !(matches!(scope, "performer" | "target") || steam_party)
             || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
             || number(r, "stealth")? != 1.0
         {
@@ -1502,12 +1558,42 @@ fn apply_operation(
     if state.steam_qualification.is_some() && r.param("buff_type").is_some() && r.param("buff_amount").is_some() {
         return crate::stat_effect::steam_typed_buff(state, game, skill, p, &performer, &target, r);
     }
-    if state.input_context.boss_rules() && r.param("initiative_change").is_some() {
-        let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue"];
+    if state.steam_qualification.is_some()
+        && r.param("initiative_change").is_some() && number(r, "initiative_change")? > 0.0
+    {
+        let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
+            "apply_once", "has_description", "curio_result_type"];
         let change = number(r, "initiative_change")?;
-        if performer.key != target.key || performer.hero.is_some()
-            || dd_data::combat::text(r, "target")? != "performer"
-            || !flag(r, "queue")? || !change.is_finite() || change > -1.0
+        if !change.is_finite() || change.fract() != 0.0 || change > u32::MAX as f32
+            || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
+        {
+            return Err("无法预测: alternate positive initiative change".into());
+        }
+        let threshold = p.base_chance(r)?;
+        let roll = adjusted_roll(game, r, p)?;
+        let accepted = threshold > roll;
+        if accepted {
+            crate::initiative::add_effect_turns(state, game, &target, change as u32)?;
+        }
+        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: roll,
+            threshold, accepted, stress_before: None, stress_after: None, buff: None });
+    }
+    if (state.input_context.boss_rules() || state.steam_qualification.is_some())
+        && r.param("initiative_change").is_some() && number(r, "initiative_change")? < 0.0
+    {
+        let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
+            "apply_once", "has_description"];
+        let change = number(r, "initiative_change")?;
+        let scope = dd_data::combat::text(r, "target")?;
+        let monster_self = state.input_context.boss_rules()
+            && performer.key == target.key && performer.hero.is_none()
+            && scope == "performer" && flag(r, "queue")?;
+        let hero_ally = state.steam_qualification.is_some()
+            && performer.hero.is_some() && target.hero.is_some()
+            && performer.key.side == target.key.side && performer.key != target.key
+            && matches!(scope, "performer_group_other" | "performer_group" | "target")
+            && state.current_actor()?.key != target.key;
+        if !(monster_self || hero_ally) || !change.is_finite() || change > -1.0
             || change <= i32::MIN as f32 || change.fract() != 0.0
             || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         {
@@ -1517,7 +1603,7 @@ fn apply_operation(
         let roll = adjusted_roll(game, r, p)?;
         let accepted = threshold > roll;
         if accepted {
-            crate::initiative::remove_monster_turns(state, target.key, (-change) as u32)?;
+            crate::initiative::remove_turns(state, target.key, (-change) as u32)?;
         }
         return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
             threshold, accepted, stress_before: None, stress_after: None, buff: None });
@@ -1690,6 +1776,7 @@ fn apply_operation(
         "dot_irresistible",
         "duration",
         "healstress",
+        "has_description",
         "on_hit",
         "on_miss",
         "queue",

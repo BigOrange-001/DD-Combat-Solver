@@ -309,9 +309,8 @@ const RIPOSTE_STATS: [&str; 10] = [
 pub(crate) fn buff_rows(record: &dd_data::darkest::Record, duration: i32) -> Result<Vec<crate::native_tree::Node>, String> {
     // Original4acc06 constructs status26 first, then4aa967 constructs the
     // stat rows with rule25, regardless of source or finite duration.
-    let effect = record.param("riposte_effect")
-        .map(|_| dd_data::combat::text(record, "riposte_effect"))
-        .transpose()?.unwrap_or("");
+    let effect = record.param("riposte_effect").and_then(|p| p.values.first())
+        .map_or("", |value| value.text.as_str());
     let mut rows = vec![stat_buff_node(26, effect, 1.0, duration, 14, 0, "")];
     for stat in RIPOSTE_STATS {
         for (suffix, kind) in [("add", 2), ("multiply", 3)] {
@@ -322,6 +321,15 @@ pub(crate) fn buff_rows(record: &dd_data::darkest::Record, duration: i32) -> Res
                     rows.push(stat_buff_node(kind, stat, amount, duration, 14, 25, ""));
                 }
             }
+        }
+    }
+    if record.param("buff_duration_type").is_some() {
+        let timing = dd_data::combat::text(record, "buff_duration_type")?;
+        if !matches!(timing, "after_turn" | "before_turn" | "combat_end" | "quest_end") {
+            return Err("无法预测: unsupported Riposte duration event".into());
+        }
+        for row in &mut rows {
+            row.at_mut("duration_type")?.set(crate::native_schema::Value::String(timing.into()))?;
         }
     }
     Ok(rows)
@@ -349,6 +357,8 @@ pub fn apply(
         "riposte_validate",
         "riposte_effect",
         "queue",
+        "has_description",
+        "buff_duration_type",
     ];
     let friendly_grant = performer.hero.is_none() && target.hero.is_none()
         && performer.key.side == target.key.side

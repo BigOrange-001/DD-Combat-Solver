@@ -266,9 +266,13 @@ pub(crate) fn actor_dot(g: &GameData, id: &str) -> Result<crate::special::ActorD
             let raw: Library =
                 serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
             for e in raw.entries.into_iter().filter(|e| e.id == id) {
-                if e.update_duration_type != "after_turn_attack" {
-                    return Err("unsupported actor DoT update clock".into());
-                }
+                use crate::special::ActorDotClock;
+                let clock = match e.update_duration_type.as_str() {
+                    "after_turn_attack" => ActorDotClock::Attack,
+                    "after_turn_attack_kill" => ActorDotClock::AttackKill,
+                    "after_turn_friendly" => ActorDotClock::Friendly,
+                    _ => return Err("unsupported actor DoT update clock".into()),
+                };
                 for name in e
                     .duration_elements
                     .iter()
@@ -284,6 +288,7 @@ pub(crate) fn actor_dot(g: &GameData, id: &str) -> Result<crate::special::ActorD
                 }
                 let def = crate::special::ActorDot {
                     id: e.id,
+                    clock,
                     stages: e
                         .duration_elements
                         .into_iter()

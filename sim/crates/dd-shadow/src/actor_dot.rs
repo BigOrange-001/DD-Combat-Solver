@@ -17,7 +17,8 @@ pub(crate) fn attach(
     source: &Actor,
     target: &Actor,
 ) -> Result<Applied, String> {
-    let allowed = ["name", "target", "chance", "actor_dot", "on_hit", "on_miss", "queue", "apply_once"];
+    let allowed = ["name", "target", "chance", "actor_dot", "on_hit", "on_miss", "queue", "apply_once",
+        "curio_result_type", "has_description"];
     if raw.params.iter().any(|item| !allowed.contains(&item.name.as_str())) {
         return Err("无法预测: ActorDot attachment has additional operations".into());
     }
@@ -61,7 +62,6 @@ fn word(row: &Node, field: &str) -> Result<u32, String> {
 }
 
 pub(crate) fn finish_turn(state: &mut BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
-    use crate::action_context::ActorDotClock;
     use dd_rng_exact::trace::Call;
 
     let path = format!("{}/actor_dot", actor.actor_path);
@@ -89,9 +89,7 @@ pub(crate) fn finish_turn(state: &mut BattleState, game: &GameData, actor: &Acto
         let id = game.effects.records_keyed("effect").filter_map(|effect| text(effect, "actor_dot").ok())
             .find(|id| dd_data::dson013::hash(id) == hash).ok_or("unknown original ActorDot ID")?;
         let definition = game.actor_dot(id)?;
-        // The installed ActorDot definitions parsed by GameData have
-        // update_duration_type=after_turn_attack (type 1).
-        if clock != ActorDotClock::Attack {
+        if clock != definition.clock {
             continue;
         }
         let duration = word(row, "duration")?;

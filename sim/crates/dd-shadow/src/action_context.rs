@@ -166,21 +166,14 @@ impl InputContext {
         self.attack_comment_history.as_deref()
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActorDotClock {
-    Friendly,
-    Attack,
-    AttackKill,
-}
+pub(crate) use dd_data::special::ActorDotClock;
 
-impl ActorDotClock {
-    pub(crate) fn from_flags(friendly: u8, killed: u8) -> Option<Self> {
-        match (friendly, killed) {
-            (1, 0 | 1) => Some(Self::Friendly),
-            (0, 0) => Some(Self::Attack),
-            (0, 1) => Some(Self::AttackKill),
-            _ => None,
-        }
+pub(crate) fn actor_dot_clock(friendly: u8, killed: u8) -> Option<ActorDotClock> {
+    match (friendly, killed) {
+        (1, 0 | 1) => Some(ActorDotClock::Friendly),
+        (0, 0) => Some(ActorDotClock::Attack),
+        (0, 1) => Some(ActorDotClock::AttackKill),
+        _ => None,
     }
 }
 
@@ -535,7 +528,7 @@ pub(crate) fn record_use_for(
             invalidating: skill.tactical.stall_invalidating,
             actor,
             skill_hash:Some(dd_data::dson013::hash(&skill.id)),cursor:Some(state.context.cursor),
-            actor_dot_clock: ActorDotClock::from_flags(u8::from(skill.target.friendly), 0),
+            actor_dot_clock: actor_dot_clock(u8::from(skill.target.friendly), 0),
         });
     }
 }
