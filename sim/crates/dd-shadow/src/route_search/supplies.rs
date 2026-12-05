@@ -573,7 +573,7 @@ pub(super) fn checkpoint_active_supplies(state: &BattleState, hero: &Actor) -> O
 
 pub(super) fn dangerous(route: &Route) -> bool {
     route.harm() != (0, 0, 0, 0, 0) || route.summary.heroes.iter().any(|hero| {
-        hero.stress >= 85 || hero.view["hp_max"].as_f64().is_some_and(|max|
+        hero.stress >= 85 || hero.view.hp_max.is_some_and(|max|
             max > 0.0 && f64::from(hero.hp_tenths) <= max * 10.0 / 3.0)
     })
 }

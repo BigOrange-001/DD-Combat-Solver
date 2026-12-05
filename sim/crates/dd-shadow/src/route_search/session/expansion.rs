@@ -266,9 +266,9 @@ impl Search<'_> {
         if cancelled() {
             return None;
         }
-        let phases = 1 + route.state.input_context.monster_death_class_changes;
+        let phases = 1 + route.state().input_context.monster_death_class_changes;
         let depth = self.scale.depth(route.tail.is_some()).saturating_mul(phases);
-        if !self.settings.allows_round(route.state.source_runtime.round, route.summary.round) {
+        if !self.settings.allows_round(route.state().source_runtime.round, route.summary.round) {
             return Some(Expansion::RoundLimit);
         }
         if self.settings.round_limit.is_none() && !self.scale.is_farm() && route.legs.len() >= depth {
@@ -286,7 +286,7 @@ impl Search<'_> {
             actions: ops,
             skipped: mut reasons,
             matrix,
-        } = match choices(&route.state, self.game, route.legs.is_empty(), can_pass) {
+        } = match choices(route.state(), self.game, route.legs.is_empty(), can_pass) {
             Ok(choices) => choices,
             Err(reason) => return Some(Expansion::Refused(reason)),
         };
@@ -298,11 +298,14 @@ impl Search<'_> {
         } else {
             None
         };
-        let attempt = |op: Choice, supplies: &[supplies::Supply]| {
+        let player_targets = route.state().actors.iter().any(|actor| actor.key.side == Side::Monsters
+            && actor.definition.skills.iter().any(|skill| skill.tactical.boss.user_selected));
+        let attempt = |op: Choice, supplies: &[supplies::Supply], prepared: Option<&PreparedSupplies>| {
             let is_move = matches!(op, Choice::Move(_));
             let cutoff = || self.timed_out() || parallel.is_some_and(|stop| stop.load(Ordering::Relaxed));
-            let follow = |targets: &[ActorKey]| grow_with_monster_targets(route, op.clone(), &matrix,
-                self.game, self.resolver, self.boss, self.settings, only_move_or_pass, supplies, targets);
+            let mut fork = None;
+            let mut follow = |targets: &[ActorKey]| grow_prepared(route, op.clone(), &matrix,
+                self.game, self.resolver, self.boss, self.settings, only_move_or_pass, supplies, targets, prepared, false, player_targets.then_some(&mut fork));
             if cutoff() { return (is_move, Outcomes::TimedOut); }
             let allowed = match follow(&[]) {
                 Ok(route) => return (is_move, Outcomes::One(Ok(route))),
@@ -361,7 +364,7 @@ impl Search<'_> {
                     if stopped.load(Ordering::Relaxed) {
                         (false, Outcomes::TimedOut)
                     } else {
-                        attempt(op.clone(), &[])
+                        attempt(op.clone(), &[], None)
                     }
                 })
                 .collect();
@@ -375,7 +378,7 @@ impl Search<'_> {
                 if cancelled() {
                     return None;
                 }
-                if !record(attempt(op.clone(), &[])) {
+                if !record(attempt(op.clone(), &[], None)) {
                     break;
                 }
             }
@@ -387,7 +390,7 @@ impl Search<'_> {
             && try_pass(safe_move, only_move_or_pass, stalling)
             && let Some(pass) = pass.clone()
         {
-            let (_, outcomes) = attempt(pass, &[]);
+            let (_, outcomes) = attempt(pass, &[], None);
             timed_out |= outcomes.consume(|result| {
                 count += 1;
                 match result {
@@ -400,21 +403,23 @@ impl Search<'_> {
             && children.iter().filter(|child| child.stop.is_none()).all(supplies::dangerous);
         if !timed_out && (self.boss || supplies::dangerous(route) || forecast_risk) {
             use supplies::Supply;
-            let carries_crimson_supply = route.state.party.slots.iter().any(|slot| {
+            let carries_crimson_supply = route.state().party.slots.iter().any(|slot| {
                 slot.item.as_ref().is_some_and(|item| item.item_type == "estate"
                     && matches!(item.id.as_str(), "the_blood" | "the_cure"))
             });
-            let vampire = carries_crimson_supply && route.state.current_actor()
-                .is_ok_and(|hero| self.resolver.hero_vampire(&route.state, hero).unwrap_or(false));
+            let vampire = carries_crimson_supply && route.state().current_actor()
+                .is_ok_and(|hero| self.resolver.hero_vampire(route.state(), hero).unwrap_or(false));
             let available = [Supply::HolyWater, Supply::DogTreats, Supply::Bandage, Supply::Antivenom,
                              Supply::SnakeScale, Supply::TheBlood, Supply::TheCure]
                 .into_iter()
                 .filter(|supply| vampire || !matches!(supply, Supply::TheBlood | Supply::TheCure))
-                .filter(|supply| supply.available(&route.state, self.game, self.settings))
+                .filter(|supply| supply.available(route.state(), self.game, self.settings))
                 .collect::<Vec<_>>();
             for bits in 1..(1 << available.len()) {
                 let items = available.iter().enumerate().filter_map(|(index, &supply)|
                     (bits & (1 << index) != 0).then_some(supply)).collect::<Vec<_>>();
+                if self.timed_out() { timed_out = true; break; }
+                let prepared = prepare_supplies(route, self.game, &items, false);
                 let mut safe_move_with_items = false;
                 for choice in ops.iter().chain(&pass) {
                     if cancelled() { return None; }
@@ -423,7 +428,10 @@ impl Search<'_> {
                     {
                         continue;
                     }
-                    let (is_move, outcomes) = attempt(choice.clone(), &items);
+                    let (is_move, outcomes) = match &prepared {
+                        Ok(prepared) => attempt(choice.clone(), &items, prepared.as_ref()),
+                        Err(reason) => (false, Outcomes::One(Err(reason.clone()))),
+                    };
                     if outcomes.consume(|result| {
                         count += 1;
                         match result {
@@ -514,14 +522,16 @@ impl Search<'_> {
         let mut frontier = vec![if prefix_len == 0 {
             root()
         } else {
-            let legs = best.legs[..prefix_len].to_vec();
-            let prefix = &legs[prefix_len - 1];
-            let state = Arc::clone(&prefix.after);
+            let legs = best.legs.prefix(prefix_len);
+            let prefix = legs.last().unwrap();
+            let state = Arc::clone(&prefix.playback().after);
             let (_, lasting, doors, deathblow_checks, afflictions) = prefix.harm;
             let summary = summary(&state, self.resolver, None)?;
             let tail = (!self.boss && summary.enemies == 1).then(|| Tail::new(&summary));
             Route {
-                state,
+                active: Some(state),
+                loot_inventory: None,
+                farm_boss_won: false,
                 summary,
                 legs,
                 lasting,
@@ -556,7 +566,7 @@ impl Search<'_> {
                         && (child.summary.hp() - best.summary.hp()).abs() <= LOOT_HP_TOLERANCE
                         && (child.summary.stress() - best.summary.stress()).abs() <= LOOT_STRESS_TOLERANCE
                     {
-                        finished.push(child);
+                        finished.push(child.archived());
                     }
                 }
             }
@@ -571,7 +581,7 @@ impl Search<'_> {
                     if frontier.len() == tail_width {
                         break;
                     }
-                    if seeds.insert(child.state.rng.state("Rules")?) {
+                    if seeds.insert(child.state().rng.state("Rules")?) {
                         frontier.push(child);
                     } else if repeated.len() < tail_width {
                         repeated.push(child);
@@ -594,10 +604,10 @@ impl Search<'_> {
         cancelled: &impl Fn() -> bool,
         first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
-        if root.state.input_context.farm_wave.is_some() {
+        if root.state().input_context.farm_wave.is_some() {
             let search = Search { scale: Scale::Farm(self.settings.search_width), ..*self };
             let mut phases = Vec::new();
-            if root.state.input_context.farm_boss_search.is_some() {
+            if root.state().input_context.farm_boss_search.is_some() {
                 // Give the direct-boss search an opening pass. Leave the
                 // original pruning policy its own pass and share one deadline
                 // and memory budget across both.
@@ -632,7 +642,7 @@ impl Search<'_> {
         let has_safe_ending = |phases: &[Explored]| {
             phases.iter().any(|phase| phase.finished.iter().any(Route::safe_ending))
         };
-        let steam = self.adaptive_search && root.state.steam_qualification.is_some();
+        let steam = self.adaptive_search && root.state().steam_qualification.is_some();
         let mut extra_seed = seed;
         if !boundary.is_empty() && !self.memory.hit_limit() {
             // Resume the simulated battle and RNG at each cutoff. Give these
@@ -696,9 +706,9 @@ impl Search<'_> {
         let boss = self.boss;
         let settings = self.settings;
         let capped = settings.round_limit.is_some();
-        let first_round = frontier.first().map_or(0, |route| route.state.source_runtime.round);
+        let first_round = frontier.first().map_or(0, |route| route.state().source_runtime.round);
         let farm = self.scale.is_farm();
-        let farm_boss_start = frontier.first().filter(|route| route.state.input_context.farm_boss_search.is_some())
+        let farm_boss_start = frontier.first().filter(|route| route.state().input_context.farm_boss_search.is_some())
             .map(|route| route.summary.battle_loss());
         let deferred_width = match self.scale {
             Scale::Classic => 12,
@@ -714,9 +724,9 @@ impl Search<'_> {
         let mut partial = Vec::new();
         let mut deferred = Vec::new();
         let mut refusals = BTreeSet::new();
-        let opening_end = frontier.first().map_or(0, |route| route.state.source_runtime.round.saturating_add(2));
+        let opening_end = frontier.first().map_or(0, |route| route.state().source_runtime.round.saturating_add(2));
         let steam = self.adaptive_search
-            && frontier.first().is_some_and(|route| route.state.steam_qualification.is_some());
+            && frontier.first().is_some_and(|route| route.state().steam_qualification.is_some());
         let mut attempts = 0;
         let mut merged = 0;
         let mut opening_pruned = BTreeSet::new();
@@ -803,7 +813,7 @@ impl Search<'_> {
                                 farm_finish_reported = true;
                             }
                             safe_ending_found |= child.safe_ending();
-                            finished.push(child);
+                            finished.push(child.archived());
                         }
                         continue;
                     }
@@ -834,7 +844,7 @@ impl Search<'_> {
             }
             if !capped && let Some(baseline) = farm_boss_start
                 && finished.iter().any(|ending| ending.safe_ending()
-                    && crate::farm_wave::boss_search_defeated(&ending.state)
+                    && ending.farm_boss_won
                     && ending.summary.battle_loss() <= baseline)
             {
                 break;
