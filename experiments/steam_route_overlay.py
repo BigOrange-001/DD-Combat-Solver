@@ -61,7 +61,6 @@ class SearchDecision(NamedTuple):
     snapshot: tuple
     settings: dict
     generation: int
-    pass_button: dict | None
 
 
 def search_restart_details(before, after, requested, current):
@@ -69,11 +68,10 @@ def search_restart_details(before, after, requested, current):
     new_runtime, new_history, new_observation = after
     changes = {
         "observation": sorted(name for name in old_observation.keys() | new_observation.keys()
-                              if name not in ("runtime_sha256", "history_sha256", "pass_button")
+                              if name not in ("runtime_sha256", "history_sha256", "pass_button", "selection")
                               and old_observation.get(name) != new_observation.get(name)),
         "runtime_changed": old_runtime != new_runtime,
         "history_changed": old_history != new_history,
-        "pass_button_changed": requested.pass_button != current.pass_button,
         "settings": sorted(name for name in requested.settings.keys() | current.settings.keys()
                            if requested.settings.get(name) != current.settings.get(name)),
     }
@@ -584,9 +582,11 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             if struct.unpack_from("<Q", sample[0], 40)[0] != battle_root:
                                 raise ValueError("读取期间战斗发生变化。")
                             selected = sample[2]["selection"]
-                            if selected["phase"] != phase or not sample[2]["selected_hero_ready"]:
+                            if not sample[2]["selected_hero_ready"]:
                                 raise ValueError("采集时英雄行动点还未就绪。")
                             if playback is not None or start_request is not None:
+                                if selected["phase"] != phase:
+                                    raise ValueError("采集时英雄行动点还未就绪。")
                                 hero_turn = {
                                     "round": sample[2]["battle"]["round"],
                                     "cursor": sample[2]["battle"]["cursor"],
@@ -610,20 +610,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             if explicit_profile is None and root != profile_root:
                                 profile = find_profile(sample)
                                 profile_root = root
-                            key = route_search_snapshot_key(sample, loot_preview=settings["loot_preview"])
-                            button = sample[2]["pass_button"]
-                            if button is None and playback is None:
-                                # A failed UI read is not evidence of a disabled
-                                # button. Keep the last observed value for this
-                                # position's search key only; pass the actual
-                                # capture to the worker and to native playback.
-                                for previous in (candidate, requested, completed):
-                                    if (previous is not None and previous.pass_button is not None
-                                            and previous.generation == generation
-                                            and previous.settings == settings and previous.snapshot == key):
-                                        button = previous.pass_button
-                                        break
-                            decision = SearchDecision(key, settings, generation, button)
+                            key = route_search_snapshot_key(sample, loot_preview=settings["loot_preview"],
+                                                            verify_playback=playback is not None)
+                            decision = SearchDecision(key, settings, generation)
                     elif probe:
                         raise ValueError("等待单机战役的英雄选择技能或目标。")
                     elif phase and visible is not None and (pending is None or requested_playback is not None):

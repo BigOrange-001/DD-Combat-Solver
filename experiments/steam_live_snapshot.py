@@ -36,6 +36,8 @@ BATTLE_OFFSET = 0x4898
 I2_SIZE = 374736
 H1_SIZE = 205804
 H2_SIZE = H1_SIZE + 24 + 1024 * 0x90
+HISTORY_HERO_AT = 108
+HISTORY_HERO_BYTES = 6428
 BAG_STRIDE = 0x5A8
 BAG_VECTOR_AT = 136
 BAG_ROWS_AT = 4048
@@ -1179,7 +1181,7 @@ def capture_history(memory, runtime):
             continue
         if not hero:
             raise ValueError("己方队伍包含不受支持的非英雄单位。")
-        offset = 108 + hero_count * 6428
+        offset = HISTORY_HERO_AT + hero_count * HISTORY_HERO_BYTES
         selected, = memory.unpack("<Q", actor + 0x8E0)
         name = b""
         if selected:
@@ -1261,7 +1263,21 @@ def read_decision(memory, *, history=True, observation=True, pass_button=True):
     return data, captured_history, captured_battle
 
 
-def route_search_snapshot_key(sample, *, loot_preview):
+def route_search_actor_key(actor):
+    # The active hero's aiming-only Buffs and their allocation counter can
+    # change with menu selection. Keep every remaining Buff in storage order.
+    buffs = actor["buffs"]
+    retained = [index for index, buff in enumerate(buffs) if buff["source"] != 2]
+    stride = BUFF_STRIDE * 2  # Two hex characters per byte.
+    storage = actor["buff_storage_hex"]
+    return dict(actor, actor={name: value for name, value in actor["actor"].items()
+                              if name != "buff_group_next_guid"},
+                buffs=[buffs[index] for index in retained], buff_count=len(retained),
+                buff_storage_hex="".join(storage[index * stride:(index + 1) * stride]
+                                         for index in retained))
+
+
+def route_search_snapshot_key(sample, *, loot_preview, verify_playback):
     """Identify route inputs while keeping exact captures for import."""
     runtime, history, observation = sample
     count = word(runtime, BAG_VECTOR_AT + 16)
@@ -1283,11 +1299,31 @@ def route_search_snapshot_key(sample, *, loot_preview):
     # inventory-capacity scoring. The positions of those slots do not matter.
     capacity = count if loot_preview else None
     battle = {key: value for key, value in observation.items()
-              if key not in ("runtime_sha256", "history_sha256", "pass_button")}
+              if key not in ("runtime_sha256", "history_sha256")}
+    runtime_header = runtime[:48]
+    history_header = history[:40]
+    history_body = (history[104:],)
+    if not verify_playback:
+        active_guid = battle.pop("selection")["actor_guid"]
+        battle.pop("pass_button")
+        battle["actors"] = [
+            route_search_actor_key(actor) if actor["side"] == 0 and actor["guid"] == active_guid else actor
+            for actor in battle["actors"]
+        ]
+        hero_count = word(history, 104)
+        active_history = next((at for at in range(HISTORY_HERO_AT, HISTORY_HERO_AT + hero_count * HISTORY_HERO_BYTES,
+                                                  HISTORY_HERO_BYTES)
+                               if word(history, at + 8) == active_guid), None)
+        if active_history is None:
+            raise ValueError("行动历史缺少当前英雄。")
+        # I2 and H2 repeat the menu phase. Only the active hero's selected
+        # skill pointer and name are menu state; preserve traits and all uses.
+        runtime_header = runtime[:16] + runtime[20:48]
+        history_header = history[:24] + history[28:40]
+        history_body = (history[104:active_history + 12], history[active_history + 148:])
     # The full wrapped Rules object binds I2 to H2 at import. Simulation only
     # reads the seed at object offset 8. Compare it once and keep Battle's seed
-    # in the runtime header. Pass availability is tracked separately by the
-    # observer because an unreadable UI button does not invalidate a capture.
-    return (runtime[:48], runtime[56:60], runtime[112:BAG_VECTOR_AT],
+    # in the runtime header.
+    return (runtime_header, runtime[56:60], runtime[112:BAG_VECTOR_AT],
             runtime[BAG_VECTOR_AT + 24:BAG_ROWS_AT], capacity, sorted(stacks),
-            pooled, history[:40], history[104:], battle)
+            pooled, history_header, history_body, battle)
