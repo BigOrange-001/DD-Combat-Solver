@@ -1262,7 +1262,7 @@ def read_decision(memory, *, history=True, observation=True, pass_button=True):
 
 
 def route_search_snapshot_key(sample, *, loot_preview):
-    """Keep exact captures for import, but ignore which slot held each item."""
+    """Identify route inputs while keeping exact captures for import."""
     runtime, history, observation = sample
     count = word(runtime, BAG_VECTOR_AT + 16)
     stacks = []
@@ -1282,6 +1282,12 @@ def route_search_snapshot_key(sample, *, loot_preview):
     # With loot enabled, keep the stack sizes and available slot count for
     # inventory-capacity scoring. The positions of those slots do not matter.
     capacity = count if loot_preview else None
-    battle = {key: value for key, value in observation.items() if key != "runtime_sha256"}
-    return (runtime[:BAG_VECTOR_AT], runtime[BAG_VECTOR_AT + 24:BAG_ROWS_AT],
-            capacity, sorted(stacks), pooled, history, battle)
+    battle = {key: value for key, value in observation.items()
+              if key not in ("runtime_sha256", "history_sha256", "pass_button")}
+    # The full wrapped Rules object binds I2 to H2 at import. Simulation only
+    # reads the seed at object offset 8. Compare it once and keep Battle's seed
+    # in the runtime header. Pass availability is tracked separately by the
+    # observer because an unreadable UI button does not invalidate a capture.
+    return (runtime[:48], runtime[56:60], runtime[112:BAG_VECTOR_AT],
+            runtime[BAG_VECTOR_AT + 24:BAG_ROWS_AT], capacity, sorted(stacks),
+            pooled, history[:40], history[104:], battle)

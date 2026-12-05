@@ -16,6 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
+from typing import NamedTuple
 import winreg
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -45,6 +46,8 @@ LOCAL_WORKER = BINARIES / "steam-overlay/steam-route-worker.exe"
 WORKER = LOCAL_WORKER if LOCAL_WORKER.is_file() else SHARED / "rust-target/release/steam-route-worker.exe"
 HUD_DLL = BINARIES / "steam-hud/dbghelp.dll"
 DECISION_SETTLE = .45
+# A temporary input or UI change must not discard a running route search.
+SEARCH_CHANGE_SETTLE = 2.0
 PLAYBACK_SETTLE = .05
 PLAYBACK_POLL = .02
 BOUNDARY_GRACE = .65
@@ -52,6 +55,36 @@ BOUNDARY_GRACE = .65
 
 class WorkerExited(RuntimeError):
     pass
+
+
+class SearchDecision(NamedTuple):
+    snapshot: tuple
+    settings: dict
+    generation: int
+    pass_button: dict | None
+
+
+def search_restart_details(before, after, requested, current):
+    old_runtime, old_history, old_observation = before
+    new_runtime, new_history, new_observation = after
+    changes = {
+        "observation": sorted(name for name in old_observation.keys() | new_observation.keys()
+                              if name not in ("runtime_sha256", "history_sha256", "pass_button")
+                              and old_observation.get(name) != new_observation.get(name)),
+        "runtime_changed": old_runtime != new_runtime,
+        "history_changed": old_history != new_history,
+        "pass_button_changed": requested.pass_button != current.pass_button,
+        "settings": sorted(name for name in requested.settings.keys() | current.settings.keys()
+                           if requested.settings.get(name) != current.settings.get(name)),
+    }
+    rng = {}
+    for name, offset in (("Battle", 28), ("Rules", 56)):
+        expected = struct.unpack_from("<I", old_runtime, offset)[0]
+        observed = struct.unpack_from("<I", new_runtime, offset)[0]
+        if expected != observed:
+            rng[name] = {"before": expected, "after": observed}
+    return dict(changes, rng=rng, turn=new_observation["selection"],
+                round=new_observation["battle"]["round"], cursor=new_observation["battle"]["cursor"])
 
 
 def record_worker_exit(worker, scratch, request, observation, elapsed, storage_error):
@@ -406,6 +439,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
     saved_settings = load_settings(SETTINGS)
     failure_log = WORK / "steam-overlay/route-failures.jsonl"
     assumption_log = failure_log.with_name("prediction-assumptions.jsonl")
+    restart_log = failure_log.with_name("search-restarts.jsonl")
     settlement = None if probe or verify_window else FarmSettlement(
         lambda kind, **details: record_route_failure(
             failure_log.with_name("farm-settlement.jsonl"), kind, **details))
@@ -432,6 +466,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                     )
             pending = None
             pending_first_plan = None
+            requested = None
             requested_sample = None
             completed = None
             verified_playback = None
@@ -450,6 +485,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
             retry_decision = None
             checkpoint_retry_at = 0
             generation = 0
+            generation_reason = None
             sequence = 0
             capture_timeout = saved_settings["search_seconds"] + 45
             deadline = time.monotonic() + capture_timeout
@@ -483,6 +519,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         server.set_auto(False, "已停止自动执行。")
                     if command[0] == "recalculate":
                         generation += 1
+                        generation_reason = "recalculate"
                         halted = None
                         completed = visible = previous_published = preview_turn = None
                         publish_search_wait(server)
@@ -513,6 +550,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                     if (phase and root != battle_root) or (boundary_lost and battle_root is not None):
                         if battle_root is not None:
                             generation += 1
+                            generation_reason = "battle_boundary"
                         if phase and playback is None and server is not None:
                             server.set_auto(False, None)
                         battle_root = root if phase else None
@@ -545,10 +583,10 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             sample = read_decision(memory, pass_button=needs_pass)
                             if struct.unpack_from("<Q", sample[0], 40)[0] != battle_root:
                                 raise ValueError("读取期间战斗发生变化。")
+                            selected = sample[2]["selection"]
+                            if selected["phase"] != phase or not sample[2]["selected_hero_ready"]:
+                                raise ValueError("采集时英雄行动点还未就绪。")
                             if playback is not None or start_request is not None:
-                                selected = sample[2]["selection"]
-                                if selected["phase"] != phase or not sample[2]["selected_hero_ready"]:
-                                    raise ValueError("采集时英雄行动点还未就绪。")
                                 hero_turn = {
                                     "round": sample[2]["battle"]["round"],
                                     "cursor": sample[2]["battle"]["cursor"],
@@ -573,10 +611,22 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 profile = find_profile(sample)
                                 profile_root = root
                             key = route_search_snapshot_key(sample, loot_preview=settings["loot_preview"])
-                            decision = key, settings, generation
+                            button = sample[2]["pass_button"]
+                            if button is None and playback is None:
+                                # A failed UI read is not evidence of a disabled
+                                # button. Keep the last observed value for this
+                                # position's search key only; pass the actual
+                                # capture to the worker and to native playback.
+                                for previous in (candidate, requested, completed):
+                                    if (previous is not None and previous.pass_button is not None
+                                            and previous.generation == generation
+                                            and previous.settings == settings and previous.snapshot == key):
+                                        button = previous.pass_button
+                                        break
+                            decision = SearchDecision(key, settings, generation, button)
                     elif probe:
                         raise ValueError("等待单机战役的英雄选择技能或目标。")
-                    elif phase and visible is not None:
+                    elif phase and visible is not None and (pending is None or requested_playback is not None):
                         server.publish(visible["status"], data=dict(
                             visible, battle_progress="resolving", live_turn=preview_turn))
                     elif battle_root is None:
@@ -597,7 +647,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if reason != last_capture_error:
                             record_route_failure(failure_log, "capture", pid=memory.pid, reason=reason, phase=phase)
                             last_capture_error = reason
-                        if playback is None:
+                        if playback is None and (pending is None or pending.done()):
                             server.publish("unavailable", reason)
                 if pending is None and worker.poll() is None:
                     hint = profile if explicit_profile or decision is not None else None
@@ -615,8 +665,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             warmed = hint
                         except (OSError, ValueError):
                             pass
-                if decision is not None and decision != candidate:
-                    candidate, candidate_since = decision, now
+                observed_at = time.monotonic()
+                if decision != candidate:
+                    candidate, candidate_since = decision, observed_at
                 if start_request is not None:
                     expected, route, requested_root = start_request
                     try:
@@ -625,8 +676,8 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if decision is not None and hero_turn is not None:
                             if not Playback.same_turn(hero_turn, expected):
                                 raise ValueError("当前行动已更换，请重新选择路线。")
-                            playback = Playback(route, root, decision[1]["search_seconds"],
-                                                decision[1]["supply_policy"],
+                            playback = Playback(route, root, decision.settings["search_seconds"],
+                                                decision.settings["supply_policy"],
                                                 profile_snapshot=lambda: playback_profile(profile))
                             halted = None
                             start_request = None
@@ -636,17 +687,27 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         server.set_auto(False, str(error))
                 expected_checkpoints = playback.expected_checkpoints(hero_turn, phase) if playback else []
                 playback_position = (playback.index, playback.stage) if playback else None
-                decision_age = now - candidate_since if decision is not None else 0
+                decision_age = observed_at - candidate_since if decision is not None else 0
                 settled = decision is not None and decision_age >= DECISION_SETTLE
                 stable = decision is not None and (bool(expected_checkpoints) or settled
                     or (playback is not None and decision_age >= PLAYBACK_SETTLE))
                 if pending is not None:
-                    superseded = (generation != requested[2]
-                                  or requested_playback is not playback
-                                  or requested_position != playback_position
-                                  or stable and decision != requested)
+                    restart_reason = None
+                    if generation != requested.generation:
+                        restart_reason = generation_reason
+                    elif requested_playback is not playback or requested_position != playback_position:
+                        restart_reason = "playback_changed"
+                    elif decision is not None and decision != requested and (
+                            stable if requested_playback is not None else decision_age >= SEARCH_CHANGE_SETTLE):
+                        restart_reason = "decision_changed"
+                    superseded = restart_reason is not None
                     if superseded and not cancel.exists():
                         cancel.touch()
+                        if requested_playback is None:
+                            details = search_restart_details(requested_sample, sample, requested, decision) \
+                                if restart_reason == "decision_changed" else {}
+                            record_route_failure(restart_log, "search_restart", pid=memory.pid,
+                                                 sequence=sequence, reason=restart_reason, **details)
                     if (server is not None and requested_playback is None and not superseded
                             and decision == requested and halted != decision and not cancel.exists()
                             and not pending_farm.empty()):
@@ -674,7 +735,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         stop(worker)
                     cancelled = cancel.exists()
                     if (server is not None and requested_playback is None and not pending_timeout_reason
-                            and (cancelled or pending.done() and decision != requested)):
+                            and cancelled):
                         manual_stop = halted == requested and not superseded
                         current_route = visible if manual_stop or not superseded and decision == requested else None
                         publish_search_wait(server, current_route, live_turn=preview_turn,
@@ -749,7 +810,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 try:
                                     record_playback_sample(failure_log.with_name(f"plan-witness-{sequence % 8}.zip"),
                                                            visible_sample if field else None,
-                                                           requested_sample, profile, report, decision[1])
+                                                           requested_sample, profile, report, decision.settings)
                                     plan_witnesses.add(signature)
                                 except (OSError, ValueError, storage_budget.StorageLimitError) as error:
                                     print(f"无法保存预测失败快照：{error}", file=sys.stderr, flush=True)
@@ -793,13 +854,13 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             inbox.put(plan)
                             wake.set()
 
-                        args = (worker, scratch, sample, memory, sequence, profile, decision[1],
+                        args = (worker, scratch, sample, memory, sequence, profile, decision.settings,
                                 previous_published, expected_checkpoints, verify_only,
                                 playback.replay_interval(hero_turn) if verify_only else None,
                                 pending_loot, farm_first_route)
                         pending = executor.submit(run_worker, *args)
                         pending.add_done_callback(lambda _: wake.set())
-                        pending_timeout = decision[1]["search_seconds"] + 30
+                        pending_timeout = decision.settings["search_seconds"] + 30
                         pending_deadline = None if verify_only else time.monotonic() + pending_timeout
                         pending_timeout_reason = None
                         if visible is None and server is not None:
@@ -867,7 +928,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 record_playback_sample(
                                     diagnostic.with_suffix(".zip"), playback.last_action_sample,
                                     sample if decision else None, profile, report,
-                                    decision[1] if decision else None, rotate_to=oldest,
+                                    decision.settings if decision else None, rotate_to=oldest,
                                     before_profile=playback.last_action_profile,
                                 )
                             except (OSError, ValueError, storage_budget.StorageLimitError) as error:
