@@ -8,6 +8,9 @@ use std::sync::{
 };
 
 const FARM_SEGMENT_STEPS: usize = 20;
+// Removing a proven loser changes which other routes survive a sampled beam.
+// In narrow beams keep the original sampling and risky fallback.
+const INCUMBENT_MIN_WIDTH: u8 = 8;
 pub(super) const MEMORY_LIMIT_REASON: &str = "达到搜索内存预算";
 
 #[cfg(windows)]
@@ -253,6 +256,10 @@ impl Outcomes {
 }
 
 impl Search<'_> {
+    fn use_incumbent_pruning(&self) -> bool {
+        self.track_setups && self.settings.search_width.get() >= INCUMBENT_MIN_WIDTH
+    }
+
     fn time_reason(&self) -> &'static str {
         if self.memory.hit_limit() {
             MEMORY_LIMIT_REASON
@@ -526,7 +533,7 @@ impl Search<'_> {
         // siblings for normal diagnostics. Drop other proven losers before
         // the coordinator collects the entire parallel layer of battle states.
         let before = children.len();
-        if self.track_setups && let Some(best) = self.incumbent_harm {
+        if self.use_incumbent_pruning() && let Some(best) = self.incumbent_harm {
             children.retain(|r| r.ended || r.stop.is_some() || can_match_harm(r, best));
         }
         let incumbent_cuts = before - children.len();
@@ -850,7 +857,7 @@ impl Search<'_> {
             // without storing the risky reserve. That reserve cannot produce
             // a clean finish. If the clean search needs it, repeat the same
             // beam with its original seed and the reserve enabled.
-            let probe = long_fight && !has_safe_ending(&phases)
+            let probe = focused.use_incumbent_pruning() && !has_safe_ending(&phases)
                 && focused.incumbent_harm.is_some_and(|harm| harm.0 == 0)
                 && probe_time >= elapsed;
             let mut retry = false;
@@ -1013,7 +1020,7 @@ impl Search<'_> {
         let mut depth_limited = false;
         let mut timed_out = false;
         while !frontier.is_empty() {
-            if self.track_setups {
+            if self.use_incumbent_pruning() {
                 // Resumed boundaries and delayed alternatives may bypass the
                 // usual next-layer expiry check. Check before simulating actions.
                 let expired = expire_setups(&mut frontier, self.completion_targets.unwrap_or(&[]));
@@ -1117,7 +1124,7 @@ impl Search<'_> {
                                 first_farm_finish(&child, attempts)?;
                                 farm_finish_reported = true;
                             }
-                            if self.track_setups {
+                            if self.use_incumbent_pruning() {
                                 let harm = child.harm();
                                 best_harm = Some(best_harm.map_or(harm, |best| best.min(harm)));
                             }
