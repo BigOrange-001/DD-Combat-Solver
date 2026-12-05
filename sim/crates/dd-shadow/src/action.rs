@@ -1040,7 +1040,7 @@ fn execute(
         let monster_counter = does_damage && skill.tactical.can_be_riposted
             && results.iter().any(|result| next.actors.iter().any(|target| {
                 target.key == result.target && (crate::riposte::steam_monster_counter(&next, target)
-                    || controlled_battle && target.hero.is_some() && crate::riposte::class_skill(target).is_some())
+                    || controlled_battle && target.hero.is_some() && crate::riposte::has_class_entry(target))
             }));
         // A defeated full captor returns its prisoner to the original Party
         // vector before the post-skill critical relief iterates it (Steam 5bd4d6).
