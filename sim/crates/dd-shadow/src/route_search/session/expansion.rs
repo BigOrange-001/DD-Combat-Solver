@@ -784,30 +784,13 @@ impl Search<'_> {
                 recovered_party(phases, &root.summary, self.settings.max_routes.clamp(1, 10), widened)
             } else { None }
         };
-        let long_fight = steam && phases[0].finished.is_empty()
+        let needs_completion = steam && phases[0].finished.is_empty()
             && (phases[0].depth_limited || boundary.iter().any(|r| r.summary.round.saturating_sub(root.summary.round) >= SETUP_ROUNDS));
+        // A narrow ordinary pass is cheap. Preserve the routes it can already
+        // finish before spending the remaining budget on an aggressive scout.
+        let long_fight = needs_completion && self.settings.search_width.get() > 1;
         if long_fight && !self.timed_out() {
-            let targets: Vec<_> = root.state().actors.iter().filter(|actor| actor.key.side == Side::Monsters
-                && actor.hero.is_none() && !actor.is_corpse()).map(|actor| actor.key).collect();
-            let elapsed = self.start.elapsed();
-            let completion = Search { completion_targets: Some(&targets), track_setups: true,
-                budget: elapsed + self.budget.saturating_sub(elapsed) / 3, ..*self };
-            phases.push(completion.explore(vec![root.clone()], workers, seed, false, cancelled)?);
-            let elapsed = self.start.elapsed();
-            let repair_deadline = elapsed + self.budget.saturating_sub(elapsed) / 3;
-            let mut tried = Vec::new();
-            while tried.len() < 3 && self.start.elapsed() < repair_deadline && !self.memory.hit_limit() {
-                let incumbent = phases.iter().flat_map(|p| &p.finished).min_by_key(|r| rank(r));
-                if !tried.is_empty() && incumbent.is_some_and(Route::safe_ending) { break; }
-                let promising = incumbent.or_else(|| boundary.iter().min_by_key(|r| {
-                    (r.harm(), r.summary.enemy_hp, r.summary.battle_loss())
-                }));
-                let Some(route) = promising else { break };
-                let Some((prefix, anchor)) = repair_start(self, &root, route, &targets, &tried, cancelled)? else { break };
-                let repair = Search { anchor: Some(&anchor), budget: repair_deadline, ..completion };
-                phases.push(repair.explore(vec![prefix], workers, seed, false, cancelled)?);
-                tried.push(anchor);
-            }
+            self.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled)?;
         }
         let mut extra_seed = seed;
         if !boundary.is_empty() && !self.memory.hit_limit() {
@@ -873,7 +856,47 @@ impl Search<'_> {
                 phases.push(self.explore(vec![root.clone()], workers, retry_seed, false, cancelled)?);
             }
         }
+        if needs_completion && !long_fight && !self.timed_out()
+            && phases.iter().all(|phase| phase.finished.is_empty())
+        {
+            let fallback = phases.iter().flat_map(|phase| &phase.partial)
+                .min_by_key(|r| (r.harm(), r.summary.enemy_hp, r.summary.battle_loss())).cloned();
+            self.complete_long_fight(&root, fallback.as_slice(), &mut phases, workers, seed, cancelled)?;
+        }
         Ok(phases)
+    }
+
+    fn complete_long_fight(
+        &self,
+        root: &Route,
+        boundary: &[Route],
+        phases: &mut Vec<Explored>,
+        workers: usize,
+        seed: PruningRng,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let targets: Vec<_> = root.state().actors.iter().filter(|actor| actor.key.side == Side::Monsters
+            && actor.hero.is_none() && !actor.is_corpse()).map(|actor| actor.key).collect();
+        let elapsed = self.start.elapsed();
+        let completion = Search { completion_targets: Some(&targets), track_setups: true,
+            budget: elapsed + self.budget.saturating_sub(elapsed) / 3, ..*self };
+        phases.push(completion.explore(vec![root.clone()], workers, seed, false, cancelled)?);
+        let elapsed = self.start.elapsed();
+        let repair_deadline = elapsed + self.budget.saturating_sub(elapsed) / 3;
+        let mut tried = Vec::new();
+        while tried.len() < 3 && self.start.elapsed() < repair_deadline && !self.memory.hit_limit() {
+            let incumbent = phases.iter().flat_map(|p| &p.finished).min_by_key(|r| rank(r));
+            if !tried.is_empty() && incumbent.is_some_and(Route::safe_ending) { break; }
+            let promising = incumbent.or_else(|| boundary.iter().min_by_key(|r| {
+                (r.harm(), r.summary.enemy_hp, r.summary.battle_loss())
+            }));
+            let Some(route) = promising else { break };
+            let Some((prefix, anchor)) = repair_start(self, root, route, &targets, &tried, cancelled)? else { break };
+            let repair = Search { anchor: Some(&anchor), budget: repair_deadline, ..completion };
+            phases.push(repair.explore(vec![prefix], workers, seed, false, cancelled)?);
+            tried.push(anchor);
+        }
+        Ok(())
     }
 
     fn explore(
