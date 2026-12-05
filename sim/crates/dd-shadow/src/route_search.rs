@@ -303,6 +303,11 @@ impl Route {
             self.afflictions,
         )
     }
+    fn added_risk_since(&self, parent: &Self) -> bool {
+        self.doors > parent.doors || self.deathblow_checks > parent.deathblow_checks
+            || self.afflictions > parent.afflictions
+    }
+
     fn safe_ending(&self) -> bool {
         self.ended && self.stop.is_none() && self.harm() == (0, 0, 0, 0, 0)
             && self.summary.heroes.iter().all(|hero| !hero.door && !hero.affliction)

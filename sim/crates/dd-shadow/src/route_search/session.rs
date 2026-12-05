@@ -876,6 +876,8 @@ impl Session {
         let memory = MemoryBudget::default();
         let search = Search {
             memory: &memory,
+            incumbent_harm: None,
+            postpone_risky: false,
             game: &capture.game,
             resolver: &resolver,
             settings: &settings,
@@ -937,6 +939,9 @@ impl Session {
             plan
         };
         let mut setup_cuts = 0;
+        let mut incumbent_cuts = 0;
+        let mut expired_parents = 0;
+        let mut postponed_risky = 0;
         let mut memory_trims = 0;
         let mut repair_windows = Vec::new();
         if search_more {
@@ -977,6 +982,9 @@ impl Session {
             for phase in search.passes(make_root(), workers, seed, &cancelled, &mut first_farm_finish)? {
                 attempts += phase.attempts;
                 setup_cuts += phase.setup_cuts;
+                incumbent_cuts += phase.incumbent_cuts;
+                expired_parents += phase.expired_parents;
+                postponed_risky += phase.postponed_risky;
                 memory_trims += phase.memory_trims;
                 if let Some((start, action)) = phase.repair_window {
                     repair_windows.push(json!({"from_round": start, "action_round": action,
@@ -1177,6 +1185,9 @@ impl Session {
         plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),"timelines":attempts,
             "distinct_routes":distinct,"shown":alternatives.len(),"reused":reused,"limits":limits});
         if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
+        if incumbent_cuts > 0 { plan["solve"]["incumbent_cuts"] = json!(incumbent_cuts); }
+        if postponed_risky > 0 { plan["solve"]["postponed_risky"] = json!(postponed_risky); }
+        if expired_parents > 0 { plan["solve"]["expired_parents"] = json!(expired_parents); }
         if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
         if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
         plan["unknown_actions"] = json!(refusals);
