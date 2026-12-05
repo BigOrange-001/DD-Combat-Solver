@@ -878,6 +878,7 @@ impl Session {
             memory: &memory,
             incumbent_harm: None,
             postpone_risky: false,
+            adaptive_risk: true,
             game: &capture.game,
             resolver: &resolver,
             settings: &settings,
@@ -940,6 +941,7 @@ impl Session {
         };
         let mut setup_cuts = 0;
         let mut incumbent_cuts = 0;
+        let mut pressure_policy = None;
         let mut expired_parents = 0;
         let mut postponed_risky = 0;
         let mut memory_trims = 0;
@@ -983,6 +985,7 @@ impl Session {
                 attempts += phase.attempts;
                 setup_cuts += phase.setup_cuts;
                 incumbent_cuts += phase.incumbent_cuts;
+                pressure_policy = phase.pressure_policy.or(pressure_policy);
                 expired_parents += phase.expired_parents;
                 postponed_risky += phase.postponed_risky;
                 memory_trims += phase.memory_trims;
@@ -1187,6 +1190,7 @@ impl Session {
         if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
         if incumbent_cuts > 0 { plan["solve"]["incumbent_cuts"] = json!(incumbent_cuts); }
         if postponed_risky > 0 { plan["solve"]["postponed_risky"] = json!(postponed_risky); }
+        if let Some(policy) = pressure_policy { plan["solve"]["pressure_policy"] = json!(policy); }
         if expired_parents > 0 { plan["solve"]["expired_parents"] = json!(expired_parents); }
         if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
         if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }

@@ -58,6 +58,14 @@ pub(super) struct Summary {
     pub round: u32,
 }
 impl Summary {
+    // Summary uses tenths for both HP and stress. A prisoner or a critically
+    // injured hero takes precedence over a seemingly healthy party total.
+    pub fn exposed(&self) -> bool {
+        self.heroes.iter().any(|h| h.dead || h.door || h.affliction || h.view.captured
+            || h.view.controlled || h.stress >= 850 || h.view.hp_max.is_none_or(|max|
+                f64::from(h.hp_tenths) <= max * 10.0 / 3.0))
+    }
+
     pub fn stress(&self) -> i32 {
         self.heroes.iter().map(|h| h.stress).sum()
     }

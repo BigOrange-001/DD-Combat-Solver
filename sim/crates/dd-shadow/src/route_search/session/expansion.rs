@@ -8,9 +8,6 @@ use std::sync::{
 };
 
 const FARM_SEGMENT_STEPS: usize = 20;
-// Removing a proven loser changes which other routes survive a sampled beam.
-// In narrow beams keep the original sampling and risky fallback.
-const INCUMBENT_MIN_WIDTH: u8 = 8;
 pub(super) const MEMORY_LIMIT_REASON: &str = "达到搜索内存预算";
 
 #[cfg(windows)]
@@ -218,6 +215,7 @@ pub(super) struct Search<'a> {
     pub recovery_death_limit: Option<usize>,
     pub incumbent_harm: Option<Harm>,
     pub postpone_risky: bool,
+    pub adaptive_risk: bool,
     pub completion_targets: Option<&'a [ActorKey]>,
     pub track_setups: bool,
     pub anchor: Option<&'a Anchor>,
@@ -257,7 +255,7 @@ impl Outcomes {
 
 impl Search<'_> {
     fn use_incumbent_pruning(&self) -> bool {
-        self.track_setups && self.settings.search_width.get() >= INCUMBENT_MIN_WIDTH
+        self.track_setups && self.adaptive_risk
     }
 
     fn time_reason(&self) -> &'static str {
@@ -567,6 +565,7 @@ pub(super) struct Explored {
     pub setup_cuts: usize,
     pub incumbent_cuts: usize,
     pub expired_parents: usize,
+    pub pressure_policy: Option<&'static str>,
     pub postponed_risky: usize,
     pub memory_trims: usize,
     pub repair_window: Option<(u32, u32)>,
@@ -574,6 +573,32 @@ pub(super) struct Explored {
     pub widening_memory_limited: bool,
     pub depth_limited: bool,
     pub timed_out: bool,
+}
+
+fn accept_calm_finishes(phases: &mut [Explored], initial: &Summary, settings: &Settings) -> bool {
+    if initial.exposed() { return false; }
+    let calm = |r: &Route| r.safe_ending() && !r.summary.exposed()
+        && r.summary.remaining_dot_tenths() == 0 && r.supply_count() == 0
+        && r.summary.hp() >= initial.hp() - 30 && r.summary.stress() <= initial.stress() + 50
+        && (!settings.loot_preview || r.loot.is_some())
+        && r.summary.heroes.iter().all(|h| initial.heroes.iter().any(|old| old.key == h.key
+            && h.hp_tenths >= old.hp_tenths - 30 && h.stress <= old.stress + 50));
+    // Limit the cost of testing the early exit. If this sample is inconclusive
+    // we continue searching; all qualifying routes are retained on success.
+    let required = settings.max_routes.clamp(1, 3);
+    let candidates: Vec<_> = phases.iter().flat_map(|p| &p.finished)
+        .filter(|r| calm(r)).take(128).collect();
+    if candidates.len() < required || completed_order(candidates, settings.loot_preview).len() < required {
+        return false;
+    }
+    for phase in phases.iter_mut() { phase.finished.retain(&calm); }
+    phases[0].pressure_policy = Some("verified_calm_finish");
+    true
+}
+
+fn preserves_serious_outcome(candidate: Harm, reference: Harm) -> bool {
+    candidate.0 < reference.0 || (candidate.0 == reference.0 && candidate.1 <= reference.1
+        && candidate.2 <= reference.2 && candidate.3 <= reference.3 && candidate.4 <= reference.4)
 }
 
 fn best_finished_harm(phases: &[Explored]) -> Option<Harm> {
@@ -777,6 +802,53 @@ impl Search<'_> {
         cancelled: &impl Fn() -> bool,
         first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
+        if !self.adaptive_search || self.settings.round_limit.is_some()
+            || root.state().steam_qualification.is_none() || root.state().input_context.farm_wave.is_some()
+        {
+            return self.search_passes(root, workers, seed, cancelled, first_farm_finish);
+        }
+        let conservative = Search { adaptive_risk: false, ..*self };
+        if root.summary.exposed() {
+            let mut phases = conservative.search_passes(root, workers, seed, cancelled, first_farm_finish)?;
+            if let Some(p) = phases.first_mut() { p.pressure_policy = Some("exposed_party"); }
+            return Ok(phases);
+        }
+        let mut phases = self.search_passes(root.clone(), workers, seed, cancelled, first_farm_finish)?;
+        if !phases.iter().any(|p| p.incumbent_cuts > 0 || p.postponed_risky > 0 || p.expired_parents > 0) {
+            return Ok(phases);
+        }
+        if phases.iter().any(|p| p.finished.iter().any(Route::safe_ending)) {
+            phases[0].pressure_policy = Some("safe_win_verified");
+            return Ok(phases);
+        }
+        // A narrow or wide beam can both find a risky win. Recheck it against
+        // the original sampling with the same seed and the reserved time.
+        if self.timed_out() {
+            phases[0].pressure_policy = Some("reference_budget_exhausted");
+            return Ok(phases);
+        }
+        if phases.iter().any(|p| !p.finished.is_empty()) {
+            for p in &mut phases { p.partial.clear(); p.boundary.clear(); }
+        }
+        let mut reference = conservative.search_passes(root, workers, seed, cancelled, first_farm_finish)?;
+        if let Some(harm) = best_finished_harm(&reference) {
+            for p in &mut phases { p.finished.retain(|r| preserves_serious_outcome(r.harm(), harm)); }
+            reference[0].pressure_policy = Some("risky_win_rechecked");
+        } else if let Some(p) = reference.first_mut() {
+            p.pressure_policy = Some("reference_incomplete");
+        }
+        phases.extend(reference);
+        Ok(phases)
+    }
+
+    fn search_passes(
+        &self,
+        root: Route,
+        workers: usize,
+        seed: PruningRng,
+        cancelled: &impl Fn() -> bool,
+        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+    ) -> Result<Vec<Explored>, String> {
         if root.state().input_context.farm_wave.is_some() {
             let search = Search { scale: Scale::Farm(self.settings.search_width), ..*self };
             let mut phases = Vec::new();
@@ -805,7 +877,7 @@ impl Search<'_> {
         // quarters of the search budget for longer lines and extra openings.
         let initial = Search {
             scale: Scale::Classic,
-            budget: self.budget / 4,
+            budget: self.start.elapsed() + self.budget.saturating_sub(self.start.elapsed()) / 4,
             ..*self
         };
         let mut classic = initial.explore(vec![root.clone()], workers, seed, false, cancelled)?;
@@ -828,11 +900,22 @@ impl Search<'_> {
         // A narrow ordinary pass is cheap. Preserve the routes it can already
         // finish before spending the remaining budget on an aggressive scout.
         let long_fight = needs_completion && self.settings.search_width.get() > 1;
-        if long_fight && !self.timed_out() {
-            self.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled)?;
+        if self.adaptive_risk && steam
+            && accept_calm_finishes(&mut phases, &root.summary, self.settings) {
+            return Ok(phases);
+        }
+        let elapsed = self.start.elapsed();
+        // When the ordinary pass cannot finish, reserve time to check the
+        // conservative outcome in case every aggressive win costs a hero event.
+        let remaining = self.budget.saturating_sub(elapsed);
+        let search = Search { budget: if needs_completion && self.adaptive_risk {
+            elapsed + remaining / 2
+        } else { self.budget }, ..*self };
+        if long_fight && !search.timed_out() {
+            search.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled)?;
         }
         let mut extra_seed = seed;
-        if !boundary.is_empty() && !self.memory.hit_limit() {
+        if !boundary.is_empty() && !search.memory.hit_limit() {
             // Resume the simulated battle and RNG at each cutoff. Give these
             // proven prefixes priority over exploring a different opening.
             let recovery = recovery_limit(&phases, false);
@@ -840,19 +923,19 @@ impl Search<'_> {
                 phases.last_mut().unwrap().recovery_limited = true;
                 return Ok(phases);
             }
-            let resumed = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..*self };
+            let resumed = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..search };
             phases.push(resumed.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
         }
-        if widen && !self.memory.hit_limit() {
+        if widen && !search.memory.hit_limit() {
             let limit = recovery_limit(&phases, false).map(|(deaths, _)| deaths);
             if limit == Some(0) {
                 phases.last_mut().unwrap().recovery_limited = true;
                 return Ok(phases);
             }
-            let focused = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: limit, ..*self };
+            let focused = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: limit, ..search };
             let rerun_started = Instant::now();
-            let elapsed = self.start.elapsed();
-            let probe_time = self.budget.saturating_sub(elapsed) / 4;
+            let elapsed = search.start.elapsed();
+            let probe_time = search.budget.saturating_sub(elapsed) / 4;
             // With a real all-survivor win in hand, first try improving it
             // without storing the risky reserve. That reserve cannot produce
             // a clean finish. If the clean search needs it, repeat the same
@@ -860,22 +943,22 @@ impl Search<'_> {
             let probe = focused.use_incumbent_pruning() && !has_safe_ending(&phases)
                 && focused.incumbent_harm.is_some_and(|harm| harm.0 == 0)
                 && probe_time >= elapsed;
-            let mut retry = false;
             if probe {
                 let clean = Search { postpone_risky: true, budget: elapsed + probe_time, ..focused };
                 let pass = clean.explore(vec![root.clone()], workers, seed, false, cancelled)?;
-                retry = !pass.finished.iter().any(Route::safe_ending)
-                    && (pass.postponed_risky > 0 || pass.timed_out);
                 phases.push(pass);
-            }
-            if !probe || (retry && !self.timed_out()) {
+            } else {
                 phases.push(focused.explore(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled)?);
             }
-            let elapsed = self.start.elapsed();
+            let elapsed = search.start.elapsed();
             let observed_cost = rerun_started.elapsed();
+            if !needs_completion && search.adaptive_risk && steam
+                && accept_calm_finishes(&mut phases, &root.summary, search.settings) {
+                return Ok(phases);
+            }
             if steam
-                && let Scale::Extended(base) = self.scale
-                && let Some((width, budget)) = widening_budget(base, elapsed, self.budget, observed_cost)
+                && let Scale::Extended(base) = search.scale
+                && let Some((width, budget)) = widening_budget(base, elapsed, search.budget, observed_cost)
                 && phases.last().is_some_and(|phase| phase.pruned && !phase.timed_out)
                 && diversity_gap(&phases)
             {
@@ -890,8 +973,8 @@ impl Search<'_> {
                     phases.last_mut().unwrap().recovery_limited = true;
                     return Ok(phases);
                 }
-                if self.memory.allows_widening(base, width) {
-                    let adaptive = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, scale: Scale::Extended(width), budget, widening: true, recovery_death_limit: limit, ..*self };
+                if search.memory.allows_widening(base, width) {
+                    let adaptive = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, scale: Scale::Extended(width), budget, widening: true, recovery_death_limit: limit, ..search };
                     phases.push(adaptive.explore(
                         vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled,
                     )?);
@@ -900,26 +983,26 @@ impl Search<'_> {
                 }
             }
         }
-        if self.stable_boss_search {
+        if search.stable_boss_search {
             let mut retry_seeds = extra_seed;
             // An exhausted beam can finish long before the wall-clock
             // budget. Resample pruned branches before publishing a prefix.
             for _ in 0..3 {
-                if self.timed_out() || phases.iter().any(|phase| !phase.finished.is_empty())
+                if search.timed_out() || phases.iter().any(|phase| !phase.finished.is_empty())
                     || !phases.last().is_some_and(|phase| phase.pruned)
                 {
                     break;
                 }
                 let retry_seed = PruningRng(retry_seeds.next());
-                phases.push(self.explore(vec![root.clone()], workers, retry_seed, false, cancelled)?);
+                phases.push(search.explore(vec![root.clone()], workers, retry_seed, false, cancelled)?);
             }
         }
-        if needs_completion && !long_fight && !self.timed_out()
+        if needs_completion && !long_fight && !search.timed_out()
             && phases.iter().all(|phase| phase.finished.is_empty())
         {
             let fallback = phases.iter().flat_map(|phase| &phase.partial)
                 .min_by_key(|r| (r.harm(), r.summary.enemy_hp, r.summary.battle_loss())).cloned();
-            self.complete_long_fight(&root, fallback.as_slice(), &mut phases, workers, seed, cancelled)?;
+            search.complete_long_fight(&root, fallback.as_slice(), &mut phases, workers, seed, cancelled)?;
         }
         Ok(phases)
     }
@@ -1310,6 +1393,7 @@ impl Search<'_> {
             setup_cuts,
             incumbent_cuts,
             expired_parents,
+            pressure_policy: None,
             postponed_risky,
             memory_trims,
             repair_window,
@@ -1324,6 +1408,15 @@ impl Search<'_> {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn high_pressure_comparison_preserves_each_serious_event_count() {
+        let reference = (0, 4, 6, 11, 1);
+        assert!(!preserves_serious_outcome((0, 4, 5, 15, 2), reference));
+        assert!(preserves_serious_outcome((0, 4, 5, 10, 1), reference));
+        assert!(preserves_serious_outcome(reference, reference));
+        assert!(preserves_serious_outcome(reference, (1, 0, 0, 0, 0)));
+    }
 
     #[test]
     fn widening_respects_the_available_ceiling_and_keeps_margin() {
