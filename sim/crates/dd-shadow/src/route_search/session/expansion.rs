@@ -576,13 +576,16 @@ pub(super) struct Explored {
 }
 
 fn accept_calm_finishes(phases: &mut [Explored], initial: &Summary, settings: &Settings) -> bool {
-    if initial.exposed() { return false; }
+    // A safe win can still leave substantial stress recovery on the table.
+    // Restrict this shortcut to parties starting with little stress and to
+    // endings where even the most stressed hero has at most 25 points left.
+    if initial.exposed() || initial.stress() > 200 * initial.heroes.len() as i32 { return false; }
     let calm = |r: &Route| r.safe_ending() && !r.summary.exposed()
         && r.summary.remaining_dot_tenths() == 0 && r.supply_count() == 0
         && r.summary.hp() >= initial.hp() - 30 && r.summary.stress() <= initial.stress() + 50
         && (!settings.loot_preview || r.loot.is_some())
         && r.summary.heroes.iter().all(|h| initial.heroes.iter().any(|old| old.key == h.key
-            && h.hp_tenths >= old.hp_tenths - 30 && h.stress <= old.stress + 50));
+            && h.hp_tenths >= old.hp_tenths - 30 && h.stress <= 250 && h.stress <= old.stress + 50));
     // Limit the cost of testing the early exit. If this sample is inconclusive
     // we continue searching; all qualifying routes are retained on success.
     let required = settings.max_routes.clamp(1, 3);
