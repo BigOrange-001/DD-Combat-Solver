@@ -125,6 +125,7 @@ pub(crate) fn settle(state: &mut BattleState, game: &GameData) -> Result<Vec<Act
             write_source(state, target)?;
             crate::monster_life::damage(state, target.key, DAMAGE_TYPE, false)?;
             if after <= 0.0 && !crate::monster_life::awaits_death_skill(state, target) {
+                crate::monster_life::begin_damage_death(state, game, None, target)?;
                 crate::dots::request_monster_death_wildfire(state, game, &resolver, target, 0)?;
                 dead.push(target.key);
             }

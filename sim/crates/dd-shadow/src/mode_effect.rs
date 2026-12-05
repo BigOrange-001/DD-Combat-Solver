@@ -384,6 +384,9 @@ pub fn apply(
             }
             properties.set(&target.document, &path, Value::Uint32(hash))?;
             state.properties = properties;
+            if steam && hero {
+                crate::skill_buffs::clear_retained_skill(state, target.key);
+            }
             if !hero && state.input_context.boss_rules() {
                 if old[0].param("always_guard_actor_base_class_ids").is_some() {
                     crate::guarding::clear(state, target.key, Some(target.key.guid))?;

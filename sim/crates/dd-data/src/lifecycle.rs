@@ -38,6 +38,14 @@ pub struct LifeSpec {
     pub loot: bool,
     pub link_loot: bool,
 }
+impl LifeSpec {
+    /// The native ordinary battle count excludes finite-lived actors whose
+    /// class opts out of the loot check.
+    pub fn is_temporary(&self) -> bool {
+        self.lifetime.is_some_and(|rounds| rounds > 0) && !self.loot
+    }
+}
+
 impl Default for LifeSpec {
     fn default() -> Self {
         Self {

@@ -481,12 +481,12 @@ pub(crate) fn killing_blow_relief(
             .properties
             .value(&hero.document, &format!("{}/{field}", hero.path))?;
         aligned_affliction |= field == "affliction_type_id"
-            && matches!(value, Value::String(id) if crate::resolve::steam_affliction(state, id));
+            && matches!(value, Value::String(id) if crate::resolve::steam_affliction(state, game, id));
         //59f422 dispatches Hero+128 to46b050, as critical relief does.
         //Fixed ordinal16 proves ordinary Stalwart relief on this path;
         //the two following Battle calls belong to the later class effect.
         if value != &Value::String(String::new())
-            && !(field == "virtue_type_id" && matches!(value, Value::String(id) if crate::resolve::supports_virtue(state, id)))
+            && !(field == "virtue_type_id" && matches!(value, Value::String(id) if crate::resolve::supports_virtue(state, game, id)))
             && !(field == "affliction_type_id" && (depressed || aligned_affliction))
         {
             return Err("无法预测: killing-blow trait stress reaction".into());

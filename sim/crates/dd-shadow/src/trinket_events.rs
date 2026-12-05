@@ -27,6 +27,7 @@ pub(crate) struct EquippedBuff {
 pub(crate) type EquippedBuffs = std::sync::Arc<[EquippedBuff]>;
 
 const ATTACK: &str = "attack_skill_additional_effects";
+const ATTACK_CRIT: &str = "attack_crit_additional_effects";
 const FRIENDLY: &str = "friendly_skill_additional_effects";
 const RIPOSTE: &str = "riposte_skill_additional_effects";
 const RIPOSTE_KILL: &str = "riposte_kill_additional_effects";
@@ -120,7 +121,7 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
             WAS_HIT if item["id"] == BLANKET && item.get("trigger_limit").is_none() => (),
             ON_DODGE if item["id"] == SCARF && item.get("trigger_limit").is_some() => (),
             ROUND if item["id"] == ASH => (),
-            ATTACK => (),
+            ATTACK | ATTACK_CRIT => (),
             FRIENDLY | KILL | RIPOSTE if item.get("trigger_limit").is_none() => (),
             KILL_MONSTERS if item["id"] == MILLER_PIPE && item.get("trigger_limit").is_none() => (),
             DEATH_HEROES if matches!(item["id"].as_str(), Some(FARM_COAT | MILLER_PIPE))
@@ -137,10 +138,12 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
     for raw in records(game, item, WAS_KILLED)? {
         qualify_death_destruction(raw)?;
     }
-    for raw in records(game, item, ATTACK)? {
-        qualify_attack(raw)?;
-        if is_trigger(raw)? && item.get("trigger_limit").is_none() {
-            return Err("无法预测: limited attack effect without a native trinket counter".into());
+    for event in [ATTACK, ATTACK_CRIT] {
+        for raw in records(game, item, event)? {
+            qualify_attack(raw)?;
+            if is_trigger(raw)? && item.get("trigger_limit").is_none() {
+                return Err("无法预测: limited attack effect without a native trinket counter".into());
+            }
         }
     }
     for raw in records(game, item, FRIENDLY)? {
@@ -266,7 +269,7 @@ pub(crate) fn import_quest_state(item: &mut Node, live: &Json) -> Result<(), Str
 
 fn qualify_attack(raw: &Record) -> Result<(), String> {
     let common = ["name", "target", "curio_result_type", "chance", "on_hit", "on_miss",
-        "queue", "apply_once"];
+        "queue", "apply_once", "has_description"];
     let target = dd_data::combat::text(raw, "target")?;
     if target == "target_enemy_rank" {
         crate::force_effect::enemy_rank_mask(raw)?;
@@ -276,6 +279,7 @@ fn qualify_attack(raw: &Record) -> Result<(), String> {
         return Ok(());
     }
     let blight = target == "target" && raw.param("dotPoison").is_some();
+    let bleed = target == "target" && raw.param("dotBleed").is_some();
     let payload: &[&str] = match target {
         "performer" if skill_named_buff(raw, false)? => &["buff_ids", "duration"],
         "performer" if raw.param("stress").is_some() => &["stress", "crit_doesnt_apply_to_roll"],
@@ -283,14 +287,18 @@ fn qualify_attack(raw: &Record) -> Result<(), String> {
             "riposte_on_hit_chance_add", "riposte_on_miss_chance_add"],
         "performer" if raw.param("dotBurn").is_some() => &["dotBurn", "dot_irresistible", "is_trigger_effect"],
         "target" if blight => &["dotPoison", "duration", "can_apply_on_death"],
+        "target" if bleed => &["dotBleed", "duration", "can_apply_on_death"],
+        "target" if raw.param("health_damage").is_some() || raw.param("health_damage_percent").is_some() =>
+            &["health_damage", "health_damage_percent", "crit_doesnt_apply_to_roll"],
         "target" if raw.param("dotBurn").is_some() => &["dotBurn", "dot_irresistible",
             "is_trigger_effect", "can_apply_on_death", "can_apply_on_corpse"],
         "target_group" if is_trigger(raw)? && raw.param("buff_ids").is_some() =>
             &["buff_ids", "duration", "is_trigger_effect"],
         _ => return Err("无法预测: 尚未支持的攻击饰品效果".into()),
     };
-    if !blight && !crate::effects::flag(raw, "queue")?
-        || blight && (!crate::effects::flag(raw, "on_hit")? || crate::effects::flag(raw, "on_miss")?
+    let hit_dot = blight || bleed;
+    if !hit_dot && !crate::effects::flag(raw, "queue")?
+        || hit_dot && (!crate::effects::flag(raw, "on_hit")? || crate::effects::flag(raw, "on_miss")?
             || raw.param("apply_once").is_some_and(|_| crate::effects::flag(raw, "apply_once") != Ok(false))
             || dd_data::combat::text(raw, "curio_result_type")? != "negative")
         || target != "target" && !crate::effects::flag(raw, "apply_once")?
@@ -419,21 +427,13 @@ pub(crate) fn farm_equipment_named_buff(raw: &Record) -> Result<bool, String> {
 
 pub(crate) fn kill_named_buff(raw: &Record) -> Result<bool, String> {
     let fields = ["name", "target", "curio_result_type", "chance", "buff_ids",
-        "duration", "on_hit", "on_miss", "queue", "apply_once"];
-    let ids: &[&str] = match dd_data::combat::text(raw, "target")? {
-        "performer" => &["TRINKET_DUELIST_BLADE_OIL_NEXT_RIPOSTE_CRIT"],
-        "performer_group_other" => &[
-            "TRINKET_DUELIST_LOVERS_GLOVE_KILL_ACC_B7", "TRINKET_DUELIST_LOVERS_GLOVE_KILL_SPD_B3",
-        ],
-        _ => return Ok(false),
-    };
-    Ok(dd_data::combat::text(raw, "curio_result_type")? == "positive"
-        && dd_data::combat::text(raw, "duration")?.parse::<i32>().is_ok_and(|duration| duration > 0)
-        && raw.param("buff_ids").is_some_and(|row| row.values.iter().map(|id| id.text.as_str())
-            .eq(ids.iter().copied()))
-        && ["on_hit", "queue", "apply_once"].iter()
-            .all(|flag| crate::effects::flag(raw, flag) == Ok(true))
-        && !crate::effects::flag(raw, "on_miss")?
+        "duration", "buff_duration_type", "buff_is_clear_debuff_valid", "on_hit",
+        "on_miss", "queue", "apply_once", "has_description"];
+    // The kill listener supplies its own recipient and roll. The
+    // presentation label and the attack hit/miss flags do not select it.
+    Ok(matches!(dd_data::combat::text(raw, "target")?, "performer" | "performer_group_other")
+        && raw.param("buff_ids").is_some_and(|row| !row.values.is_empty()
+            && row.values.iter().all(|id| !id.text.is_empty()))
         && raw.params.iter().all(|param| fields.contains(&param.name.as_str())))
 }
 
@@ -569,7 +569,7 @@ pub(crate) fn settle_death_effects(
                 crate::effects::stress_heal_without_skill(state, game, source.key, target.key,
                     &pending.name, pending.roll)?;
             } else {
-                crate::effects::trait_acceptance(state, raw, target, "Battle")?;
+                crate::effects::trait_acceptance(state, game, raw, target, "Battle")?;
                 if raw.param("dotPoison").is_some() {
                     crate::status_effect::apply_poison(state, game, None, &expanded, &source, target, raw)?;
                 } else if class_stun || raw.param("stun").is_some() && farm_death_effect(raw)? {
@@ -1258,7 +1258,7 @@ fn begin_contextless_self_heal(
     state: &mut BattleState, game: &GameData, hero: &Actor, raw: &Record, pending: &Pending,
     heal_source: &str,
 ) -> Result<Option<crate::healing::HealResult>, String> {
-    crate::effects::trait_acceptance(state, raw, hero, "Battle")?;
+    crate::effects::trait_acceptance(state, game, raw, hero, "Battle")?;
     let resolver = Resolver::new(game)?;
     let threshold = crate::native_number::darkest(dd_data::combat::text(raw, "chance")?)?
         + resolver.stat_without_skill(state, hero, Some(hero), "effect_chance", &pending.name)?;
@@ -1314,7 +1314,7 @@ impl<'a> SkillEffects<'a> {
     pub(crate) fn collect(
         state: &BattleState, game: &'a GameData, performer: ActorKey, skill: &Skill,
     ) -> Result<Self, String> {
-        let events: &[&str] = if skill.target.friendly { &[FRIENDLY] } else { &[ATTACK] };
+        let events: &[&str] = if skill.target.friendly { &[FRIENDLY] } else { &[ATTACK, ATTACK_CRIT] };
         Self::collect_events(state, game, performer, events)
     }
 
@@ -1365,7 +1365,10 @@ impl<'a> SkillEffects<'a> {
         &mut self, performer: ActorKey, target: ActorKey, result: &EffectRoll,
     ) -> Result<Vec<Pending>, String> {
         let mut pending = Vec::new();
-        for &(_, name, raw) in &self.effects {
+        for &(event, name, raw) in &self.effects {
+            if event == ATTACK_CRIT && !result.critical {
+                continue;
+            }
             if !crate::effects::flag(raw, if result.hit { "on_hit" } else { "on_miss" })? {
                 continue;
             }
@@ -1570,7 +1573,7 @@ pub(crate) fn round_end(state: &mut BattleState, game: &GameData) -> Result<(), 
         }
         let effect = Pending { resolved_chance: None, individual_roll: false, name: dd_data::combat::text(raw, "name")?.into(), performer: source.key,
             target: target.key, roll, critical: false, critical_multiplier: None };
-        crate::effects::trait_acceptance(state, raw, target, "Battle")?;
+        crate::effects::trait_acceptance(state, game, raw, target, "Battle")?;
         crate::effects::burn(state, game, None, raw, source, target, &effect)?;
         let mut exhausted = 0;
         for (slot, count) in eligible {
@@ -1631,7 +1634,7 @@ pub(crate) fn turn_end(
         if !state.actors.iter().any(|actor| actor.key == target) {
             continue;
         }
-        crate::effects::trait_acceptance(state, raw, hero, "Battle")?;
+        crate::effects::trait_acceptance(state, game, raw, hero, "Battle")?;
         if chance(raw, roll)? {
             let resolver = Resolver::new(game)?;
             let mut stats = resolver.context_healing(state, hero, hero, "hero_skill")?;

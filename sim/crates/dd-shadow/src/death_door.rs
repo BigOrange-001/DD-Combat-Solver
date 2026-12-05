@@ -285,7 +285,7 @@ fn flagellant_entry_heal(state: &mut BattleState, game: &GameData, source: &Acto
         if dead { continue; }
         // 482cba applies the class effect with Rules, including each
         // recipient's trait gate before its heal roll.
-        crate::effects::trait_acceptance(state, raw, target, "Rules")?;
+        crate::effects::trait_acceptance(state, game, raw, target, "Rules")?;
         let stats = resolver.death_door_effect_healing(state, source, target)?;
         let amount = stats.maximum_hp * 0.10;
         let heal = crate::healing::apply_amount_with_stream(
@@ -333,7 +333,7 @@ pub(crate) fn heart_attack(
     let virtue = state.properties.value(&hero.document, &format!("{}/virtue_type_id", hero.path))?;
     let affliction = state.properties.value(&hero.document, &format!("{}/affliction_type_id", hero.path))?;
     if virtue != &Value::String(String::new())
-        || !matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, id))
+        || !matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, game, id))
         || hero.hero_skill_rank_override != Some(0)
         || crate::lifecycle::hero_is_dead(state, hero)?
     {
@@ -428,14 +428,14 @@ fn pressure(
             .properties
             .value(&target.document, &format!("{}/virtue_type_id", target.path))?;
         let afflicted = (affliction == &Value::String("depressed".into())
-            || matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, id))
+            || matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, game, id))
             || state.input_context.stop_at_settlement && matches!(affliction,
                 Value::String(id) if matches!(id.as_str(), "masochistic" | "irrational")))
             && virtue == &Value::String(String::new());
         if affliction != &Value::String(String::new()) && !afflicted {
             return Err("无法预测: Death-door pressure death/affliction reaction".into());
         }
-        if !matches!(virtue, Value::String(id) if id.is_empty() || crate::resolve::supports_virtue(state, id)) {
+        if !matches!(virtue, Value::String(id) if id.is_empty() || crate::resolve::supports_virtue(state, game, id)) {
             return Err("无法预测: Death-door pressure virtue reaction".into());
         }
         let own = target.key == source.key;

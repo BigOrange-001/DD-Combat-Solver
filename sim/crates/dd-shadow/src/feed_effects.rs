@@ -80,7 +80,7 @@ pub fn heal(
         return Err("无法预测: nonordinary self actor effect heal".into());
     }
     let chance = p.base_chance(raw)?;
-    let roll = if ordinary_monster_self || hero_monster_heal {
+    let roll = if simple_hero_heal || ordinary_monster_self || hero_monster_heal {
         crate::effects::adjusted_roll(game, raw, p)?
     } else {
         p.roll
@@ -121,13 +121,11 @@ pub fn heal(
         // Linuxd88a7a..d88aa1 forwards Effect source/can-crit to the same
         // Actor heal for hostile Judgement too; no friendly/self-only skill
         // classification is an argument to this native effect operation.
-        let mut stats=resolver.healing_for_source(state,performer,target,skill,source)?;
-        // Linux985970 passes Effect+d0 and+4bc to956760, independently of
-        // the skill's own critical-healing flag and the incoming hit crit.
-        stats.can_crit=can_crit;
-        stats
+        // The effect owns the critical-heal flag. The enclosing skill
+        // can belong to a different actor, for example in an on-hit callback.
+        resolver.healing_for_source(state, performer, target, skill, source, can_crit)?
     } else {
-        resolver.monster_effect_healing(state,target,skill,can_crit,source)?
+        resolver.monster_effect_healing(state, performer, target, skill, can_crit, source)?
     };
     // The original passes the floating-point percent of the recipient's
     // maximum into the same heal routine, before applying heal modifiers.
@@ -155,17 +153,12 @@ pub fn heal(
     }
     let mut applied = result(p, chance, true);
     if let Some(roll) = healed.critical_stress_roll {
-        // Actor_ApplySideEffect runs an immediate entry during traversal,
-        // after earlier .queue entries were appended. Its crit relief joins
-        // the same FIFO there, so the friendly dispatcher places it between
-        // the queued entries listed before and after this heal.
-        if steam && (pod_heal || simple_hero_heal && skill.target.friendly
-            && !crate::effects::flag(raw, "queue")?)
+        // The native heal callback enqueues relief at the back of the FIFO.
+        if steam && (pod_heal || simple_hero_heal)
+            && let Some(rows) = state.input_context.effect_heal_relief.as_mut()
         {
-            if let Some(rows) = state.input_context.immediate_heal_relief.as_mut() {
-                rows.push((target.key, roll.to_bits()));
-                return Ok(applied);
-            }
+            rows.push((target.key, roll.to_bits()));
+            return Ok(applied);
         }
         // Judgement has one queued effect. Its named self stress relief
         // enters the same FIFO through 5eda80 without a Skill argument.

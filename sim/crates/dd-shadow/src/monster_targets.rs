@@ -1,7 +1,6 @@
 //! Candidate SP extra-target selection: original table order, f32 stored
 //! total subtraction, without replacement, then ascending Party indexes.
-use crate::battle_state::BattleState;
-use dd_rng_exact::trace::Call;
+use dd_rng_exact::trace::{Call, TracedStreams};
 
 const EXTRA_THRESHOLD:f32=f32::from_bits(0x38d1b717); // Linux VA180104c / Windows RVAeb9e94.
 
@@ -23,7 +22,7 @@ fn table(weights:&[f32])->Result<(Vec<(usize,f32)>,f32),String>{
     let mut total=0.0f32;
     let entries=weights.iter().copied().enumerate().filter(|(_,w)|*w>EXTRA_THRESHOLD)
         .map(|entry|{total+=entry.1;entry}).collect::<Vec<_>>();
-    if entries.is_empty()||!total.is_finite(){return Err("无法预测: empty/invalid Monster extra-target table".into())}
+    if !total.is_finite(){return Err("无法预测: invalid Monster extra-target table".into())}
     Ok((entries,total))
 }
 
@@ -43,12 +42,11 @@ fn remove_choice(entries:&mut Vec<(usize,f32)>,total:&mut f32,roll:f32)->Result<
 }
 
 pub(crate) fn without_replacement(
-    state: &mut BattleState, weights: &[f32], count: usize,
+    rng: &mut TracedStreams, weights: &[f32], count: usize,
 ) -> Result<Vec<usize>, String> {
     let (mut entries,mut total)=table(weights)?;let mut selected=vec![];
-    for _ in 0..count {
-        if entries.is_empty(){break}
-        let roll=state.rng.draw("Battle","Monster extra target without replacement (Linux f4c69a)",Call::Uniform)?
+    for _ in 0..count.min(entries.len()) {
+        let roll=rng.draw("Battle","Monster extra target without replacement",Call::Uniform)?
             .parse::<f32>().map_err(|e|e.to_string())?;
         selected.push(remove_choice(&mut entries,&mut total,roll)?);
     }
@@ -90,5 +88,18 @@ mod tests{
         assert_eq!(entries.iter().map(|e|e.0).collect::<Vec<_>>(),vec![2,3]);
         let (mut entries,mut total)=table(&[1.0,1.0]).unwrap();
         assert_eq!(remove_choice(&mut entries,&mut total,1.0).unwrap(),1);
+    }
+
+    #[test]
+    fn oversized_target_request_draws_once_per_eligible_candidate() {
+        let mut rng = TracedStreams::from_states([("Battle".into(), 31), ("Rules".into(), 47)].into()).unwrap();
+        let selected = without_replacement(&mut rng, &[1.0, 0.0, 2.0, 1.0, 3.0], 256).unwrap();
+        assert_eq!(selected, vec![0, 2, 3, 4]);
+        assert_eq!(rng.message_count(), 4);
+        assert_eq!(rng.snapshot()["Rules"], 47);
+
+        let seeds = rng.snapshot();
+        assert!(without_replacement(&mut rng, &[0.0, EXTRA_THRESHOLD], 256).unwrap().is_empty());
+        assert_eq!(rng.snapshot(), seeds);
     }
 }

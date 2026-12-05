@@ -479,6 +479,16 @@ pub(super) fn checkpoint(state: &BattleState) -> Json {
         }
         if steam {
             row.insert("immobilized", json!(a.immobilized));
+            if a.hero.is_none() && a.definition.mechanics.lifecycle.lifetime.is_some()
+                && let Some(age) = field(state, a, &a.path, "monster_class_check_counter")
+            {
+                row.insert("monster_class_check_counter", json!(age));
+            }
+            for name in ["enemy_rank_targets", "friendly_rank_targets"] {
+                if let Some(value @ Value::Uint32(1..)) = field(state, a, &a.actor_path, name) {
+                    row.insert(name, json!(value));
+                }
+            }
             if let Some(skip) = a.skip_combined_burn {
                 row.insert("skip_combined_burn", json!(skip));
             }

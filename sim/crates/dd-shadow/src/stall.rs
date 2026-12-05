@@ -292,7 +292,7 @@ fn apply_pressure(state: &mut BattleState, game: &GameData, effect: &str) -> Res
         if crate::lifecycle::hero_is_dead(state, hero)? {
             continue;
         }
-        crate::effects::trait_acceptance(state, raw, hero, "Battle")?;
+        crate::effects::trait_acceptance(state, game, raw, hero, "Battle")?;
         if chance <= roll {
             continue;
         }

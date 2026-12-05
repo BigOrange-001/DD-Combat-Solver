@@ -114,8 +114,9 @@ pub(crate) fn has_corpse_bonus(brain: &dd_data::mechanics::Brain) -> bool {
 }
 
 pub(crate) fn post_turn_bonus(state: &mut BattleState, game: &GameData) -> Result<(), String> {
-    if state.input_context.steam_boss_rules {
-        steam_boss_post_turn_bonus(state, game)?;
+    let steam = state.steam_qualification.is_some();
+    if steam {
+        steam_post_turn_bonus(state, game)?;
     }
     let cursor = state.context.cursor as usize;
     let active = state.queue.get(cursor).ok_or("post-turn initiative slot absent")?;
@@ -126,7 +127,7 @@ pub(crate) fn post_turn_bonus(state: &mut BattleState, game: &GameData) -> Resul
     let mut grants = Vec::new();
     for actor in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none()) {
         let corpse_bonus = supports_corpse_bonus(state, actor);
-        if !corpse_bonus && (state.input_context.steam_boss_rules || !state.input_context.boss_rules()) { continue; }
+        if !corpse_bonus && (steam || !state.input_context.boss_rules()) { continue; }
         let Some(brain) = &actor.definition.mechanics.brain else { continue };
         for desire in &brain.bonus_initiative_desires {
             let data = &desire["data"];
@@ -208,7 +209,7 @@ fn round_start_bonus(state: &mut BattleState, game: &GameData, queue: &mut Vec<Q
         // RoundStart for later actors in the same pre-turn pass.
         if !grants.is_empty() { break; }
         if state.hp(actor.key)? <= 0.0 { continue; }
-        if (state.input_context.steam_boss_rules || state.input_context.farm_wave.is_some())
+        if (state.steam_qualification.is_some() || state.input_context.farm_wave.is_some())
             && let Some(brain) = &actor.definition.mechanics.brain
         {
             let enemy_count = actors.iter().filter(|ally| ally.key.side == Side::Monsters).count() as u64;
@@ -582,30 +583,24 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
     let mut expires = Vec::new();
     for actor in next.actors.clone().iter() {
         crate::death_door::start_round(&mut next, game, actor)?;
-        let farm_crystal = crate::farm_wave::is_crystal(&next, actor);
-        if actor.is_corpse() || farm_crystal {
-            // Native checks the old counter against the lifetime before
-            // incrementing it, and queues the expiration before the DOT tick.
-            let age = match next.properties.value(
-                &actor.document,
-                &format!("{}/monster_class_check_counter", actor.path),
-            )? {
-                Value::Uint32(n) => *n,
-                _ => return Err("invalid corpse age".into()),
+        let lifetime = actor.definition.mechanics.lifecycle.lifetime.filter(|limit| *limit > 0);
+        if actor.key.side == Side::Monsters && actor.hero.is_none()
+            && (steam || actor.is_corpse() || crate::farm_wave::is_crystal(&next, actor))
+            && let Some(lifetime) = lifetime
+        {
+            // The pre-round pass compares the old counter for equality and
+            // queues expiry independently of the class initiative count.
+            let path = format!("{}/monster_class_check_counter", actor.path);
+            let Value::Uint32(age) = *next.properties.value(&actor.document, &path)? else {
+                return Err("invalid monster lifetime counter".into());
             };
-            let lifecycle = &actor.definition.mechanics.lifecycle;
-            let lifetime = lifecycle.lifetime.ok_or("missing corpse lifetime")?;
-            if age >= lifetime {
-                if !steam || age != lifetime || (!farm_crystal && lifecycle.turns != 0) {
-                    return Err("无法预测: corpse round expiry".into());
-                }
+            if !steam && age >= lifetime {
+                return Err("无法预测: corpse round expiry".into());
+            }
+            if age == lifetime {
                 expires.push(actor.key);
             }
-            next.properties.set(
-                &actor.document,
-                &format!("{}/monster_class_check_counter", actor.path),
-                Value::Uint32(age.checked_add(1).ok_or("corpse age overflow")?),
-            )?;
+            next.properties.set(&actor.document, &path, Value::Uint32(age.wrapping_add(1)))?;
         }
         let check = format!("{}/check_round_ranks", actor.actor_path);
         let count = format!("{}/rounds_in_ranks", actor.actor_path);
@@ -640,24 +635,31 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
             || steam && actor.definition.mechanics.lifecycle.turns == 0))
         .map(|actor| actor.key).collect::<Vec<_>>();
     let mut dead = Vec::new();
-    let mut zero_turn_monster_died = false;
+    let mut living_monster_died = false;
     for key in upkeep {
         if expires.contains(&key) {
-            let actor = next.actors.iter().find(|actor| actor.key == key).ok_or("expired corpse absent")?;
-            next.properties.set(&actor.document, &format!("{}/current_hp", actor.actor_path),
-                Value::Float32 { bits: (-1.0f32).to_bits(), value: -1.0 })?;
+            let actor = next.actors.iter().find(|actor| actor.key == key)
+                .ok_or("expired monster absent")?.clone();
+            crate::monster_life::start_death_without_damage(&mut next, game, &actor, -1.0)?;
+            living_monster_died |= !actor.is_corpse();
             dead.push(key);
         } else if crate::dots::zero_initiative_round(&mut next, game, key)? {
-            zero_turn_monster_died |= next.actors.iter().any(|actor| actor.key == key
+            living_monster_died |= next.actors.iter().any(|actor| actor.key == key
                 && !actor.is_corpse());
             dead.push(key);
         }
     }
-    if zero_turn_monster_died && crate::victory::try_finish(&mut next, game, &dead)? {
+    if living_monster_died && crate::victory::try_finish_with_uncredited(
+        &mut next, game, &dead, &expires,
+    )? {
         *state = next;
         return Ok(());
     }
     crate::lifecycle::clear_round_deaths(&mut next, game, &dead, &expires)?;
+    if living_monster_died {
+        // These deaths happen after end-of-turn aura maintenance.
+        crate::buffs::refresh_monster_auras(&mut next)?;
+    }
     // Round-rank/lifetime hooks precede phase9's summon callbacks. New
     // actors have not taken those hooks; a summon reorder resets moved ranks.
     if next.input_context.farm_wave.is_some() {
@@ -705,7 +707,7 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
         let previous = previous_skill_performer(&next)?;
         separate_monster_turns(&mut queue, &next.actors, 0, previous);
     }
-    if boss {
+    if steam || boss {
         round_start_bonus(&mut next, game, &mut queue)?;
     }
     install_round_queue(&mut next, round, queue)?;
@@ -890,7 +892,7 @@ fn bonus_hp_ratio_threshold(
     Ok(if data["is_under_threshold"] == true { ratio <= threshold } else { ratio >= threshold })
 }
 
-fn steam_boss_post_turn_bonus(state: &mut BattleState, game: &GameData) -> Result<(), String> {
+fn steam_post_turn_bonus(state: &mut BattleState, game: &GameData) -> Result<(), String> {
     let cursor = state.context.cursor as usize;
     state.queue.get(cursor).ok_or("post-turn initiative slot absent")?;
     // 5af5b4 records the last non-null regular slot. 59ecc1 treats physical

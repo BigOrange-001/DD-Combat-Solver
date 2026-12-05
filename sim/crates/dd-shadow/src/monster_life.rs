@@ -432,7 +432,7 @@ fn steam_death_class_valid(
             }
         } else if !is_dead_for_death_reaction(state, other)? {
             let life = &other.definition.mechanics.lifecycle;
-            if life.lifetime.unwrap_or(0) == 0 || life.loot {
+            if !life.is_temporary() {
                 return Ok(true);
             }
         }
@@ -579,8 +579,10 @@ pub(crate) fn share_health(
     let Some(group) = target.definition.mechanics.boss.shared_health.as_ref() else {
         return Ok(target_hp);
     };
-    if !state.input_context.boss_rules() || target.key.side != Side::Monsters {
-        return Err("无法预测: shared Monster health outside the Boss path".into());
+    if target.key.side != Side::Monsters || target.hero.is_some()
+        || state.steam_qualification.is_none() && !state.input_context.boss_rules()
+    {
+        return Err("无法预测: shared health outside the Monster party".into());
     }
     let members: Vec<_> = state.actors.iter().filter(|actor| {
         actor.key.side == Side::Monsters && actor.hero.is_none()
@@ -624,15 +626,117 @@ pub(crate) fn only_trinket_exclusions(doc: &dd_data::darkest::Document) -> bool 
         })
 }
 
-/// Native Monster damage runs the Hero-kill reaction and death event
-/// before the combat scheduler removes the defeated actor.
+/// The lifetime and after-turn cleanup callbacks enter death directly.
+pub(crate) fn start_death_without_damage(
+    state: &mut BattleState, game: &dd_data::combat::GameData, actor: &Actor,
+    hp: f32,
+) -> Result<(), String> {
+    state.properties.set(&actor.document, &format!("{}/current_hp", actor.actor_path),
+        Value::Float32 { bits: hp.to_bits(), value: f64::from(hp) })?;
+    if state.steam_qualification.is_some() {
+        state.set_immobilized(actor.key, false)?;
+    }
+    crate::loot::start_monster_death(state, game, actor);
+    Ok(())
+}
+
+/// The damage callback runs the victim's reactions before the scheduler
+/// removes its body. Non-damage expiry enters death without these reactions.
 pub(crate) fn begin_damage_death(
-    state: &mut BattleState, game: &dd_data::combat::GameData, killer: ActorKey, victim: &Actor,
-) -> Result<Option<crate::effects::Applied>, String> {
-    let effect = crate::farm_wave::crystal_kill_heal(state, game, killer, victim)?;
+    state: &mut BattleState, game: &dd_data::combat::GameData, killer: Option<ActorKey>, victim: &Actor,
+) -> Result<Vec<crate::effects::Applied>, String> {
+    let mut effects = Vec::new();
+    if state.steam_qualification.is_some() && !victim.definition.mechanics.boss.reactions.killed_others.is_empty() {
+        // The native loop is effect-major and visits the opposing party in
+        // physical order. Target eligibility is tested inside each callback.
+        let others = state.actors.iter().filter(|actor| {
+            actor.key.side == victim.key.side && actor.key != victim.key
+        }).map(|actor| actor.key).collect::<Vec<_>>();
+        for effect in &victim.definition.mechanics.boss.reactions.killed_others {
+            for &target in &others {
+                effects.extend(crate::effects::apply_death_reaction(state, game, &effect.name, victim.key, target)?);
+            }
+        }
+    }
+    if let Some(killer) = killer {
+        effects.extend(hero_kill_heal(state, game, killer, victim)?);
+    }
     dispatch_monster_death(state, game, victim)?;
     crate::loot::start_monster_death(state, game, victim);
-    Ok(effect)
+    Ok(effects)
+}
+
+/// Run the monster's authored healing reaction for a hero kill.
+fn hero_kill_heal(
+    state: &mut BattleState, game: &dd_data::combat::GameData, killer: ActorKey, victim: &Actor,
+) -> Result<Option<crate::effects::Applied>, String> {
+    if victim.hero.is_some() || state.steam_qualification.is_none()
+        && (killer.side != Side::Heroes || !crate::farm_wave::is_crystal(state, victim))
+    {
+        return Ok(None);
+    }
+    // The native damage source resolves to an Actor and tests its Hero
+    // interface. A controlled Hero still passes with an enemy-party key.
+    let source = state.actors.iter().find(|actor| actor.key == killer);
+    if source.is_some_and(|actor| actor.hero.is_none()) {
+        return Ok(None);
+    }
+    let doc = game.monster_document(&victim.class)?;
+    let mut reactions = doc.records_keyed("skill_reaction")
+        .filter_map(|row| row.param("was_killed_by_hero_effects"))
+        .flat_map(|param| &param.values)
+        .filter(|value| !value.text.is_empty());
+    let Some(name) = reactions.next() else { return Ok(None); };
+    if reactions.next().is_some() {
+        return Err("无法预测: multiple monster hero-kill effects".into());
+    }
+    let name = name.text.as_str();
+    let killer = source.cloned().ok_or("无法预测: Monster hero-kill reaction source missing from battle state")?;
+    let raw = game.effect_source(name)?;
+    let amount = crate::native_number::darkest(dd_data::combat::text(raw, "heal")?)?;
+    let allowed = ["name", "target", "curio_result_type", "chance", "heal", "on_hit", "on_miss", "queue"];
+    if raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
+        || dd_data::combat::text(raw, "target")? != "target"
+        || dd_data::combat::text(raw, "curio_result_type")? != "positive"
+        || crate::native_number::darkest(dd_data::combat::text(raw, "chance")?)? != 1.0
+        || !crate::effects::flag(raw, "queue")? || !crate::effects::flag(raw, "on_hit")?
+        || crate::effects::flag(raw, "on_miss")? || !amount.is_finite() || amount <= 0.0
+    {
+        return Err("无法预测: unsupported monster hero-kill effect".into());
+    }
+    let roll = state.rng.draw("Rules", "Monster hero-kill reaction", dd_rng_exact::trace::Call::Uniform)?
+        .parse::<f32>()?;
+    // The queued no-skill effect uses its supplied Rules generator for
+    // the Hero trait gate, even with a zero block chance.
+    crate::effects::trait_acceptance(state, game, raw, &killer, "Rules")?;
+    if roll < 1.0 {
+        let resolver = crate::combat_stats::Resolver::new(game)?;
+        let stats = crate::combat_stats::HealingStats {
+            maximum_hp: resolver.hp_reaction_maximum(state, &killer)?,
+            percent: 1.0 + resolver.contextless_modifier(state, &killer, "hp_heal_received_percent")?,
+            flat: 0.0,
+            received_flat: resolver.contextless_modifier(state, &killer, "hp_heal_amount_received")?,
+            critical_add: 0.0, critical_multiplier: 0.0,
+            can_crit: true,
+            source: "effect".into(),
+        };
+        let healed = crate::healing::apply_amount_with_stream(
+            state, &game.rules, &killer, stats, amount, "Rules", name,
+        )?;
+        if healed.recovery_unavailable {
+            crate::death_door::recover(state, game, &killer)?;
+        }
+        crate::hp_reaction011::cleanup_actor(state, game, &killer)?;
+        if let Some(critical_roll) = healed.critical_stress_roll {
+            crate::effects::self_stress_heal_without_skill(
+                state, game, killer.key, "crit_heal_stress_heal", critical_roll,
+            )?;
+        }
+    }
+    Ok(Some(crate::effects::Applied {
+        name: name.into(), target: killer.key, cached_roll: roll, threshold: 1.0,
+        accepted: roll < 1.0, stress_before: None, stress_after: None, buff: None,
+    }))
 }
 
 pub(crate) fn append_effect_deaths(state: &mut BattleState, dead: &mut Vec<ActorKey>) -> Result<(), String> {

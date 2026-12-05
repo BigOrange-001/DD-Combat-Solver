@@ -87,7 +87,7 @@ pub(crate) fn monster_stress_from(
         )?;
         let afflicted = affliction != &Value::String(String::new());
         let aligned_affliction = matches!(affliction,
-            Value::String(id) if crate::resolve::steam_affliction(state, id));
+            Value::String(id) if crate::resolve::steam_affliction(state, game, id));
         let virtue = state
             .properties
             .value(&actor.document, &format!("{}/virtue_type_id", actor.path))?;
@@ -96,7 +96,7 @@ pub(crate) fn monster_stress_from(
         // This is not an Effect4aae10 call and adds no trait-gate draw.
         let virtuous = virtue != &Value::String(String::new());
         if !dead && !state.input_context.stop_at_settlement && (afflicted && !aligned_affliction
-            || virtuous && !matches!(virtue, Value::String(id) if crate::resolve::supports_virtue(state, id)))
+            || virtuous && !matches!(virtue, Value::String(id) if crate::resolve::supports_virtue(state, game, id)))
         {
             return Err("无法预测: critical stress trait reaction".into());
         }
@@ -294,7 +294,7 @@ pub fn party_relief_for_actor(
             &format!("{}/affliction_type_id", actor.path),
         )?;
         if affliction != &Value::String(String::new())
-            && !matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, id))
+            && !matches!(affliction, Value::String(id) if crate::resolve::steam_affliction(state, game, id))
         {
             return Err("无法预测: critical relief resolve reaction".into());
         }
@@ -305,7 +305,7 @@ pub fn party_relief_for_actor(
         //blocks nor adds a trait draw; permanent trait Buffs still contribute
         //through the resolver. Affliction recovery stays unknown here.
         //The native46b14a zero-stress branch clears11dc/11e0, not11e4.
-        if !matches!(virtue, Value::String(id) if id.is_empty() || crate::resolve::supports_virtue(state, id)) {
+        if !matches!(virtue, Value::String(id) if id.is_empty() || crate::resolve::supports_virtue(state, game, id)) {
             return Err("无法预测: critical relief resolve reaction".into());
         }
     }
@@ -537,7 +537,7 @@ pub fn class_effects_for_actor(
         //Both ordinary and Riposte class effects are in463922's result
         //list. The later Rules draw belongs to5a6bcc's critical bark gate,
         //not to their chance.4ab041 still samples Battle on a virtuous Hero.
-        crate::effects::trait_acceptance(state, r, &actor, "Battle")?;
+        crate::effects::trait_acceptance(state, game, r, &actor, "Battle")?;
         let roll = cached_roll;
         let accepted = chance > roll + game.rules.effect_crit_roll_mod as f32;
         let mut first = None;

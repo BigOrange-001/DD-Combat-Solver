@@ -37,6 +37,28 @@ fn inline_stat_rows(
     Ok(rows)
 }
 
+fn attach_inline_stats(
+    state: &mut BattleState,
+    game: &GameData,
+    target: &Actor,
+    raw: &Record,
+    rows: Vec<crate::native_tree::Node>,
+) -> Result<Vec<crate::buffs::Attached>, String> {
+    use crate::native_schema::Value;
+
+    let attached = crate::buffs::append_rows(state, target, rows)?;
+    if state.steam_qualification.is_some() && !attached.is_empty()
+        && (raw.param("max_hp_add").is_some() || raw.param("max_hp_multiply").is_some())
+    {
+        let maximum = Resolver::new(game)?.hp_reaction_maximum(state, target)?;
+        if state.hp(target.key)? > maximum {
+            state.properties.set(&target.document, &format!("{}/current_hp", target.actor_path),
+                Value::Float32 { bits: maximum.to_bits(), value: f64::from(maximum) })?;
+        }
+    }
+    Ok(attached)
+}
+
 /// The native no-skill effect callback uses a single Rules result for both
 /// stress (4c8140) and inline combat stats (4c9788).
 pub(crate) fn apply_inventory_stats(
@@ -72,7 +94,7 @@ pub(crate) fn apply_inventory_stats(
     if !(1.0..i32::MAX as f32).contains(&duration) {
         return Err("无法预测: inline item effect duration".into());
     }
-    crate::buffs::append_rows(state, hero, inline_stat_rows(raw, duration as i32, "after_turn", true)?)
+    attach_inline_stats(state, game, hero, raw, inline_stat_rows(raw, duration as i32, "after_turn", true)?)
 }
 
 // The native combat-stat effect does not require a curio result classification.
@@ -216,7 +238,7 @@ pub(crate) fn positive_stats_with_skill(
             }
         }
     }
-    let buff=crate::buffs::append_rows(state,target,rows)?.into_iter().next().or(mark);
+    let buff = attach_inline_stats(state, game, target, raw, rows)?.into_iter().next().or(mark);
     Ok(Applied{name:p.name.clone(),target:p.target,cached_roll:p.roll,threshold,accepted,
         stress_before:None,stress_after:None,buff})
 }
@@ -444,16 +466,18 @@ pub fn apply(
     let self_target = state.steam_qualification.is_some() && performer.key == target.key
         && dd_data::combat::text(raw, "target")? == "target";
     let self_debuff = self_target || performer.key == target.key
-        && (performer.key.side == Side::Heroes || state.input_context.stop_at_settlement)
+        && (performer.key.side == Side::Heroes || state.input_context.stop_at_settlement
+            || state.steam_qualification.is_some())
         && dd_data::combat::text(raw, "target")? == "performer";
     // Original combat Buff application does not read the curio presentation
     // string. Do not invent "negative" as its default; admit only the new
     // all-negative inline scope when that optional string was omitted.
     let values=stats.iter().flat_map(|stat|[format!("{stat}_add"),format!("{stat}_multiply")])
         .filter(|key|raw.param(key).is_some()).map(|key|number(&key)).collect::<Result<Vec<_>,_>>()?;
-    let omitted_negative=if raw.param("curio_result_type").is_none(){
-        !values.is_empty() && values.iter().all(|n|n.is_finite()&&*n<=0.0) && values.iter().any(|n|*n<0.0)
-    }else{false};
+    let only_negative = !values.is_empty() && values.iter().all(|n| n.is_finite() && *n <= 0.0)
+        && values.iter().any(|n| *n < 0.0);
+    let omitted_negative = raw.param("curio_result_type").is_none() && only_negative;
+    let allied_debuff = only_negative && steam_hero_positive_stats(state, performer, target, raw)?;
     let hostile_positive = state.steam_qualification.is_some() && raw.param("debuff").is_none()
         && dd_data::combat::text(raw, "target")? == "target" && !values.is_empty()
         && values.iter().all(|&value| value >= 0.0) && values.iter().any(|&value| value > 0.0)
@@ -467,7 +491,7 @@ pub fn apply(
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes
         && dd_data::combat::text(raw, "curio_result_type").ok() == Some("positive")
         && number("defense_rating_add").is_ok_and(|amount| amount < 0.0);
-    if (!self_debuff && (performer.key.side == target.key.side
+    if (!self_debuff && !allied_debuff && (performer.key.side == target.key.side
         || dd_data::combat::text(raw,"target")?!="target"))
         || dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative")
             && !omitted_negative && !legacy_hostile && !hostile_positive
@@ -487,7 +511,7 @@ pub fn apply(
     }
     if self_debuff && !self_target && raw.params.iter().any(|p|
         stats.iter().any(|s|p.name==format!("{s}_add")||p.name==format!("{s}_multiply"))
-        && !["defense_rating_add","speed_rating_add"].contains(&p.name.as_str())) {
+        && !["defense_rating_add", "speed_rating_add", "max_hp_add", "max_hp_multiply"].contains(&p.name.as_str())) {
         return Err("无法预测: negative self stat operation outside recorded defense/speed".into());
     }
     // The shared inline/named Buff branch excludes actual Monster corpses.
@@ -504,7 +528,8 @@ pub fn apply(
     if steam && (!self_debuff || self_target) {
         chance += resolver.effect_modifier(state, performer, target, skill, "effect_chance", &p.name)?;
     }
-    let threshold = if self_debuff || hostile_positive {chance}else{(chance
+    let unresisted = self_debuff || hostile_positive || allied_debuff;
+    let threshold = if unresisted {chance}else{(chance
         + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
         - resolver.effect_resistance(state, performer, target, skill, "debuff")?};
     if self_debuff && !self_target && chance != 1.0 {
@@ -518,7 +543,7 @@ pub fn apply(
         };
     //4af13a applies resistance only across sides;4af1e9 uses strict>
     //for the ordinary self path.4b10a1 shifts the roll before either path.
-    let accepted = if self_debuff || hostile_positive {threshold>roll}else{threshold >= roll};
+    let accepted = if unresisted {threshold>roll}else{threshold >= roll};
     if tag {
         crate::status_effect::apply(state, game, skill, p, performer, target)?;
     }
@@ -543,9 +568,7 @@ pub fn apply(
         if !["after_turn","combat_end"].contains(&duration_type){return Err("无法预测: inline negative stat duration event".into())}
         let clear=if raw.param("buff_is_clear_debuff_valid").is_some(){crate::effects::flag(raw,"buff_is_clear_debuff_valid")?}else{true};
         let rows = inline_stat_rows(raw, duration as i32, duration_type, clear)?;
-        buff = crate::buffs::append_rows(state, target, rows)?
-            .into_iter()
-            .next();
+        buff = attach_inline_stats(state, game, target, raw, rows)?.into_iter().next();
     }
     Ok(Applied {
         name: p.name.clone(),

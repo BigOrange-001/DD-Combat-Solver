@@ -39,6 +39,7 @@ pub(crate) fn apply_record(
         "can_apply_on_death",
         "apply_once",
         "buff_duration_type",
+        "has_description",
         "crit_doesnt_apply_to_roll",
     ];
     let poisoning = raw.param("dotPoison").is_some();

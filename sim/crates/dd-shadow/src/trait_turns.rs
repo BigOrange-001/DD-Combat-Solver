@@ -143,6 +143,30 @@ pub(crate) fn prepare(game: &GameData) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) struct AttackComment {
+    source: crate::battle_state::ActorKey,
+    target: crate::battle_state::ActorKey,
+    effect: String,
+}
+
+pub(crate) fn settle_attack_comment(
+    state: &mut BattleState, game: &GameData, skill: &dd_data::combat::Skill,
+    comment: AttackComment, in_queue: bool,
+) -> Result<crate::effects::Applied, String> {
+    let roll = state.rng.draw("Battle", format_args!("{} cached reaction effect", comment.effect), Call::Uniform)?
+        .parse::<f32>()?;
+    let pending = crate::effects::Pending {
+        resolved_chance: None, individual_roll: false,
+        name: comment.effect, performer: comment.source, target: comment.target, roll,
+        critical: false, critical_multiplier: None,
+    };
+    if in_queue {
+        crate::effects::apply_in_battle_queue(state, game, skill, &pending)
+    } else {
+        crate::effects::apply(state, game, skill, &pending)
+    }
+}
+
 /// Select an attack comment using the positive entries collected by 46f840.
 /// The Rules draw selects a row; Battle tests the selected chance.
 pub(crate) fn try_attack_comment(
@@ -151,18 +175,19 @@ pub(crate) fn try_attack_comment(
     actor: &crate::battle_state::Actor,
     other: &crate::battle_state::Actor,
     kind: dd_data::mechanics::ReactionKind,
-) -> Result<Option<Vec<(crate::battle_state::ActorKey, crate::battle_state::ActorKey)>>, String> {
+) -> Result<Option<Vec<AttackComment>>, String> {
     let Some(effect) = pick_reaction(state, game, actor, other, kind)? else { return Ok(None); };
-    if effect != "BarkStress" {
-        return Err(format!("无法预测: unsupported attack comment effect {effect}"));
+    if dd_data::combat::text(game.effect_source(&effect)?, "target")? != "target" {
+        return Err(format!("无法预测: unsupported attack comment recipient scope {effect}"));
     }
+    let comment = |target| AttackComment { source: actor.key, target, effect: effect.clone() };
     let mut targets = Vec::new();
     if !crate::lifecycle::hero_is_dead(state, other)? {
         if actor.key != other.key {
-            targets.push((actor.key, other.key));
+            targets.push(comment(other.key));
         } else {
             targets.extend(state.actors.iter().filter(|target| target.key.side == actor.key.side
-                && target.key != actor.key).map(|target| (actor.key, target.key)));
+                && target.key != actor.key).map(|target| comment(target.key)));
         }
     }
     state.input_context.attack_comment_history = Some(vec![Some(kind)]);
@@ -174,7 +199,7 @@ pub(crate) fn hero_attack_comment(
     game: &GameData,
     hero: &crate::battle_state::Actor,
     hit: bool,
-) -> Result<Option<(crate::battle_state::ActorKey, crate::battle_state::ActorKey)>, String> {
+) -> Result<Option<AttackComment>, String> {
     use dd_data::mechanics::ReactionKind as Kind;
     let kind = if hit { Kind::CommentAllyAttackHit } else { Kind::CommentAllyAttackMissed };
     let party = state.actors.clone();
@@ -311,7 +336,7 @@ pub(crate) fn apply_friendly_refusal(
         name: effect, performer: source.key, target: recipient.key, roll,
         critical: false, critical_multiplier: None,
     };
-    crate::effects::trait_acceptance(state, raw, recipient, "Battle")?;
+    crate::effects::trait_acceptance(state, game, raw, recipient, "Battle")?;
     crate::stress_effect::apply_with_skill(state, game, None, &pending, source, recipient).map(Some)
 }
 
@@ -609,8 +634,8 @@ pub fn before_input(state: &mut BattleState, game: &GameData) -> Result<bool, St
             }
             return Ok(false);
         }
-        if let Some((name, effect)) = virtue_actout(selected.id) {
-            apply_virtue_actout(state, game, &actor, selected, &library.native_ids, name, effect)?;
+        if let Some(name) = virtue_actout(selected.id) {
+            apply_virtue_actout(state, game, &actor, selected, &library.native_ids, name)?;
             state.properties.set(
                 "battle-heroes", "/base_root/battle/seed",
                 Value::Int32(state.rng.state("Battle")? as i32),
@@ -674,13 +699,13 @@ pub fn before_input(state: &mut BattleState, game: &GameData) -> Result<bool, St
     Ok(false)
 }
 
-fn virtue_actout(kind: TurnKind) -> Option<(&'static str, &'static str)> {
+fn virtue_actout(kind: TurnKind) -> Option<&'static str> {
     Some(match kind {
-        TurnKind::StressHealSelf => ("stress_heal_self", "HealStressVirtued"),
-        TurnKind::StressHealParty => ("stress_heal_party", "HealStressVirtuedParty"),
-        TurnKind::BuffRandomPartyMember => ("buff_random_party_member", "FocusedAllyBuff"),
-        TurnKind::BuffParty => ("buff_party", "PowerfulPartyBuff"),
-        TurnKind::HealSelf => ("heal_self", ""),
+        TurnKind::StressHealSelf => "stress_heal_self",
+        TurnKind::StressHealParty => "stress_heal_party",
+        TurnKind::BuffRandomPartyMember => "buff_random_party_member",
+        TurnKind::BuffParty => "buff_party",
+        TurnKind::HealSelf => "heal_self",
         _ => return None,
     })
 }
@@ -692,11 +717,11 @@ fn apply_virtue_actout(
     act: &TurnAct,
     native_ids: &BTreeMap<String, u32>,
     name: &str,
-    effect_name: &str,
 ) -> Result<(), String> {
     let heal = act.id == TurnKind::HealSelf;
+    let effect_name = act.data.string_value.as_str();
     let fraction = act.data.number_value as f32;
-    if act.data.string_value != effect_name || hero.hero_skill_rank_override != Some(0)
+    if heal != effect_name.is_empty() || hero.hero_skill_rank_override != Some(0)
         || if heal { !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) } else { fraction != 0.0 }
     {
         return Err(format!("无法预测: alternate virtue act-out payload {name}"));
@@ -750,7 +775,7 @@ fn apply_virtue_actout(
         if act.id == TurnKind::StressHealParty {
             crate::effects::stress_heal_without_skill(state, game, hero.key, target.key, effect_name, roll)?;
         } else {
-            crate::effects::trait_acceptance(state, raw, target, "Battle")?;
+            crate::effects::trait_acceptance(state, game, raw, target, "Battle")?;
             let pending = crate::effects::Pending {
                 resolved_chance: None, individual_roll: false,
                 name: effect_name.into(), performer: hero.key, target: target.key, roll,
@@ -772,8 +797,8 @@ fn bark_or_ignore(
     let ignore = selected.id == TurnKind::IgnoreCommand;
     let name = if ignore { "ignore_command" } else { "bark_stress" };
     let id = native_ids[name];
-    let effect = if ignore { "" } else { "BarkStress" };
-    if selected.data.number_value != 0.0 || selected.data.string_value != effect
+    let effect = selected.data.string_value.as_str();
+    if selected.data.number_value != 0.0 || ignore != effect.is_empty()
         || hero.hero_skill_rank_override != Some(0)
     {
         return Err(format!("无法预测: alternate {name} start-turn act-out"));
@@ -806,7 +831,7 @@ fn bark_or_ignore(
             name: effect.into(), performer: hero.key, target: target.key, roll,
             critical: false, critical_multiplier: None,
         };
-        crate::effects::trait_acceptance(state, raw, target, "Battle")?;
+        crate::effects::trait_acceptance(state, game, raw, target, "Battle")?;
         crate::stress_effect::apply_with_skill(state, game, None, &pending, hero, target)?;
     }
     let pending = crate::resolve::prepare_timeline(state, game)?;
@@ -996,7 +1021,7 @@ fn apply_actout_effect(
     let number = |key| crate::native_number::darkest(dd_data::combat::text(effect, key)?);
     let resolver = crate::combat_stats::Resolver::new(game)?;
     let roll = state.rng.draw("Rules", "friendly act-out queued effect", Call::Uniform)?.parse::<f32>()?;
-    crate::effects::trait_acceptance(state, effect, target, "Battle")?;
+    crate::effects::trait_acceptance(state, game, effect, target, "Battle")?;
     let chance = number("chance")?;
     if name == "RW Attack Friendly Burn" {
         if dd_data::combat::text(effect, "target")? != "target"
@@ -1506,7 +1531,9 @@ fn self_relief(
     selected: &TurnAct,
     native_ids: &BTreeMap<String, u32>,
 ) -> Result<(), String> {
-    if selected.data.number_value != 0.0 || selected.data.string_value != "HealStressVirtued" {
+    if selected.data.number_value != 0.0 || selected.data.string_value.is_empty()
+        || state.steam_qualification.is_none() && selected.data.string_value != "HealStressVirtued"
+    {
         return Err("无法预测: StressHealSelf effect data not aligned".into());
     }
     for enemy in state.actors.iter().filter(|a| a.key.side == Side::Monsters && a.hero.is_none()) {

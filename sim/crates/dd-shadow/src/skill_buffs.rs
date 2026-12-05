@@ -161,6 +161,8 @@ pub(crate) fn permanent_runtime_node(
         Some("virtued") if source == 4 => 9,
         Some("stress_above") if source == 16 => 7,
         Some("in_camp") if source == 16 => 19,
+        Some(rule) if game.overlay.steam_28385 && matches!(source, 3 | 4) =>
+            crate::steam_buff_registry::permanent_trait_rule(rule, buff["is_false_rule"] == true)?,
         Some(rule) if game.overlay.steam_28385 => crate::steam_buff_registry::index(crate::steam_buff_registry::RULES, rule)?,
         _ => return Err(format!("无法预测: conditional runtime-only Buff ({id}, source {source})")),
     };
@@ -616,7 +618,7 @@ fn refresh_with_stream(
     for effect in &skill.effects {
         let raw = game.effect_source(&effect.name)?;
         if instant(raw)? {
-            crate::effects::trait_acceptance(state, raw, actor, stream)?;
+            crate::effects::trait_acceptance(state, game, raw, actor, stream)?;
         }
     }
     attach_refresh(state, actor, rows)
