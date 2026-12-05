@@ -1494,6 +1494,10 @@ fn execute(
         // TargetData effects, before 5b117d dispatches deferred effects.
         crate::dots::drain_wildfire_queue(&mut next, game)?;
         let mut deferred_healing = Vec::new();
+        let mut deferred_global_effects = Vec::new();
+        // Damage queues defender reactions before the attack's deferred global effects.
+        let raid_hit_reactions = next.steam_qualification.is_some()
+            && (!hit_reactions.is_empty() || !queued_hit_reactions.is_empty());
         let ally_comment = if route && next.steam_qualification.is_some() {
             crate::trait_turns::hero_attack_comment(&mut next, game, actor,
                 results.iter().any(|result| result.result.hit))?
@@ -1520,7 +1524,9 @@ fn execute(
                 DeferredAttack::Skill(origin, pending) => (origin, pending),
             };
             let effect = game.effect_source(&pending.name)?;
-            if pending.performer == pending.target
+            if raid_hit_reactions && dd_data::combat::text(effect, "target")? == "global" {
+                deferred_global_effects.push((origin, pending));
+            } else if pending.performer == pending.target
                 && (effect.param("heal").is_some() || effect.param("heal_percent").is_some())
             {
                 deferred_healing.push((origin, pending));
@@ -1567,6 +1573,9 @@ fn execute(
                     &mut next, game, target, "crit_heal_stress_heal", f32::from_bits(roll),
                 )?);
             }
+        }
+        for (origin, pending) in deferred_global_effects {
+            effects.extend(crate::effects::apply_hero_party_effect(&mut next, game, &origin, &pending)?);
         }
         let cleared = effects.iter().filter(|e| e.name == "clear_corpses" && e.accepted)
             .map(|e| e.target).collect::<Vec<_>>();
