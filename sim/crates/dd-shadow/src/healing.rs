@@ -65,7 +65,7 @@ pub(crate) fn apply_monster_amount(
     semantic: &str,
 ) -> Result<HealResult, String> {
     let shared_capacity = if let Some(group) = &target.definition.mechanics.boss.shared_health
-        && state.input_context.steam_boss_rules
+        && state.steam_qualification.is_some()
     {
         let resolver = Resolver::new(game)?;
         let mut current = 0.0f32;

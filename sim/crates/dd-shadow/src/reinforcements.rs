@@ -223,9 +223,14 @@ pub(crate) fn corpse_bonus_summon(
         return Ok(false);
     }
     let raw = game.effect_source(&effect.name)?;
-    Ok(raw.param("summon_monsters").is_some()
-        && raw.param("summon_rank_is_previous_monster_class").is_some()
-        && crate::effects::flag(raw, "summon_rank_is_previous_monster_class")?)
+    // Both values replace a corpse. True also prefers its previous class.
+    if raw.param("summon_monsters").is_none()
+        || raw.param("summon_rank_is_previous_monster_class").is_none()
+    {
+        return Ok(false);
+    }
+    crate::effects::flag(raw, "summon_rank_is_previous_monster_class")?;
+    Ok(true)
 }
 
 /// A skill with no initiative roll leaves the actor out of this round's queue.

@@ -114,10 +114,9 @@ pub struct InputContext {
     pub(crate) monster_damage_written: BTreeMap<ActorKey, (u32, bool)>,
     pub(crate) changed_monster_classes: BTreeSet<ActorKey>,
     pub(crate) monster_death_class_changes: usize,
-    /// Set only while a Steam friendly skill applies one immediate entry.
-    /// An immediate self-heal crit appends crit_heal_stress_heal to the
-    /// effect FIFO (5eda80) instead of applying it; rows are (Hero, roll bits).
-    pub(crate) immediate_heal_relief: Option<Vec<(ActorKey, u32)>>,
+    /// Used by dispatchers that own the Steam effect FIFO. A self-heal crit
+    /// appends relief (Hero, roll bits) for the dispatcher to settle.
+    pub(crate) effect_heal_relief: Option<Vec<(ActorKey, u32)>>,
 }
 
 impl InputContext {

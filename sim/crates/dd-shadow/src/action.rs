@@ -343,11 +343,12 @@ fn execute(
                 .map(|effect| {
                     let raw = game.effect_source(&effect.name)?;
                     let instant = crate::skill_buffs::instant(raw)?;
-                    let tooltip_only = state.steam_qualification.is_some() && self_only
+                    let tooltip_only = state.steam_qualification.is_some()
                         && raw.param("buff_ids").is_some_and(|ids| !ids.values.is_empty()
                             && ids.values.iter().all(|id|
                                 game.buffs.get(&id.text).is_some_and(|buff|
-                                    buff["stat_type"] == "upgrade_discount")));
+                                    buff["stat_type"] == "upgrade_discount"
+                                        && (self_only || buff["amount"].as_f64() == Some(0.0)))));
                     Ok::<_, String>(instant && !tooltip_only)
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -516,11 +517,11 @@ fn execute(
                     &format!("{}/affliction_type_id", actor.path),
                 )?;
                 if !matches!(affliction, crate::native_schema::Value::String(id)
-                    if id.is_empty() || crate::resolve::steam_affliction(&next, id)
+                    if id.is_empty() || crate::resolve::steam_affliction(&next, game, id)
                         && (next.input_context.last_combat_actout == Some(0)
                             || matches!(next.input_context.last_combat_actout, Some(1 | 2))
                                 && next.route_loot.is_some()
-                            || matches!(next.input_context.last_combat_actout, Some(6 | 7))
+                            || matches!(next.input_context.last_combat_actout, Some(6 | 7 | 9..=13))
                                 && next.route_loot.is_some()
                                 && (next.context.round, next.context.cursor)
                                     > (next.source_runtime.round, next.source_runtime.cursor)))
@@ -535,14 +536,12 @@ fn execute(
                 // act-out marker does not change the retained-skill refresh.
                 let virtue_actout = next.steam_qualification.is_some() && next.route_loot.is_some()
                     && matches!((virtue, next.input_context.last_combat_actout),
-                        (crate::native_schema::Value::String(id), Some(marker)) if matches!(
-                            (id.as_str(), marker),
-                            ("stalwart", 9) | ("courageous", 10) | ("focused", 11)
-                                | ("powerful", 12) | ("vigorous", 13)))
+                        (crate::native_schema::Value::String(id), Some(9..=13))
+                            if crate::resolve::supports_virtue(&next, game, id))
                     && (next.context.round, next.context.cursor)
                         > (next.source_runtime.round, next.source_runtime.cursor);
                 if virtue != &crate::native_schema::Value::String(String::new())
-                    && (!matches!(virtue, crate::native_schema::Value::String(id) if crate::resolve::supports_virtue(&next, id))
+                    && (!matches!(virtue, crate::native_schema::Value::String(id) if crate::resolve::supports_virtue(&next, game, id))
                         || next.input_context.last_combat_actout != Some(0) && !virtue_actout
                         || !next
                             .input_context
@@ -717,7 +716,15 @@ fn execute(
                     .iter()
                     .find(|a| a.key == *key)
                     .ok_or("native healing target missing")?;
-                let stats = resolver.healing(state, actor, target, skill)?;
+                let steam = next.steam_qualification.is_some();
+                if steam {
+                    // Refresh both actors before resolving the heal.
+                    crate::hp_reaction011::cleanup_actor(&mut next, game, actor)?;
+                    if target.key != actor.key {
+                        crate::hp_reaction011::cleanup_actor(&mut next, game, target)?;
+                    }
+                }
+                let stats = resolver.healing(if steam { &next } else { state }, actor, target, skill)?;
                 let mut outcome = crate::healing::apply(
                     &mut next,
                     &game.rules,
@@ -735,7 +742,7 @@ fn execute(
                     crate::death_door::recover(&mut next, game, target)?;
                     outcome.recovery_unavailable = false;
                 }
-                if next.input_context.boss_rules() {
+                if !steam && next.input_context.boss_rules() {
                     crate::hp_reaction011::cleanup_actor(&mut next, game, target)?;
                 }
                 if let Some(roll) = outcome.critical_stress_roll {
@@ -844,10 +851,10 @@ fn execute(
             let mut reliefs = Vec::new();
             for (position, pending) in immediate {
                 if steam_relief {
-                    next.input_context.immediate_heal_relief = Some(Vec::new());
+                    next.input_context.effect_heal_relief = Some(Vec::new());
                 }
                 let applied = crate::effects::apply(&mut next, game, skill, pending);
-                let rows = next.input_context.immediate_heal_relief.take();
+                let rows = next.input_context.effect_heal_relief.take();
                 effects.push(applied?);
                 for (key, bits) in rows.unwrap_or_default() {
                     reliefs.push((position, key, f32::from_bits(bits)));
@@ -1078,24 +1085,9 @@ fn execute(
             if result_killed && (!does_damage || !target.is_corpse()) {
                 continue;
             }
-            if target
-                .definition
-                .mechanics
-                .boss
-                .restrictions
-                .no_direct_damage
-            {
-                if next.input_context.steam_boss_rules {
-                    // can_be_damaged_directly=false (the empty Hag cauldron,
-                    // the Courtyard bulrush and cattail) still produces a hit
-                    // result for the attack and effects, but rejects the HP
-                    // damage write.
-                    continue;
-                }
-                return Err(
-                    "无法预测: special direct-damage restriction application not implemented yet"
-                        .into(),
-                );
+            let direct_protected = target.definition.mechanics.boss.restrictions.no_direct_damage;
+            if direct_protected && next.steam_qualification.is_none() {
+                return Err("无法预测: direct-damage restriction outside Steam matching".into());
             }
             let before = next.hp(target.key)?;
             // Original46cf97 imports roundf after the received-damage
@@ -1107,6 +1099,11 @@ fn execute(
             } else { 0.0 };
             if does_damage && crate::health_damage_block::consume(&mut next, target, received, 4)? {
                 damage_changes.push(DamageChange { target: target.key, hp_before: before, hp_after: before, pending_death: false });
+                continue;
+            }
+            if does_damage && direct_protected {
+                // Steam checks the class flag and damage kind after consuming a block.
+                // A protected hit can still run its skill effects without writing HP.
                 continue;
             }
             if does_damage && target.key.side == Side::Heroes && before - received <= 0.0 {
@@ -1189,7 +1186,7 @@ fn execute(
             if lethal_monster && after <= 0.0 {
                 let live_target = next.actors.iter().find(|entry| entry.key == target.key)
                     .ok_or("Wildfire victim absent after damage write")?.clone();
-                effects.extend(crate::monster_life::begin_damage_death(&mut next, game, actor.key, &live_target)?);
+                effects.extend(crate::monster_life::begin_damage_death(&mut next, game, Some(actor.key), &live_target)?);
                 crate::dots::request_monster_death_wildfire(
                     &mut next, game, &resolver, &live_target, pending_burn,
                 )?;
@@ -1538,14 +1535,8 @@ fn execute(
             effects.push(crate::effects::apply(&mut next, game, &origin, &pending)?);
         }
         crate::death_door::settle_queued_critical_recoveries(&mut next, game)?;
-        if let Some((performer, target)) = ally_comment {
-            let roll = next.rng.draw("Battle", "BarkStress cached reaction effect", dd_rng_exact::trace::Call::Uniform)?
-                .parse::<f32>()?;
-            effects.push(crate::effects::apply(&mut next, game, skill, &crate::effects::Pending {
-                resolved_chance: None, individual_roll: false,
-                name: "BarkStress".into(), performer, target, roll,
-                critical: false, critical_multiplier: None,
-            })?);
+        if let Some(comment) = ally_comment {
+            effects.push(crate::trait_turns::settle_attack_comment(&mut next, game, skill, comment, false)?);
         }
         effects.extend(crate::trinket_events::settle_equipment_heal_relief(&mut next, game, &hit_healing)?);
         healing.extend(hit_healing);
@@ -1562,7 +1553,7 @@ fn execute(
             // The Pod's reaction entries roll in declaration order. Steam
             // settles Egg Heal Hero before Egg Blight Hero, including death
             // door recovery before the Blight instance takes its Buff GUID.
-            next.input_context.immediate_heal_relief = Some(Vec::new());
+            next.input_context.effect_heal_relief = Some(Vec::new());
             let reactions = if next.steam_qualification.is_some() {
                 queued_hit_reactions.into_iter().chain(hit_reactions)
             } else {
@@ -1571,7 +1562,7 @@ fn execute(
             for pending in reactions {
                 effects.push(crate::effects::apply(&mut next, game, skill, &pending)?);
             }
-            for (target, roll) in next.input_context.immediate_heal_relief.take().unwrap_or_default() {
+            for (target, roll) in next.input_context.effect_heal_relief.take().unwrap_or_default() {
                 effects.push(crate::effects::self_stress_heal_without_skill(
                     &mut next, game, target, "crit_heal_stress_heal", f32::from_bits(roll),
                 )?);
@@ -1633,11 +1624,14 @@ fn execute(
             complete_decision = true;
             return Ok(());
         }
-        let critical_dead = results
-            .iter()
-            .filter(|r| r.result.critical && dead.contains(&r.target))
-            .map(|r| r.target)
-            .collect::<Vec<_>>();
+        let critical_dead = if next.steam_qualification.is_some() {
+            dead.iter().copied().filter(|key| {
+                next.input_context.monster_damage_written.get(key).is_some_and(|&(_, critical)| critical)
+            }).collect::<Vec<_>>()
+        } else {
+            results.iter().filter(|r| r.result.critical && dead.contains(&r.target))
+                .map(|r| r.target).collect::<Vec<_>>()
+        };
         crate::lifecycle::clear_corpses_with_critical(&mut next, game, &dead, &critical_dead)?;
         crate::lifecycle::remove_cleared_corpses(&mut next, game, &cleared)?;
         if skill.tactical.continue_turn && next.steam_qualification.is_some()

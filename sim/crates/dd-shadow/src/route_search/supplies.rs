@@ -160,7 +160,7 @@ impl Supply {
             // The estate provision uses the normal 42a940 item-effect callback.
             let effect = game.effect_source(self.id())?;
             let roll = state.rng.draw("Rules", self.id(), Call::Uniform)?.parse::<f32>()?;
-            crate::effects::trait_acceptance(state, effect, &hero, "Rules")?;
+            crate::effects::trait_acceptance(state, game, effect, &hero, "Rules")?;
             let base = crate::native_number::darkest(dd_data::combat::text(effect, "chance")?)?;
             let threshold = Resolver::new(game)?.effect_chance_without_skill(state, &hero, &hero, self.id(), base)?;
             crate::effects::apply_health_damage_blocks(state, game, &hero, effect, roll, threshold)?;
@@ -261,7 +261,7 @@ impl Supply {
         // 42a940 draws from Rules, then supplies that same generator to
         // EffectApplyInternal. Effect 4c4adc allocates item-source Buffs.
         let roll = state.rng.draw("Rules", self.id(), Call::Uniform)?.parse::<f32>()?;
-        crate::effects::trait_acceptance(state, raw, &hero, "Rules")?;
+        crate::effects::trait_acceptance(state, game, raw, &hero, "Rules")?;
         if roll >= 1.0 { return Err("补给效果掷骰达到拒绝边界".into()); }
         if let Some((_, cure)) = self.cure() {
             let path = format!("{}/buff_group", hero.actor_path);

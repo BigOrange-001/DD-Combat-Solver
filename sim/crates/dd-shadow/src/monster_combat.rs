@@ -7,7 +7,7 @@ use crate::{
     combat_stats::Resolver,
     monster_ai::Choice,
 };
-use dd_data::combat::{GameData, Skill};
+use dd_data::combat::GameData;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -289,7 +289,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     let live_support = (state.input_context.boss_rules() || collector_call
         || crate::reinforcements::corpse_bonus_summon(state, game, &performer, skill)?)
         && skill.target.ranks.is_empty() && choice.target == performer.key;
-    let group_heal = state.input_context.boss_rules() && skill.target.multi && heals
+    let group_heal = (steam_friendly || state.input_context.boss_rules()) && skill.target.multi && heals
         && skill.effects.is_empty();
     if !controlled && live_support {
         if !skill.target.friendly || skill.target.multi || skill.target.random
@@ -481,20 +481,8 @@ enum DeferredEffect {
     Reactive(crate::trinket_events::ReactiveEffect),
     CounterSkill { context: usize, pending: crate::riposte::HeroCounterEffect },
     HeroEquipment(crate::effects::Pending),
-    Comment { source: ActorKey, target: ActorKey },
+    Comment(crate::trait_turns::AttackComment),
     EffectRefusal { source: ActorKey },
-}
-
-fn settle_attack_comment(
-    state: &mut BattleState, game: &GameData, skill: &Skill, source: ActorKey, target: ActorKey,
-) -> Result<crate::effects::Applied, String> {
-    let roll = state.rng.draw("Battle", "BarkStress cached reaction effect", dd_rng_exact::trace::Call::Uniform)?
-        .parse::<f32>()?;
-    crate::effects::apply_in_battle_queue(state, game, skill, &crate::effects::Pending {
-        resolved_chance: None, individual_roll: false,
-        name: "BarkStress".into(), performer: source, target, roll,
-        critical: false, critical_multiplier: None,
-    })
 }
 
 fn primary_target_key(state: &BattleState, attacker: ActorKey, target: ActorKey) -> Result<ActorKey, String> {
@@ -559,7 +547,7 @@ fn post_skill_comments(
             // Steam 5b12ea dispatches the party wrapper, which writes the
             // successful Hero reaction back to Raid+434.
             if let Some(targets) = crate::trait_turns::try_attack_comment(state, game, actor, other, kind)? {
-                queued.extend(targets.into_iter().map(|(source, target)| DeferredEffect::Comment { source, target }));
+                queued.extend(targets.into_iter().map(DeferredEffect::Comment));
                 ally_comment = true;
                 break;
             }
@@ -926,6 +914,11 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
                 continue;
             }
+            if state.steam_qualification.is_some() && target.definition.mechanics.boss.restrictions.no_direct_damage {
+                // The same class damage-kind table marks both direct attacks and Riposte.
+                crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
+                continue;
+            }
             let before = state.hp(target.key)?;
             let after = before - received;
             // This counterattack targets a Monster: the native damage
@@ -954,7 +947,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 // The counterattack damage kind is 17. Only the primary
                 // damage callback populates the temporary Burn amount.
                 if before > 0.0 {
-                    effects.extend(crate::monster_life::begin_damage_death(state, game, actor.key, &target)?);
+                    effects.extend(crate::monster_life::begin_damage_death(state, game, Some(actor.key), &target)?);
                     crate::dots::request_monster_death_wildfire(state, game, &resolver, &target, 0)?;
                 }
                 if state.steam_qualification.is_some() {
@@ -1106,7 +1099,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 .ok_or("attack comment target absent")?.clone();
             let kind = if r.result.hit { Kind::CommentSelfHit } else { Kind::CommentSelfMissed };
             if let Some(targets) = crate::trait_turns::try_attack_comment(state, game, &target, &target, kind)? {
-                pending_timeline.extend(targets.into_iter().map(|(source, target)| DeferredEffect::Comment { source, target }));
+                pending_timeline.extend(targets.into_iter().map(DeferredEffect::Comment));
                 self_comment = true;
             }
         }
@@ -1215,6 +1208,9 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     // Timeline effects land. Resolves created by stress must follow them.
     let mut reactive_equipment = crate::trinket_events::ReactiveEquipment::default();
     let mut deferred_comments = Vec::new();
+    if state.steam_qualification.is_some() {
+        state.input_context.effect_heal_relief = Some(Vec::new());
+    }
     for deferred in pending_timeline {
         let pending = match deferred {
             DeferredEffect::Skill(pending) => pending,
@@ -1235,7 +1231,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 effects.extend(crate::effects::settle_effect_refusal(state, game, source)?);
                 continue;
             }
-            DeferredEffect::Comment { source, target } => {
+            DeferredEffect::Comment(comment) => {
                 // A living Death-door entrant's pressure precedes the
                 // BarkStress callbacks. If the preceding skill effect killed
                 // the entrant, the original runs the comment first.
@@ -1246,14 +1242,19 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                     }
                 }
                 if living_door_entry {
-                    deferred_comments.push((source, target));
+                    deferred_comments.push(comment);
                 } else {
-                    effects.push(settle_attack_comment(state, game, skill, source, target)?);
+                    effects.push(crate::trait_turns::settle_attack_comment(state, game, skill, comment, true)?);
                 }
                 continue;
             }
         };
         effects.push(crate::effects::apply_in_battle_queue(state, game, skill, &pending)?);
+    }
+    for (target, roll) in state.input_context.effect_heal_relief.take().unwrap_or_default() {
+        effects.push(crate::effects::self_stress_heal_without_skill(
+            state, game, target, "crit_heal_stress_heal", f32::from_bits(roll),
+        )?);
     }
     effects.extend(crate::trinket_events::settle_equipment_heal_relief(state, game, &healing)?);
     crate::movement::settle_forced_moves(state, game)?;
@@ -1262,8 +1263,8 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             state, game, &source_skill, &entered,
         )?);
     }
-    for (source, target) in deferred_comments {
-        effects.push(settle_attack_comment(state, game, skill, source, target)?);
+    for comment in deferred_comments {
+        effects.push(crate::trait_turns::settle_attack_comment(state, game, skill, comment, true)?);
     }
     let virtue_effects = crate::resolve::prepare_timeline(state, game)?;
     // The presentation update at 782e2b compares its previous light against

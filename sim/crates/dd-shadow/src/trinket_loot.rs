@@ -27,7 +27,11 @@ fn project(raw: &Value) -> Result<Definition, String> {
     Ok(Definition {
         id: text("id")?,
         rarity: text("rarity")?,
-        origin_dungeon: text("origin_dungeon")?,
+        // Omitted origins have no dungeon restriction in the loaded catalog.
+        origin_dungeon: match raw.get("origin_dungeon") {
+            None => String::new(),
+            Some(_) => text("origin_dungeon")?,
+        },
         limit: raw["limit"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())

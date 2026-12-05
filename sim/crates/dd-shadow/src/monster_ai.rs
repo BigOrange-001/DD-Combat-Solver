@@ -842,7 +842,6 @@ pub(crate) fn targets(
         }
     }
     if skill.target.random && (!controlled || skill.target.friendly)
-        || skill.tactical.extra_targets_count > if state.input_context.boss_rules() { 3 } else { 1 }
         || skill.tactical.extra_targets_count != 0 && (skill.target.friendly || skill.target.multi)
     {
         return Err(format!("无法预测: Monster special target eligibility {} / {}: random={}, extra={}",actor.class,skill.id,skill.target.random,skill.tactical.extra_targets_count));
@@ -1372,29 +1371,32 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
             crate::monster_targets::accumulate(&mut target_weights[at..at + 1], &[value])?;
         }
     }
-    // Steam enters after-turn directly from target selection if the
-    // ordinary target table has no positive weights, without a Battle draw.
-    if state.steam_qualification.is_some() && skill.tactical.extra_targets_count == 0
-        && target_weights.iter().all(|weight| *weight <= 0.0)
-    {
-        return Ok(None);
+    let mut count = 1;
+    if skill.tactical.extra_targets_count != 0 {
+        let chance = skill.tactical.extra_targets_chance as f32;
+        if !chance.is_finite() || !(0.0..=1.0).contains(&chance) {
+            return Err("无法预测: Monster extra-target chance bounds".into());
+        }
+        // Test the skill chance before filtering the weighted table.
+        let roll = state.rng.draw("Battle", "Monster extra-target gate", Call::Uniform)?
+            .parse::<f32>().map_err(|error| error.to_string())?;
+        if roll < chance {
+            count = skill.tactical.extra_targets_count.wrapping_add(1);
+        }
     }
-    let mut expanded=false;
-    if skill.tactical.extra_targets_count!=0 {
-        let chance=skill.tactical.extra_targets_chance as f32;
-        if !chance.is_finite() || !(0.0..=1.0).contains(&chance){return Err("无法预测: Monster extra-target chance bounds".into())}
-        // Linux SelectTargetIndexesf4c529: before the first weighted target,
-        // even when it does not add a target.
-        let roll=state.rng.draw("Battle","Monster extra-target gate (Linux f4c529)",Call::Uniform)?
-            .parse::<f32>().map_err(|e|e.to_string())?;
-        expanded=roll<chance;
-    }
-    let (target,additional_targets)=if expanded {
-        let selected=crate::monster_targets::without_replacement(
-            state, &target_weights, usize::from(skill.tactical.extra_targets_count) + 1,
-        )?;
-        (target_keys[selected[0]],selected.iter().skip(1).map(|i|target_keys[*i]).collect())
-    }else{(target_keys[pick(state,&target_weights,"Monster target weighted selection (583216)")?],vec![])};
+    let (target, additional_targets) = if count != 1 {
+        let selected = crate::monster_targets::without_replacement(&mut state.rng, &target_weights, count as usize)?;
+        let Some((first, rest)) = selected.split_first() else {
+            return Ok(None);
+        };
+        (target_keys[*first], rest.iter().map(|&i| target_keys[i]).collect())
+    } else {
+        // An empty weighted table never draws a target, including after a failed expansion roll.
+        if state.steam_qualification.is_some() && target_weights.iter().all(|weight| *weight <= 0.0) {
+            return Ok(None);
+        }
+        (target_keys[pick(state, &target_weights, "Monster target weighted selection")?], vec![])
+    };
     Ok(Some(Choice {
         actor: actor.key,
         skill: skill.id.clone(),

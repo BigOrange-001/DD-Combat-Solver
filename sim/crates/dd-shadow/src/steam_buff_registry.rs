@@ -66,6 +66,19 @@ pub(crate) fn index(table: &[&str], value: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("未登记的 Steam Buff 类型或条件 {value}"))
 }
 
+/// Steam writes one-past-the-registry for an unregistered rule attached
+/// to a permanent trait. The engine reports the invalid rule and the
+/// entry has no active condition.
+pub(crate) fn permanent_trait_rule(rule: &str, inverted: bool) -> Result<u32, String> {
+    index(RULES, rule).or_else(|error| {
+        if rule.is_empty() || inverted {
+            Err(error)
+        } else {
+            Ok(RULES.len() as u32)
+        }
+    })
+}
+
 /// These stats have separate values for each subtype.
 /// Every other stat accumulates by numeric ID, irrespective of authored subtype.
 pub(crate) fn subtyped(stat: &str) -> bool {

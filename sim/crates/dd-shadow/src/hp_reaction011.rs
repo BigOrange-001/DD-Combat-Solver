@@ -178,7 +178,7 @@ fn damage_reaction(state:&mut BattleState,game:&GameData,actor:&Actor,old_hp:f32
                 nodes.push(node);
             }
             let roll=state.rng.draw("Rules",format_args!("{} HP threshold reaction {} (d5ada2)",actor.class,effect.text),Call::Uniform)?.parse::<f32>().map_err(|e|e.to_string())?;
-            crate::effects::trait_acceptance(state,raw,actor,"Rules")?;
+            crate::effects::trait_acceptance(state,game,raw,actor,"Rules")?;
             let accepted=1.0>roll;
             let buff=if accepted{crate::buffs::append_rows(state,actor,nodes)?.into_iter().next()}else{None};
             applied.push(Applied{name:effect.text.clone(),target:actor.key,cached_roll:roll,threshold:1.0,accepted,stress_before:None,stress_after:None,buff});

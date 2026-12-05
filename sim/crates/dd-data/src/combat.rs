@@ -550,7 +550,7 @@ pub struct TacticalSkill {
     pub per_turn_limit: Option<u32>,
     pub attack_type: String,
     pub self_target_valid: bool,
-    pub extra_targets_count: u8,
+    pub extra_targets_count: u32,
     pub extra_targets_chance: f64,
     pub ignore_guard: bool,
     pub ignore_protection: bool,
@@ -1774,15 +1774,16 @@ impl GameData {
             tactical: {
                 let count = r
                     .param("extra_targets_count")
-                    .map(|_| integer(r, "extra_targets_count"))
+                    .map(|_| number(r, "extra_targets_count"))
                     .transpose()?
-                    .unwrap_or(0);
+                    .unwrap_or(0.);
                 let chance = r
                     .param("extra_targets_chance")
                     .map(|_| number(r, "extra_targets_chance"))
                     .transpose()?
                     .unwrap_or(0.);
-                if !(0..=3).contains(&count) || !(0. ..=1.).contains(&chance) {
+                if count.fract() != 0. || !(0. ..=f64::from(u32::MAX)).contains(&count)
+                    || !(0. ..=1.).contains(&chance) {
                     return Err("invalid extra target count/chance".into());
                 }
                 TacticalSkill {
@@ -1847,7 +1848,7 @@ impl GameData {
                         .transpose()?,
                     attack_type: text(r, "type").unwrap_or("").into(),
                     self_target_valid: flag(r, "self_target_valid", true)?,
-                    extra_targets_count: count as u8,
+                    extra_targets_count: count as u32,
                     extra_targets_chance: chance,
                     ignore_guard: flag(r, "ignore_guard", false)?,
                     ignore_protection: flag(r, "ignore_protection", false)?,
@@ -2256,6 +2257,8 @@ impl GameData {
             "crit_chance_add",
             "damage_low_multiply",
             "damage_high_multiply",
+            "max_hp_add",
+            "max_hp_multiply",
             "source_heal_type",
             "can_crit_heal",
             "crit_doesnt_apply_to_roll",
@@ -2312,6 +2315,8 @@ impl GameData {
             ),
             ("speed_rating_add", "combat_stat_add", "speed_rating"),
             ("crit_chance_add", "combat_stat_add", "crit_chance"),
+            ("max_hp_add", "combat_stat_add", "max_hp"),
+            ("max_hp_multiply", "combat_stat_multiply", "max_hp"),
             ("damage_low_multiply", "combat_stat_multiply", "damage_low"),
             (
                 "damage_high_multiply",

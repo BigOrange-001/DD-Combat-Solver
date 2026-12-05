@@ -211,7 +211,7 @@ pub(crate) fn apply_record(
             &format!("{}/affliction_type_id", target.path),
         )?;
         let afflicted = matches!(affliction, Value::String(id) if id == "depressed"
-            || crate::resolve::steam_affliction(state, id)
+            || crate::resolve::steam_affliction(state, game, id)
             || state.input_context.stop_at_settlement && !id.is_empty())
             && state
                 .properties
@@ -392,6 +392,7 @@ mod steam_threshold_tests {
           for hero in &heroes {
             let hero = hero.clone();
             let pending = crate::effects::Pending {
+                resolved_chance: None, individual_roll: false,
                 name: "Stress 2".into(), performer: monster.key, target: hero.key, roll: 0.0,
                 critical: false, critical_multiplier: None,
             };

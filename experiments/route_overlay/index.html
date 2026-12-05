@@ -187,6 +187,7 @@ input[type=range]{accent-color:#c9a455;width:110px} input[type=checkbox]{accent-
 .supply-policy-row input{width:4.5em}
 .supply-policy-row select,.supply-policy-row input{color:inherit;background:#211e19;border:1px solid #655744;padding:2px 5px;font:inherit;font-size:12px}
 .foot{display:flex;gap:8px;align-items:center;margin-top:5px;font-size:11px;color:var(--dim);min-height:15px}
+.foot[hidden]{display:none}
 #strip{max-width:620px;margin:0 0 0 auto}
 #strip .in{padding:9px 12px 10px}
 #strip .next .big{font-size:17px}
@@ -359,7 +360,7 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
           <label><input type="checkbox" id="chime" checked> 算完提示音</label>
         </div>
       </div>
-      <div class="foot"><span id="meta" class="gold" style="white-space:nowrap"></span><span id="msg"></span></div>
+      <div class="foot" id="msg" hidden></div>
     </div>
   </div>
 </div>
@@ -466,7 +467,6 @@ const unitName=(side,u)=>esc(label(combatNames.heroes,u)||label(combatNames.mons
 const heroOf=guid=>plan?.party?.find(h=>h.guid===guid);
 const actorName=s=>s.side==='hero'?(esc(heroOf(s.actor_guid)?.name)||unitName('hero',s.actor)):unitName(s.side,s.actor);
 const skillName=s=>esc(s.side==='hero'?heroSkillName(s.actor,s.id)||monsterSkillName(s.id):monsterSkillName(s.id)||heroSkillName(s.actor,s.id))||esc(s.id)||'技能名称未收录';
-const bigNumber=n=>n>=1e8?(n/1e8).toFixed(1)+' 亿':n>=1e4?(n/1e4).toFixed(n>=1e5?0:1)+' 万':String(n??0);
 
 function routeName(r,lootOn){
   if(lootOn&&r.tags.includes('jackpot'))return '大奖';
@@ -851,7 +851,6 @@ function banners(r){
     const dv=currentDeviation();
     out.push(dv?[dv.cls,dv.title,dv.text]:['warn','走了另一步',esc(check.note||'已按你的操作重新计算。')]);
   }
-  for(const note of (r?.assumptions||[]))out.push(['warn','近似推演',esc(note)]);
   if(r?.coverage==='partial'&&r.stop?.reason)out.push(['warn','路线到此为止',esc(displayReason(r.stop.reason))]);
   const auto=plan.auto||{},message=controlError||auto.message;
   if(message)out.push([auto.running?'ok':controlError?'bad':'info',auto.running?'自动执行':'提示',esc(message)]);
@@ -1018,20 +1017,11 @@ function draw(){
   drawControls();
   drawRoundLimit(r);
   drawSupplies();
-  const solve=plan.solve;
-  const width=plan.settings?.search_width||1;
-  const depth=solve&&rs.length?` · 搜索 ${DEPTHS[width]?DEPTHS[width]+' ':''}${width}×`:'';
-  const widened=solve?.search_width_used>width?' · 自动加宽至 '+solve.search_width_used+'×':'';
-  const courtyardTail=solve?.courtyard_tail_attempts?` · 庭院收尾加搜 ${bigNumber(solve.courtyard_tail_attempts)} 步`:'';
-  $('meta').textContent=solve&&rs.length?`推演 ${bigNumber(solve.timelines)} 条世界线 · ${solve.seconds} 秒${solve.reused?' · 续用':''}${depth}${widened}${courtyardTail}`:'';
-  const check=plan.check||{};
-  $('msg').innerHTML=[
-    tallyText(tally),
-    solve?.round_limit!=null&&rs.length?'限 '+solve.round_limit+' 回合（含当前）':null,
-    check.last==='match'&&solve?.reused?'续用路线':null,
-    ...(solve?.limits||[]).filter(reason=>r?.coverage!=='partial'||reason!==r?.stop?.reason).map(reason=>esc(displayReason(reason))),
-    ...(plan.limitations||[]).map(esc),
-  ].filter(Boolean).join(' · ');
+  const roundLimit=plan.solve?.round_limit;
+  const footer=$('msg');
+  footer.innerHTML=[tallyText(tally),roundLimit!=null&&rs.length?'限 '+roundLimit+' 回合（含当前）':null]
+    .filter(Boolean).join(' · ');
+  footer.hidden=!footer.innerHTML;
   if(eff==='badge'){
     const text=badgeText();
     if($('badge-text').innerHTML!==text)$('badge-text').innerHTML=text;
@@ -1062,9 +1052,9 @@ function draw(){
   for(const b of $('tabs').children){b.disabled=false;b.classList.toggle('on',b.dataset.tab===tab)}
   for(const p of document.querySelectorAll('.pane'))p.hidden=p.id!=='pane-'+tab;
   if(eff==='full'){
-    const stops=routeStopReasons(plan,rs);
+    const stops=r?.coverage==='complete'?[]:routeStopReasons(plan,rs);
     $('why').hidden=!stops.length;
-    $('why').innerHTML=stops.length?`<span class="gold">${plan.status==='ready'?'其他分支停在':'搜索中停在'}</span>　${stops.map(esc).join('；')}`:'';
+    $('why').innerHTML=stops.length?`<span class="gold">搜索中停在</span>　${stops.map(esc).join('；')}`:'';
     const listKey=JSON.stringify([plan.route_version,n,on,plan.settings?.heirloom_priority,plan.settings?.prefer_blood,sel]);
     if(listKey!==routeListKey){$('list').innerHTML=routesHtml(rs,on);routeListKey=listKey}
     const dk=JSON.stringify([plan.route_version,sel,plan.live_turn,plan.battle?.round]);
@@ -1282,7 +1272,7 @@ function celebrate(ms){
 
 // 推演计时：只在计算中每秒改一次文字，游戏内面板随之重绘。
 function isSearching(p){
-  return p?.status==='computing'||['planning','loot_search','refining'].includes(p?.battle_progress);
+  return !p?.search_stopped&&(p?.status==='computing'||['planning','loot_search','refining'].includes(p?.battle_progress));
 }
 function syncTicker(){
   const computing=isSearching(plan);

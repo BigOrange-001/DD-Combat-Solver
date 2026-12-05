@@ -94,7 +94,7 @@ pub fn capture(
                     Node::primitive("prisoner_hero_roster_guid", Value::Uint32(target.key.guid)),
                     Node::primitive(
                         "was_prisoner_overstressed_when_captured",
-                        Value::Bool(prisoner_overstressed_at_capture(state, target)?),
+                        Value::Bool(prisoner_overstressed_at_capture(state, game, target)?),
                     ),
                 ],
             ),
@@ -247,7 +247,7 @@ pub(crate) fn capture_detached(
             Node::primitive("did_remove_hero_from_party", Value::Bool(true)),
             Node::primitive("prisoner_hero_roster_guid", Value::Uint32(target.key.guid)),
             Node::primitive("was_prisoner_overstressed_when_captured",
-                Value::Bool(prisoner_overstressed_at_capture(state, target)?)),
+                Value::Bool(prisoner_overstressed_at_capture(state, game, target)?)),
         ]));
         let stored_hp = if empty.count_damage {
             let remaining = old_hp - new_hp;
@@ -290,7 +290,7 @@ fn preserve_prisoner(
     if !state.properties.children(&target.document, &format!("{}/actor_dot", target.actor_path))?.is_empty() {
         return Err(format!("无法预测: 被关押英雄 {} 带有持续伤害。", target.class));
     }
-    let (resolve_result, affliction) = prisoner_traits(state, target)?;
+    let (resolve_result, affliction) = prisoner_traits(state, game, target)?;
     let mut snapshot = state.properties.subtree(&target.document, &target.path)?;
     snapshot.name = "0".into();
     if state.steam_qualification.is_none() {
@@ -317,15 +317,15 @@ fn preserve_prisoner(
     Ok(())
 }
 
-fn prisoner_traits(state: &BattleState, hero: &Actor) -> Result<(u32, u32), String> {
-    let read = |field, supported: fn(&BattleState, &str) -> bool| {
+fn prisoner_traits(state: &BattleState, game: &GameData, hero: &Actor) -> Result<(u32, u32), String> {
+    let read = |field, supported: fn(&BattleState, &GameData, &str) -> bool| {
         let Value::String(id) = state.properties.value(&hero.document, &format!("{}/{field}", hero.path))? else {
             return Err(format!("invalid prisoner {field}"));
         };
         if id.is_empty() {
             return Ok(0);
         }
-        if state.input_context.steam_boss_rules && supported(state, id) {
+        if state.input_context.steam_boss_rules && supported(state, game, id) {
             return Ok(dd_data::dson013::hash(id));
         }
         Err(format!("无法预测: 被关押英雄 {} 带有未对齐的决心状态 {id}。", hero.class))
@@ -336,12 +336,12 @@ fn prisoner_traits(state: &BattleState, hero: &Actor) -> Result<(u32, u32), Stri
     ))
 }
 
-fn prisoner_overstressed_at_capture(state: &BattleState, hero: &Actor) -> Result<bool, String> {
+fn prisoner_overstressed_at_capture(state: &BattleState, game: &GameData, hero: &Actor) -> Result<bool, String> {
     if state.steam_qualification.is_none() {
         return Ok(false);
     }
     // Capture tests the captive's recorded virtue and affliction IDs.
-    let (virtue, affliction) = prisoner_traits(state, hero)?;
+    let (virtue, affliction) = prisoner_traits(state, game, hero)?;
     Ok(virtue != 0 || affliction != 0)
 }
 
@@ -512,7 +512,7 @@ fn damage_detached(
         .any(|buff| buff[16..24].eq_ignore_ascii_case(b"1c000000"));
     if !fraction.is_finite() || fraction <= 0.0 || !row.runtime_dot_hex.is_empty()
         || row.release_death_flag != 0 || has_damage_multiplier
-        || prisoner_traits(state, hero)? != (row.resolve_result, row.affliction)
+        || prisoner_traits(state, game, hero)? != (row.resolve_result, row.affliction)
         || state.properties.value("battle-heroes", &format!("{path}/health_damage_blocks"))? != &Value::Uint32(0)
     {
         return Err("无法预测: alternate detached prisoner damage callback".into());
@@ -583,7 +583,7 @@ fn apply_steam_detached_damage(
     let dead = crate::lifecycle::hero_is_dead(state, &hero)?;
     if !raw.is_finite() || raw < 0.0 || before.to_bits() != row.current_hp_bits
         || row.release_death_flag != 0
-        || !dead && prisoner_traits(state, &hero)? != (row.resolve_result, row.affliction)
+        || !dead && prisoner_traits(state, game, &hero)? != (row.resolve_result, row.affliction)
     {
         return Err("无法预测: detached Hero damage input differs from the current battle".into());
     }
@@ -943,7 +943,7 @@ fn upkeep_captor(
     state
         .properties
         .set(&target.document, &path, float(stress))?;
-    let stats = resolver.monster_effect_healing(state, &owner, neutral, true, "companion")?;
+    let stats = resolver.monster_effect_healing(state, &owner, &owner, neutral, true, "companion")?;
     // Companion recovery still tests the native critical gate, using
     // HealSource 10 (zero critical chance).
     let amount = (stats.maximum_hp * companion.heal as f32).ceil() as i32;
@@ -999,7 +999,7 @@ pub(crate) fn settle_companions(state: &mut BattleState, game: &GameData) -> Res
                 Value::Bool(false) => {
                     let target = actors.iter().find(|hero| hero.hero.is_some() && hero.key.guid == guid)
                         .ok_or("无法预测: missing attached prisoner for captor release check")?;
-                    let (virtue, affliction) = prisoner_traits(state, target)?;
+                    let (virtue, affliction) = prisoner_traits(state, game, target)?;
                     let Value::Bool(was_overstressed) = *state.properties.value(
                         &actor.document, &path("was_prisoner_overstressed_when_captured"),
                     )? else {
@@ -1121,7 +1121,7 @@ fn captor_immobilization(
     let raw = game.effect_source(name)?;
     // The configured capture/release effect enters the ordinary Effect
     // callback. A captive with a resolved trait takes the Battle block check.
-    crate::effects::trait_acceptance(state, raw, target, "Battle")?;
+    crate::effects::trait_acceptance(state, game, raw, target, "Battle")?;
     let pending = Pending {
         resolved_chance: None, individual_roll: false,
         name: name.to_owned(), performer: source.key, target: target.key,

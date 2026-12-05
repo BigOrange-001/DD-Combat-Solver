@@ -576,11 +576,12 @@ fn actor(state: &BattleState, key: ActorKey) -> Result<Actor, String> {
 /// The effect's result roll is separate from this provided-generator draw.
 pub(crate) fn trait_acceptance(
     state: &mut BattleState,
+    game: &GameData,
     raw: &Record,
     target: &Actor,
     stream: &str,
 ) -> Result<(), String> {
-    if let Some(kind) = trait_block_gate(state, raw, target, stream)? {
+    if let Some(kind) = trait_block_gate(state, game, raw, target, stream)? {
         return Err(format!("无法预测: triggered {kind} effect block reaction"));
     }
     Ok(())
@@ -588,6 +589,7 @@ pub(crate) fn trait_acceptance(
 
 fn trait_block_gate(
     state: &mut BattleState,
+    game: &GameData,
     raw: &Record,
     target: &Actor,
     stream: &str,
@@ -618,7 +620,7 @@ fn trait_block_gate(
     }
     let (field, kind, site) = if !affliction.is_empty() {
         if affliction != "depressed" && !state.input_context.boss_rules()
-            && !crate::resolve::steam_affliction(state, affliction) {
+            && !crate::resolve::steam_affliction(state, game, affliction) {
             return Err("无法预测: queued effect on unaligned affliction".into());
         }
         ("affliction_blockable_chance", "affliction", "4ab021")
@@ -626,7 +628,7 @@ fn trait_block_gate(
         if virtue.is_empty() {
             return Ok(None);
         }
-        if !crate::resolve::supports_virtue(state, virtue) && !state.input_context.boss_rules() {
+        if !crate::resolve::supports_virtue(state, game, virtue) && !state.input_context.boss_rules() {
             return Err("无法预测: queued effect on unaligned virtue".into());
         }
         ("virtue_blockable_chance", "virtue", "4ab041")
@@ -906,7 +908,7 @@ fn apply_health_damage(
                 state.properties.set(&target.document, &format!("{}/current_hp", target.actor_path),
                     Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
                 if before > 0.0 && after <= 0.0 && !crate::monster_life::awaits_death_skill(state, target) {
-                    crate::monster_life::begin_damage_death(state, game, performer.key, target)?;
+                    crate::monster_life::begin_damage_death(state, game, Some(performer.key), target)?;
                     state.input_context.monster_effect_deaths.push(target.key);
                     crate::dots::request_monster_death_wildfire(state, game, &resolver, target, 0)?;
                 }
@@ -1040,6 +1042,49 @@ fn forced_resistance(
 }
 
 
+/// Apply a death reaction invoked without a skill.
+pub(crate) fn apply_death_reaction(
+    state: &mut BattleState, game: &GameData, name: &str, source: ActorKey, target: ActorKey,
+) -> Result<Vec<Applied>, String> {
+    let raw = game.effect_source(name)?;
+    let scope = dd_data::combat::text(raw, "target")?;
+    let roll = state.rng.draw("Rules", format_args!("{name}: monster death reaction"), Call::Uniform)?
+        .parse::<f32>()?;
+    let allowed = ["name", "target", "chance", "clear_rank_target", "on_hit", "on_miss", "curio_result_type",
+        "can_apply_on_death", "can_apply_on_corpse", "has_description"];
+    if raw.param("clear_rank_target").is_none()
+        || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
+    {
+        return Err(format!("无法预测: contextless monster death effect {name}"));
+    }
+    let mut recipients = Vec::new();
+    if dd_data::combat::steam_random_effect_target(scope) {
+        recipients.extend(crate::effect_dispatch::random_target(state, game, raw, scope, source, target)?);
+    } else if matches!(scope, "target" | "performer" | "global")
+        || crate::effect_dispatch::party_scope(scope) || dd_data::combat::steam_adjacent_target(scope)
+    {
+        crate::effect_dispatch::for_each_recipient(state, scope, source, target, |key| recipients.push(key));
+    } else {
+        return Err(format!("无法预测: monster death effect target {scope}"));
+    }
+    let threshold = number(raw, "chance")?;
+    let mut applied = Vec::new();
+    for key in recipients {
+        let recipient = actor(state, key)?;
+        if !target_eligible(state, game, &recipient, raw)? {
+            continue;
+        }
+        trait_acceptance(state, game, raw, &recipient, "Rules")?;
+        let accepted = threshold > roll;
+        if accepted {
+            crate::support_effect::clear_rank_targets(state, key, dd_data::combat::text(raw, "clear_rank_target")?)?;
+        }
+        applied.push(Applied { name: name.into(), target: key, cached_roll: roll, threshold,
+            accepted, stress_before: None, stress_after: None, buff: None });
+    }
+    Ok(applied)
+}
+
 fn apply_internal(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
     stream: &str, settle_torch_barks: bool,
@@ -1123,7 +1168,7 @@ fn apply_recipient(
     // particular direct force-move and global-light effects must not bypass
     // this independent provided-generator sample on a virtuous Hero.
     // Actual T4 ordinal23 (push) and24 (light) prove the zero-chance draw.
-    if let Some(kind) = trait_block_gate(state, r, &target, stream)? {
+    if let Some(kind) = trait_block_gate(state, game, r, &target, stream)? {
         let ordinary_steam_reaction = game.overlay.steam_28385 && state.steam_qualification.is_some()
             && stream == "Battle";
         if !ordinary_steam_reaction {
@@ -1273,7 +1318,8 @@ fn apply_operation(
     {
         let allowed = ["name", "target", "chance", "health_damage", "health_damage_percent", "damage_type",
             "damage_source_type", "damage_source_data", "on_hit", "on_miss", "queue", "apply_once",
-            "crit_doesnt_apply_to_roll", "has_description", "curio_result_type"];
+            "can_apply_on_death", "can_apply_on_corpse", "crit_doesnt_apply_to_roll",
+            "has_description", "curio_result_type"];
         if r.params.iter().any(|param| !allowed.contains(&param.name.as_str())) {
             return Err("无法预测: authored HP damage has additional operations".into());
         }
@@ -1732,8 +1778,8 @@ fn apply_operation(
                 && r.param("curio_result_type").is_none()) {
         return crate::stat_effect::positive_stats(state,game,skill,p,&performer,&target);
     }
-    if state.input_context.boss_rules() && target.key == performer.key
-        && target.hero.is_none() && r.param("combat_stat_buff").is_some()
+    if (state.input_context.boss_rules() || state.steam_qualification.is_some())
+        && target.key == performer.key && target.hero.is_none() && r.param("combat_stat_buff").is_some()
         && dd_data::combat::text(r, "curio_result_type").ok() == Some("negative") {
         return crate::stat_effect::apply(state, game, skill, p, &performer, &target);
     }
@@ -2010,11 +2056,13 @@ pub(crate) fn stress_heal_without_skill(
     ];
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     let (expected_virtue, reason) = match name {
-        "HealStressVirtued" => (Some("stalwart"), "无法预测: self stress relief callback outside aligned Stalwart effect"),
+        "HealStressVirtued" => (if steam { None } else { Some("stalwart") }, "无法预测: self stress relief callback outside aligned Stalwart effect"),
         "HealStressVirtuedParty" if steam => (None, "无法预测: virtue party stress relief callback outside aligned context"),
         crate::trinket_events::MILLER_KILL_HEAL if steam =>
             (None, "无法预测: Miller Pipe stress relief outside original kill equipment"),
         "crit_heal_stress_heal" => (if steam { None } else { Some("") }, "无法预测: critical heal stress relief outside aligned context"),
+        _ if steam && raw.param("healstress").is_some() =>
+            (None, "无法预测: unsupported start-turn stress relief payload"),
         _ => return Err("无法预测: unknown named self stress relief effect".into()),
     };
     if raw
@@ -2052,7 +2100,7 @@ pub(crate) fn stress_heal_without_skill(
             return Err(reason.into());
         }
     }
-    trait_acceptance(state, raw, &target, "Battle")?;
+    trait_acceptance(state, game, raw, &target, "Battle")?;
     let result = Applied {
         name: name.into(),
         target: recipient,
@@ -2121,7 +2169,7 @@ pub(crate) fn self_mark_without_skill(
     if !steam {
         resolver.require_unmodified_self_mark(state, &target)?;
     }
-    trait_acceptance(state, raw, &target, "Battle")?;
+    trait_acceptance(state, game, raw, &target, "Battle")?;
     let threshold = number(raw, "chance")?;
     let accepted = threshold > roll
         && (!steam || resolver.contextless_modifier(state, &target, "tag_blocked")? <= 0.0);
@@ -2216,7 +2264,7 @@ pub(crate) fn settle_effect_refusal(
         if crate::lifecycle::hero_is_dead(state, target)? {
             continue;
         }
-        trait_acceptance(state, raw, target, "Battle")?;
+        trait_acceptance(state, game, raw, target, "Battle")?;
         if threshold > roll {
             let relief = (resolver.stress_heal_factor_without_skill(state, &source, target)? * amount).round();
             applied.push(finish_stress_heal(state, game, target, "BarkStressHeal", relief, Applied {
@@ -2281,8 +2329,8 @@ mod affliction_gate_tests {
                 let mut state = capture.state.clone();
                 let mut search = state.clone();
                 search.rng.set_recording(Recording::Search);
-                let result = trait_acceptance(&mut state, &raw, hero, stream);
-                assert_eq!(trait_acceptance(&mut search, &raw, hero, stream), result);
+                let result = trait_acceptance(&mut state, &capture.game, &raw, hero, stream);
+                assert_eq!(trait_acceptance(&mut search, &capture.game, &raw, hero, stream), result);
                 assert_eq!(result.is_err(), chance == Some(1.0));
                 if let Err(reason) = result {
                     assert!(reason.contains("triggered affliction effect block reaction"));
@@ -2314,7 +2362,7 @@ mod affliction_gate_tests {
             .records
             .remove(0);
             let mut state = capture.state.clone();
-            assert!(trait_acceptance(&mut state, &raw, hero, "Rules").is_err());
+            assert!(trait_acceptance(&mut state, &capture.game, &raw, hero, "Rules").is_err());
             assert_eq!(state.rng.snapshot(), seeds);
             assert_eq!(state.rng.message_count(), 0);
         }
@@ -2341,7 +2389,7 @@ mod affliction_gate_tests {
                     .unwrap();
             }
             assert!(
-                trait_acceptance(&mut state, &raw, hero, "Battle")
+                trait_acceptance(&mut state, &capture.game, &raw, hero, "Battle")
                     .unwrap_err()
                     .contains(reason)
             );

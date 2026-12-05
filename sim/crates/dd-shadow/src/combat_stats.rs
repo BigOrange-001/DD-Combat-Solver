@@ -227,12 +227,13 @@ impl<'a> Resolver<'a> {
     pub(crate) fn monster_effect_healing(
         &self,
         state: &BattleState,
-        actor: &Actor,
+        performer: &Actor,
+        target: &Actor,
         skill: &Skill,
         can_crit: bool,
         source: &str,
     ) -> Result<HealingStats, String> {
-        self.monster_effect_healing_context(state, actor, Some(skill), can_crit, source)
+        self.monster_effect_healing_context(state, target, Some((performer, skill)), can_crit, source)
     }
 
     pub(crate) fn damage_healing(&self, state: &BattleState, actor: &Actor) -> Result<HealingStats, String> {
@@ -244,7 +245,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn monster_effect_healing_context(
-        &self, state: &BattleState, actor: &Actor, skill: Option<&Skill>, can_crit: bool, source: &str,
+        &self, state: &BattleState, actor: &Actor, context: Option<(&Actor, &Skill)>, can_crit: bool, source: &str,
     ) -> Result<HealingStats, String> {
         if actor.key.side != Side::Monsters
             || actor.definition.hero
@@ -273,23 +274,28 @@ impl<'a> Resolver<'a> {
         }) {
             return Err("无法预测: recursive Monster healing maximum HP".into());
         }
-        let modifier = |stat, sub| match skill {
-            Some(skill) => self.modifier(state, actor, actor, skill, &buffs, stat, sub),
+        let received = |stat, sub| match context {
+            Some((performer, skill)) => self.modifier(state, actor, performer, skill, &buffs, stat, sub),
             None => self.contextless_stat(state, actor, stat, sub),
         };
-        let base = self.base_maximum_hp(state, actor)? + modifier("combat_stat_add", "max_hp")?;
-        let maximum_hp = base + modifier("combat_stat_multiply", "max_hp")? * base;
+        let outgoing = |stat, sub| match context {
+            Some((performer, skill)) if performer.key != actor.key =>
+                self.effect_modifier(state, performer, actor, skill, stat, sub),
+            _ => received(stat, sub),
+        };
+        let base = self.base_maximum_hp(state, actor)? + received("combat_stat_add", "max_hp")?;
+        let maximum_hp = base + received("combat_stat_multiply", "max_hp")? * base;
         if !maximum_hp.is_finite() || maximum_hp < 1.0 {
             return Err("无法预测: Monster healing maximum HP out of range".into());
         }
         Ok(HealingStats {
             maximum_hp,
-            percent: (1.0 + modifier("hp_heal_received_percent", source)?)
-                + modifier("hp_heal_percent", source)?,
-            flat: modifier("hp_heal_amount", source)?,
-            received_flat: modifier("hp_heal_amount_received", source)?,
-            critical_add: modifier("heal_crit_chance_add", "")?,
-            critical_multiplier: modifier("heal_crit_chance_multiply", "")?,
+            percent: (1.0 + received("hp_heal_received_percent", source)?)
+                + outgoing("hp_heal_percent", source)?,
+            flat: outgoing("hp_heal_amount", source)?,
+            received_flat: received("hp_heal_amount_received", source)?,
+            critical_add: outgoing("heal_crit_chance_add", "")?,
+            critical_multiplier: outgoing("heal_crit_chance_multiply", "")?,
             can_crit,
             source: source.into(),
         })
@@ -311,7 +317,7 @@ impl<'a> Resolver<'a> {
     )->Result<HealingStats,String>{
         for unit in [actor,target] {
             if unit.key.side!=Side::Monsters || unit.definition.hero || state.hp(unit.key)?<=0.0
-                || (!state.input_context.boss_rules()
+                || (state.steam_qualification.is_none() && !state.input_context.boss_rules()
                     && unit.definition.mechanics.boss.shared_health.is_some())
                 || self.game.monster_document(&unit.class)?.records_keyed("hp_reaction").next().is_some() {
                 return Err("无法预测: Monster skill healing shared health/life/HP reaction".into());
@@ -1540,11 +1546,27 @@ impl<'a> Resolver<'a> {
         skill: &Skill,
     ) -> Result<HealingStats, String> {
         let source = if skill.target.multi { "hero_skill_multi_target" } else { "hero_skill" };
-        self.healing_for_source(state, actor, target, skill, source)
+        let hero = actor.hero.as_ref().ok_or("native healing Hero definition absent")?;
+        let rank = hero.skills.iter().find(|entry| entry.id == skill.id)
+            .ok_or("native healing skill rank absent")?.trained_rank;
+        let doc = self.game.hero_document(&actor.class)?;
+        let record = doc.records_keyed("combat_skill").find(|row| {
+            dd_data::combat::text(row, "id").ok() == Some(skill.id.as_str())
+                && number(row, "level", 0).ok() == Some(rank as f32)
+        }).ok_or("original healing skill record absent")?;
+        let can_crit = match record.param("can_crit_heal") {
+            None => true, // The native CombatSkill constructor initializes this flag.
+            Some(flag) => match flag.values.first().map(|value| value.text.as_str()) {
+                Some(value) if value.eq_ignore_ascii_case("true") => true,
+                Some(value) if value.eq_ignore_ascii_case("false") => false,
+                _ => return Err("无法预测: invalid original .can_crit_heal".into()),
+            },
+        };
+        self.healing_for_source(state, actor, target, skill, source, can_crit)
     }
 
     pub(crate) fn healing_for_source(
-        &self, state: &BattleState, actor: &Actor, target: &Actor, skill: &Skill, source: &str,
+        &self, state: &BattleState, actor: &Actor, target: &Actor, skill: &Skill, source: &str, can_crit: bool,
     ) -> Result<HealingStats, String> {
         let controlled = state.input_context.steam_boss_rules && actor.key.side == Side::Monsters
             && actor.hero.is_some() && target.key.side == actor.key.side;
@@ -1554,8 +1576,8 @@ impl<'a> Resolver<'a> {
         for hero in [actor, target].into_iter().filter(|actor| actor.hero.is_some()) {
             for field in ["affliction_type_id","virtue_type_id"] {
                 let id=string(state,hero,field)?;
-                if !matches!(id,""|"depressed") && !crate::resolve::supports_virtue(state, id)
-                    && !crate::resolve::steam_affliction(state, id) {
+                if !matches!(id,""|"depressed") && !crate::resolve::supports_virtue(state, self.game, id)
+                    && !crate::resolve::steam_affliction(state, self.game, id) {
                     return Err(format!("无法预测: healing trait {id} is outside the development-validated candidate"));
                 }
             }
@@ -1576,35 +1598,6 @@ impl<'a> Resolver<'a> {
             + modifier(target, actor, &recipient, "hp_heal_received_percent", source)?
             + modifier(actor, target, &buffs, "hp_heal_percent", source)?;
         let flat = modifier(actor, target, &buffs, "hp_heal_amount", source)?;
-        let hero = actor
-            .hero
-            .as_ref()
-            .ok_or("native healing Hero definition absent")?;
-        let rank = hero
-            .skills
-            .iter()
-            .find(|s| s.id == skill.id)
-            .ok_or("native healing skill rank absent")?
-            .trained_rank;
-        let doc = self.game.hero_document(&actor.class)?;
-        let r = doc
-            .records_keyed("combat_skill")
-            .find(|r| {
-                r.param("id")
-                    .and_then(|p| p.values.first())
-                    .is_some_and(|v| v.text == skill.id)
-                    && number(r, "level", 0).ok() == Some(rank as f32)
-            })
-            .ok_or("original healing skill record absent")?;
-        let can_crit = if let Some(p) = r.param("can_crit_heal") {
-            match p.values.first().map(|v| v.text.as_str()) {
-                Some(value) if value.eq_ignore_ascii_case("true") => true,
-                Some(value) if value.eq_ignore_ascii_case("false") => false,
-                _ => return Err("无法预测: invalid original .can_crit_heal".into()),
-            }
-        } else {
-            true
-        }; // Original4b31ba initializes this exact member to1.
         Ok(HealingStats {
             maximum_hp,
             percent,
@@ -2012,6 +2005,17 @@ impl<'a> Resolver<'a> {
             );
             Ok(())
         };
+        let add_trait_buff = |out: &mut Vec<Buff>, id: &str| -> Result<(), String> {
+            if self.game.overlay.steam_28385 {
+                let raw = dd_data::library::unique_json(&self.game.buffs, id, "permanent Resolve Buff")?;
+                let rule = json_string(raw, "rule_type")?;
+                let native = crate::steam_buff_registry::permanent_trait_rule(rule, raw["is_false_rule"] == true)?;
+                if native as usize == crate::steam_buff_registry::RULES.len() {
+                    return Ok(());
+                }
+            }
+            add_library(out, id)
+        };
         if actor.hero.is_some() {
             //Load5b5cde ->46cbf0 rebuilds source3/duration-1 Buffs in
             //trait-list order before the virtue list. They are absent from
@@ -2025,7 +2029,7 @@ impl<'a> Resolver<'a> {
             }
             if !affliction.is_empty() {
                 if !state.input_context.stop_at_settlement && !matches!(affliction, "depressed" | "abusive")
-                    && !crate::resolve::steam_affliction(state, &affliction)
+                    && !crate::resolve::steam_affliction(state, self.game, &affliction)
                 {
                     return Err("无法预测: permanent Buffs for this affliction not aligned".into());
                 }
@@ -2038,11 +2042,11 @@ impl<'a> Resolver<'a> {
                     .as_array()
                     .ok_or("affliction Buff IDs absent")?
                 {
-                    add_library(&mut out, id.as_str().ok_or("affliction Buff ID invalid")?)?;
+                    add_trait_buff(&mut out, id.as_str().ok_or("affliction Buff ID invalid")?)?;
                 }
             }
             if !virtue.is_empty() {
-                if !state.input_context.stop_at_settlement && !crate::resolve::supports_virtue(state, &virtue) {
+                if !state.input_context.stop_at_settlement && !crate::resolve::supports_virtue(state, self.game, &virtue) {
                     return Err("无法预测: permanent Buffs for this virtue not aligned".into());
                 }
                 let definition =
@@ -2054,7 +2058,7 @@ impl<'a> Resolver<'a> {
                     .as_array()
                     .ok_or("virtue Buff IDs absent")?
                 {
-                    add_library(&mut out, id.as_str().ok_or("virtue Buff ID invalid")?)?;
+                    add_trait_buff(&mut out, id.as_str().ok_or("virtue Buff ID invalid")?)?;
                 }
             }
             // Hero::Load5b5dd1..5b5dfc reconstructs permanent death-door
@@ -3001,7 +3005,14 @@ impl<'a> Resolver<'a> {
                 let scaled_base = if damage && !steam && rank_modifier != 0.0 {
                     base + base * rank_modifier
                 } else {
-                    base * (1.0 + skill_mult)
+                    // Hero target-rank scaling belongs to the skill's
+                    // weapon term, before the actor's damage modifiers.
+                    let hero_rank = if damage && steam && actor.hero.is_some() {
+                        rank_modifier
+                    } else {
+                        0.0
+                    };
+                    base * (1.0 + (skill_mult + hero_rank))
                 };
                 let add = scaled_base
                     + skill_add
@@ -3016,12 +3027,14 @@ impl<'a> Resolver<'a> {
                 let mult = if damage {
                     // Solo Monster 5fd805/5fd828 writes the rank modifier
                     // into multiplier slot 0. 480783 puts Buffs in slot 1.
-                    let skill_rank = if steam { rank_modifier } else { 0.0 };
+                    let skill_rank = if steam && actor.hero.is_none() { rank_modifier } else { 0.0 };
                     (skill_rank + burn_damage) + mult
                 } else {
                     mult
                 };
-                Ok(add + mult * add)
+                let resolved = add + mult * add;
+                // Apply the Steam damage bounds before rounding the roll interval.
+                Ok(if steam && damage { resolved.clamp(0.0, f32::MAX) } else { resolved })
             };
         // Read fractional light directly; the legacy Lighting helper takes u8.
         let light = crate::district_light011::table(state,self.game)?;

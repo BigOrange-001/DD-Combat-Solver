@@ -285,20 +285,22 @@ pub(crate) fn rank_target(
     {
         return Err("无法预测: alternate rank target effect".into());
     }
-    let (set, mask) = match text(raw, "target")? {
-        "target" if raw.param("clear_rank_target").is_none()
-            && text(raw, "performer_rank_target")? == "1" && target.key.side == Side::Heroes =>
-                (true, u32::from(target.formation_mask)),
-        "performer" if raw.param("performer_rank_target").is_none() && performer.key == target.key => {
-            let ranks = dd_data::combat::Target::parse(text(raw, "clear_rank_target")?)?.ranks;
-            (false, ranks.into_iter().fold(0, |mask, rank| mask | (1 << (rank - 1))))
-        }
-        _ => return Err("无法预测: alternate rank target side or operation".into()),
-    };
     let threshold = crate::native_number::darkest(text(raw, "chance")?)?;
     let accepted = threshold > pending.roll;
-    if accepted {
-        write_enemy_rank_targets(state, performer.key, mask, set)?;
+    if raw.param("performer_rank_target").is_none() && raw.param("clear_rank_target").is_some()
+        && (text(raw, "target")? == "target" || performer.key == target.key)
+    {
+        if accepted {
+            clear_rank_targets(state, target.key, text(raw, "clear_rank_target")?)?;
+        }
+    } else if text(raw, "target")? == "target" && raw.param("clear_rank_target").is_none()
+        && text(raw, "performer_rank_target")? == "1" && target.key.side == Side::Heroes
+    {
+        if accepted {
+            write_enemy_rank_targets(state, performer.key, u32::from(target.formation_mask), true)?;
+        }
+    } else {
+        return Err("无法预测: alternate rank target side or operation".into());
     }
     Ok(Applied {
         name: pending.name.clone(), target: target.key, cached_roll: pending.roll, threshold,
@@ -306,12 +308,30 @@ pub(crate) fn rank_target(
     })
 }
 
+pub(crate) fn clear_rank_targets(
+    state: &mut BattleState, target: ActorKey, ranks: &str,
+) -> Result<(), String> {
+    let target_ranks = dd_data::combat::Target::parse(ranks)?;
+    let field = if target_ranks.friendly { "friendly_rank_targets" } else { "enemy_rank_targets" };
+    let mask = target_ranks.ranks.into_iter().fold(0, |mask, rank| mask | (1 << (rank - 1)));
+    if mask != 0 {
+        write_rank_targets(state, target, field, mask, false)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_enemy_rank_targets(
     state: &mut BattleState, target: ActorKey, mask: u32, set: bool,
 ) -> Result<(), String> {
+    write_rank_targets(state, target, "enemy_rank_targets", mask, set)
+}
+
+fn write_rank_targets(
+    state: &mut BattleState, target: ActorKey, field: &str, mask: u32, set: bool,
+) -> Result<(), String> {
     let actor = state.actors.iter().find(|actor| actor.key == target)
         .ok_or("native rank-target owner absent")?;
-    let path = format!("{}/enemy_rank_targets", actor.actor_path);
+    let path = format!("{}/{field}", actor.actor_path);
     let Value::Uint32(before) = state.properties.value(&actor.document, &path)? else {
         return Err("native enemy rank targets type".into());
     };

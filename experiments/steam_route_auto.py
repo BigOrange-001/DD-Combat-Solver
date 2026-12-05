@@ -384,10 +384,17 @@ class Playback:
         expected_selection = (targeted and kind == "skill"
                               and (self.stage == "targeting" or decision.get("keep_selected"))
                               and self.matches_selected_seeds(runtime, step.get("selected_seeds")))
+        if self.stage == "targeting" and not targeted and phase == SELECT_SKILL_PHASE:
+            # SELECT was acknowledged, but the native target picker has not
+            # opened yet. Don't compare its transient state or submit again.
+            if now >= self.deadline:
+                if changed:
+                    self.mismatch = self.selection_difference(runtime)
+                return "游戏未进入目标选择，自动执行已停止。"
+            return None
         if changed and not expected_selection:
             if self.stage == "targeting" and targeted:
-                if not self.selection_check_started:
-                    self.selection_check_started = True
+                self.selection_check_started = True
                 if fresh is None or sample is None or sample[0] != runtime:
                     return None
                 if fresh and (fresh.get("replayed") or self.rebase(turn, fresh)):

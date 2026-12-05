@@ -81,6 +81,7 @@ fn class_spawn_node(
                 "monster_brain",
                 "death_class",
                 "life_link",
+                "life_time",
                 "battle_modifier",
                 "wave_spawning",
                 "spawn",
@@ -90,7 +91,7 @@ fn class_spawn_node(
                     && ["tag", "captor_empty", "companion", "mode", "riposte_skill", "battle_backdrop",
                         "skill_reaction", "death_damage", "audio_modifier"].contains(&r.key.as_str()))
                 && !(steam_stall && matches!(r.key.as_str(), "tag" | "mode" | "riposte_skill"))
-                && !(crystal && (matches!(r.key.as_str(), "life_time" | "crit")
+                && !(crystal && (r.key == "crit"
                     || r.key == "additional_effect" && crate::monster_life::only_trinket_exclusions(&doc)))
         })
         || doc
@@ -146,12 +147,12 @@ fn class_spawn_node(
             "monster_class",
             "previous_monster_class",
             "previous_monster_class_hp",
+            "monster_class_check_counter",
             "monster_brain",
             "death_class",
             "can_spawn_loot",
         ]
         .contains(&n.name.as_str())
-            && !(state.input_context.farm_wave.is_some() && n.name == "monster_class_check_counter")
     }) {
         return Err(format!("无法预测: unaligned original Monster-specific save layout ({class})"));
     }
@@ -162,9 +163,9 @@ fn class_spawn_node(
         .set(Value::Uint32(0))?;
     data.children_mut()?.retain(|node| !matches!(node.name.as_str(),
         "previous_monster_class_hp" | "monster_class_check_counter"));
-    if crystal {
+    if definition.mechanics.lifecycle.lifetime.is_some_and(|rounds| rounds > 0) {
         let children = data.children_mut()?;
-        let actor = children.iter().position(|node| node.name == "actor").ok_or("Crystal Actor absent")?;
+        let actor = children.iter().position(|node| node.name == "actor").ok_or("Lifetime actor absent")?;
         children.insert(actor + 1, Node::primitive("monster_class_check_counter", Value::Uint32(0)));
     }
     //599916 passes can_spawn_loot=false to the ordinary summoned instance.

@@ -365,14 +365,13 @@ fn hp_ticks(
             if actor.hero.is_none() && actor.key.side == Side::Monsters && before > 0.0 && after <= 0.0
                 && !crate::monster_life::awaits_death_skill(state, actor)
             {
-                // Death cleanup resolves the hero GUID of lethal DOT damage.
-                if source_type == 6 {
-                    let killer = crate::battle_state::ActorKey { side: Side::Heroes, guid: source_data };
-                    crate::monster_life::begin_damage_death(state, game, killer, actor)?;
-                } else {
-                    crate::monster_life::dispatch_monster_death(state, game, actor)?;
-                    crate::loot::start_monster_death(state, game, actor);
-                }
+                // A DOT can have no Hero source and still run the victim's
+                // reactions targeting other monsters.
+                let killer = (source_type == 6).then(|| {
+                    state.actors.iter().find(|entry| entry.key.guid == source_data && entry.hero.is_some())
+                        .map_or(crate::battle_state::ActorKey { side: Side::Heroes, guid: source_data }, |entry| entry.key)
+                });
+                crate::monster_life::begin_damage_death(state, game, killer, actor)?;
                 let wildfire = match burn {
                     Some((stacks, retained)) => {
                         // 47c70b spreads once using the retained amount.
@@ -489,8 +488,7 @@ pub(crate) fn finish_burn_turn(
     };
     if dead {
         if actor.hero.is_none() {
-            crate::monster_life::dispatch_monster_death(state, game, actor)?;
-            crate::loot::start_monster_death(state, game, actor);
+            crate::monster_life::begin_damage_death(state, game, None, actor)?;
         }
         // The native spread sees the current formation, before dead actors
         // are removed or corpses change neighboring ranks.

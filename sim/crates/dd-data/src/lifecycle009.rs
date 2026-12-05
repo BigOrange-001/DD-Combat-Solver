@@ -353,10 +353,11 @@ pub(super) fn spec_with_notes(
     if let Some(r) = d.records_keyed("life_time").next() {
         known(r, &["alive_round_limit", "does_check_for_loot"])?;
         let n = integer(r, "alive_round_limit")?;
-        if !(1..=10000).contains(&n) {
+        if n < 0 || !g.overlay.steam_28385 && !(1..=10000).contains(&n) {
             return Err("invalid entity lifetime".into());
         }
-        spec.lifetime = Some(n as u32);
+        // The Steam loader stores the declared count and a zero disables aging.
+        spec.lifetime = (n != 0).then_some(n as u32);
         spec.loot = flag(r, "does_check_for_loot", false)?;
     }
     if let Some(r) = d.records_keyed("death_class").next()

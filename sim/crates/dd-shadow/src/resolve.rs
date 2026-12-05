@@ -10,10 +10,13 @@ use crate::{
 use dd_data::combat::{GameData, Skill};
 use dd_rng_exact::trace::Call;
 
-pub(crate) fn supports_virtue(state: &BattleState, id: &str) -> bool {
-    id == "stalwart"
-        || state.steam_qualification.is_some()
-            && matches!(id, "courageous" | "focused" | "powerful" | "vigorous")
+pub(crate) fn supports_virtue(state: &BattleState, game: &GameData, id: &str) -> bool {
+    id == "stalwart" || steam_trait_kind(state, game, id, "virtue")
+}
+
+fn steam_trait_kind(state: &BattleState, game: &GameData, id: &str, kind: &str) -> bool {
+    state.steam_qualification.is_some()
+        && game.traits.get(id).is_some_and(|row| row["overstress_type"] == kind)
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingVirtue {
@@ -77,7 +80,7 @@ fn set_stress(state: &mut BattleState, hero: &Actor, value: f32) -> Result<(), S
 pub(crate) fn settle_max_stress(state: &mut BattleState, game: &GameData, hero: &Actor) -> Result<f32, String> {
     let virtue_path = format!("{}/virtue_type_id", hero.path);
     let virtue = state.properties.value(&hero.document, &virtue_path)?;
-    if matches!(virtue, Value::String(id) if supports_virtue(state, id)) {
+    if matches!(virtue, Value::String(id) if supports_virtue(state, game, id)) {
         let history = state.input_context.trait_history.as_mut()
             .and_then(|state| state.heroes.iter_mut().find(|entry| entry.actor == hero.key))
             .ok_or("无法预测: expiring virtue lacks history")?;
@@ -286,7 +289,7 @@ fn begin_affliction(state: &mut BattleState, game: &GameData, hero: &Actor) -> R
     let selected = &choices[certain_choice(&weights, 0, sample)?].0;
     if !matches!(selected.as_str(), "depressed" | "abusive")
         && !(state.input_context.stop_at_settlement && matches!(selected.as_str(), "masochistic" | "selfish"))
-        && !steam_affliction(state, selected) {
+        && !steam_affliction(state, game, selected) {
         return Err(format!(
             "无法预测: generated affliction {selected} Timeline not aligned"
         ));
@@ -337,16 +340,16 @@ fn queue_affliction(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for id in &ids {
+        if state.steam_qualification.is_some() {
+            crate::skill_buffs::permanent_runtime_node(game, id, 0, 3, 0)?;
+            continue;
+        }
         let raw = dd_data::library::unique_json(&game.buffs, id, "permanent affliction Buff")?;
-        let stat = raw["stat_type"].as_str();
-        let ordinary = matches!(stat, Some("resistance" | "combat_stat_add" | "combat_stat_multiply"));
-        let steam_passive = steam_affliction(state, selected)
-            && matches!(stat, Some("stress_dmg_received_percent" | "bleed_chance" | "poison_chance" | "ignore_stealth"))
-            && raw["stat_sub_type"] == "";
-        if !(ordinary || steam_passive) || raw["rule_type"] != "always"
+        if !matches!(raw["stat_type"].as_str(), Some("resistance" | "combat_stat_add" | "combat_stat_multiply"))
+            || raw["rule_type"] != "always"
             || raw["is_false_rule"] != false
             || raw["remove_if_not_active"] != false
-            || raw["amount"].as_f64().is_none_or(|v| !v.is_finite())
+            || raw["amount"].as_f64().is_none_or(|value| !value.is_finite())
         {
             return Err("无法预测: permanent affliction Buff operation not aligned".into());
         }
@@ -373,10 +376,8 @@ fn queue_affliction(
     Ok(())
 }
 
-pub(crate) fn steam_affliction(state: &BattleState, id: &str) -> bool {
-    state.steam_qualification.is_some()
-        && matches!(id, "masochistic" | "fearful" | "selfish" | "paranoid" | "irrational" | "berserk"
-            | "abusive" | "depressed" | "color_madness")
+pub(crate) fn steam_affliction(state: &BattleState, game: &GameData, id: &str) -> bool {
+    steam_trait_kind(state, game, id, "affliction")
 }
 
 /// Steam Hero::ApplyStressHeal (481700) cancels a pending resolve below
@@ -467,9 +468,9 @@ pub(crate) fn begin_pending_with(
             if value != &Value::String(String::new())
                 && !(actor.key != hero.key
                     && (field == "virtue_type_id"
-                        && matches!(value, Value::String(id) if supports_virtue(state, id))
+                        && matches!(value, Value::String(id) if supports_virtue(state, game, id))
                         || field == "affliction_type_id"
-                            && matches!(value, Value::String(id) if steam_affliction(state, id))))
+                            && matches!(value, Value::String(id) if steam_affliction(state, game, id))))
             {
                 return Err(format!("无法预测: {} Resolve with {} {} {:?} at {} stress",
                     hero.class, actor.class, field, value, pressure));
@@ -477,27 +478,26 @@ pub(crate) fn begin_pending_with(
         }
     }
     let class = game.hero_document(&hero.class)?;
-    if state.steam_qualification.is_some() && state.route_loot.is_some() && hero.class == "flagellant" {
-        let mut overrides = class.records_keyed("overstressed_modifier");
-        let row = overrides.next().ok_or("missing Flagellant Resolve override")?;
-        if overrides.next().is_some() || row.params.len() != 2
-            || dd_data::combat::text(row, "override_trait_type_ids")? != "berserk"
-            || crate::native_number::darkest(dd_data::combat::text(row, "override_trait_type_chances")?)? != 1.0
-            || game.traits.get("berserk").is_none_or(|value| value["overstress_type"] != "affliction")
-        {
-            return Err("无法预测: Flagellant Resolve override differs from Steam data".into());
+    let overrides = &hero.definition.mechanics.hero.resolve_override;
+    if state.steam_qualification.is_some() && state.route_loot.is_some() && !overrides.is_empty() {
+        let candidates = overrides.iter().filter(|(_, weight)| *weight > 0.0).collect::<Vec<_>>();
+        let weights = candidates.iter().map(|(_, weight)| *weight as f32).collect::<Vec<_>>();
+        if !weights.iter().sum::<f32>().is_finite() {
+            return Err("无法预测: class Resolve override weight overflow".into());
         }
-        // Steam 4a44e2 jumps past the generic onset test into weighted
-        // selection. The single authored entry still consumes a Rules draw.
-        uniform(state, "Rules", "Flagellant: weighted Resolve override",)?;
-        return queue_affliction(state, game, hero, "berserk");
+        // The authored table replaces the ordinary onset and history-weighted
+        // choice. The engine still rolls even if only one entry is eligible.
+        let sample = uniform(state, "Rules", format_args!("{:?}: weighted Resolve override", hero.key))?;
+        let (selected, _) = candidates[certain_choice(&weights, 0, sample)?];
+        let definition = dd_data::library::unique_json(&game.traits, selected, "class Resolve override")?;
+        return match definition["overstress_type"].as_str() {
+            Some("affliction") => queue_affliction(state, game, hero, selected),
+            Some("virtue") => queue_virtue(state, game, hero, selected, definition),
+            _ => Err(format!("无法预测: invalid Resolve override type {selected}")),
+        };
     }
-    if class
-        .records
-        .iter()
-        .any(|r| r.key.contains("trait") || r.key.contains("overstress"))
-    {
-        return Err("无法预测: class-specific overstress generation not aligned".into());
+    if class.records.iter().any(|record| record.key.contains("trait") || record.key.contains("overstress")) {
+        return Err("无法预测: unsupported class-specific Resolve configuration".into());
     }
     let resolver = Resolver::new(game)?;
     let chance = resolver.affliction_chance(state, hero, skill)?;
@@ -579,12 +579,19 @@ pub(crate) fn begin_pending_with(
     let weights = candidates.iter().map(|(_, w)| *w).collect::<Vec<_>>();
     let selected = &candidates[certain_choice(&weights, unknown_history, sample)?].0;
     let powerful = state.input_context.stop_at_settlement && selected == "powerful";
-    if !supports_virtue(state, selected) && !powerful {
+    if !supports_virtue(state, game, selected) && !powerful {
         return Err(format!(
             "无法预测: generated virtue {selected} Timeline not aligned"
         ));
     }
     let definition = dd_data::library::unique_json(&definitions, selected, "selected virtue")?;
+    queue_virtue(state, game, hero, selected, definition)
+}
+
+fn queue_virtue(
+    state: &mut BattleState, game: &GameData, hero: &Actor,
+    selected: &str, definition: &serde_json::Value,
+) -> Result<(), String> {
     let ids = definition["buff_ids"]
         .as_array()
         .ok_or("virtue Buff IDs missing")?
@@ -601,7 +608,7 @@ pub(crate) fn begin_pending_with(
     }
     let pending = PendingVirtue {
         hero: hero.key,
-        kind: selected.clone(),
+        kind: selected.to_owned(),
         buffs: ids,
         affliction: false,
         severity: 0,
@@ -769,7 +776,7 @@ fn finish_one(
             }
             state.live_runtime_buffs.entry(hero.key).or_default().extend(rows);
         }
-        if state.input_context.stop_at_settlement || steam_affliction(state, selected) {
+        if state.input_context.stop_at_settlement || steam_affliction(state, game, selected) {
             let maximum = crate::combat_stats::Resolver::new(game)?.hp_reaction_maximum(state, hero)?;
             let hp = state.hp(hero.key)?;
             if maximum < hp {

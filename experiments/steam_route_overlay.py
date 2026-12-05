@@ -116,8 +116,19 @@ def record_route_failure(path, kind, **details):
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
-    except (OSError, ValueError, storage_budget.StorageLimitError) as error:
-        print(f"无法保存战斗求解失败日志：{error}", file=sys.stderr, flush=True)
+        return True
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"无法写入战斗求解日志：{error}", file=sys.stderr, flush=True)
+        return False
+
+
+def record_plan_assumptions(path, seen, pid, sequence, plan):
+    for route in plan.get("routes", ()):
+        for note in route.get("assumptions", ()):
+            if note not in seen and record_route_failure(
+                path, "prediction_assumption", pid=pid, sequence=sequence, reason=note,
+            ):
+                seen.add(note)
 
 
 def record_plan_failure(path, pid, sequence, sample, result):
@@ -375,12 +386,26 @@ def start_worker(game_root, scratch):
         )
 
 
+def publish_search_wait(server, visible=None, *, live_turn=None, stopped=False):
+    """End the progress display while retaining a route for the same decision."""
+    if visible is not None:
+        server.publish(visible["status"], data=dict(
+            visible, battle_progress=None, live_turn=live_turn, search_request=None,
+            search_stopped=stopped))
+    elif stopped:
+        server.publish("idle", "搜索已中止。点「重算」从当前局面重新搜索。",
+                       data={"search_stopped": True})
+    else:
+        server.publish("idle", "等待本场战斗的英雄行动。")
+
+
 def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
     (WORK / "steam-overlay").mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
     no_redirect(WEBVIEW_DATA)
     saved_settings = load_settings(SETTINGS)
     failure_log = WORK / "steam-overlay/route-failures.jsonl"
+    assumption_log = failure_log.with_name("prediction-assumptions.jsonl")
     settlement = None if probe or verify_window else FarmSettlement(
         lambda kind, **details: record_route_failure(
             failure_log.with_name("farm-settlement.jsonl"), kind, **details))
@@ -412,6 +437,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
             verified_playback = None
             rejected_playback = None
             plan_witnesses = set()
+            logged_assumptions = set()
             capture_witnesses = set()
             visible = None
             visible_sample = None
@@ -459,11 +485,13 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         generation += 1
                         halted = None
                         completed = visible = previous_published = preview_turn = None
-                        server.publish("computing", "正在从当前局面重新计算。")
+                        publish_search_wait(server)
                     elif command[0] == "stop_search":
                         halted = requested if pending is not None else candidate
                         if pending is not None:
                             cancel.touch(exist_ok=True)
+                        publish_search_wait(server, visible, live_turn=preview_turn,
+                                            stopped=visible is None or visible is not pending_first_plan)
                 if hud:
                     if hud.failure:
                         raise RuntimeError(f"游戏内界面无法加载：{hud.failure}")
@@ -493,6 +521,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             server.reset_stall_rule(battle_root is not None)
                         visible = visible_sample = previous_published = completed = preview_turn = None
                         plan_witnesses.clear()
+                        logged_assumptions.clear()
                         capture_witnesses.clear()
                     if server is not None:
                         if phase == 0 and server.stall_rule is not None:
@@ -552,7 +581,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             visible, battle_progress="resolving", live_turn=preview_turn))
                     elif battle_root is None:
                         server.publish("idle", "等待单机战役的英雄行动。")
-                    elif phase and pending is None and completed is None:
+                    elif phase and pending is None and completed is None and halted is None:
                         server.publish("idle", "等待本场战斗的英雄行动。")
                     capture_error_since = last_capture_error = None
                 except (OSError, ValueError, struct.error) as error:
@@ -627,6 +656,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             visible_sample = requested_sample
                             previous_published = visible["battle"]["decision_id"]
                             preview_turn = None
+                            record_plan_assumptions(assumption_log, logged_assumptions, memory.pid, sequence, visible)
                             server.publish("ready", data=dict(visible, battle_progress="refining",
                                                              search_request=sequence))
                     if (server is not None and decision == requested and not cancel.exists()
@@ -637,11 +667,22 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         server.publish(visible["status"] if visible else "computing", data=data)
                     if pending_deadline is not None and not pending.done() and now >= pending_deadline:
                         pending_timeout_reason = f"导入或路线搜索超过 {pending_timeout} 秒。"
+                        pending_deadline = None
                         cancel.touch(exist_ok=True)
+                        if server is not None and requested_playback is None and not superseded:
+                            server.publish("unavailable", pending_timeout_reason)
                         stop(worker)
-                    # A one-frame capture gap must not discard a completed result.
-                    if pending.done() and (decision == requested or superseded or
-                                           (cancel.exists() and not pending_timeout_reason)):
+                    cancelled = cancel.exists()
+                    if (server is not None and requested_playback is None and not pending_timeout_reason
+                            and (cancelled or pending.done() and decision != requested)):
+                        manual_stop = halted == requested and not superseded
+                        current_route = visible if manual_stop or not superseded and decision == requested else None
+                        publish_search_wait(server, current_route, live_turn=preview_turn,
+                                            stopped=manual_stop and (current_route is None
+                                                or current_route is not pending_first_plan))
+                    # Keep a finished reply through a brief capture gap, but
+                    # drain cancelled requests even when no decision is available.
+                    if pending.done() and (decision == requested or superseded or cancelled):
                         try:
                             reply = pending.result()
                             if requested_playback is not None:
@@ -697,6 +738,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if probe:
                             output(result)
                             return 0 if result["status"] == "ready" else 4
+                        record_plan_assumptions(assumption_log, logged_assumptions, memory.pid, sequence, result)
                         report = record_plan_failure(failure_log, memory.pid, sequence, requested_sample, result)
                         if report is not None:
                             reasons = tuple(sorted({r for r in report["unknown_actions"] if r.startswith("无法预测")} | set(report["loot_reasons"])
@@ -724,13 +766,8 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                              and rejected_playback[:3] == playback_key else None)
                 verify_only = playback is not None
                 if halted is not None and decision == halted:
-                    if visible is not None:
-                        server.publish(visible["status"], data=dict(
-                            visible, battle_progress=None, live_turn=preview_turn,
-                            search_stopped=visible is not pending_first_plan))
-                    else:
-                        server.publish("idle", "搜索已中止。点「重算」从当前局面重新搜索。",
-                                       data={"search_stopped": True})
+                    publish_search_wait(server, visible, live_turn=preview_turn,
+                                        stopped=visible is None or visible is not pending_first_plan)
                 elif (stable and (verify_only or decision != completed) and checkpoint_plan is None
                       and rejection is None and not waiting_for_action
                       and (not verify_only or now >= checkpoint_retry_at)):

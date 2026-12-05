@@ -28,7 +28,12 @@ pub fn all_enemies_dead(state: &BattleState) -> Result<bool, String> {
             continue;
         }
         seen = true;
-        if !actor.is_corpse() && (state.hp(actor.key)? > 0.0
+        let counts_as_enemy = if state.steam_qualification.is_some() && actor.hero.is_none() {
+            !actor.definition.mechanics.lifecycle.is_temporary()
+        } else {
+            !actor.is_corpse()
+        };
+        if counts_as_enemy && (state.hp(actor.key)? > 0.0
             || crate::monster_life::awaits_death_skill(state, actor))
             && !defeated_master(state, actor)?
         {
@@ -62,6 +67,15 @@ pub fn try_finish(
     game: &GameData,
     dead: &[ActorKey],
 ) -> Result<bool, String> {
+    try_finish_with_uncredited(state, game, dead, &[])
+}
+
+pub(crate) fn try_finish_with_uncredited(
+    state: &mut BattleState,
+    game: &GameData,
+    dead: &[ActorKey],
+    uncredited: &[ActorKey],
+) -> Result<bool, String> {
     if dead.is_empty() || !all_enemies_dead(state)? {
         return Ok(false);
     }
@@ -78,7 +92,7 @@ pub fn try_finish(
             }
         }
     }
-    let generated = finish_components(state, game, dead)?;
+    let generated = finish_battle(state, game, dead, uncredited, false, None)?;
     apply_rewards(state, game, &generated)?;
     Ok(true)
 }
@@ -122,7 +136,7 @@ pub fn finish_components(
     game: &GameData,
     dead: &[ActorKey],
 ) -> Result<crate::loot::Generated, String> {
-    finish_battle(state, game, dead, false, None)
+    finish_battle(state, game, dead, &[], false, None)
 }
 
 pub(crate) fn finish_crow_escape(state: &mut BattleState, game: &GameData, crow: ActorKey) -> Result<(), String> {
@@ -133,19 +147,19 @@ pub(crate) fn finish_crow_escape(state: &mut BattleState, game: &GameData, crow:
     {
         return Err("无法预测: alternate Crow escape termination".into());
     }
-    finish_battle(state, game, &[crow], true, None)?;
+    finish_battle(state, game, &[crow], &[], true, None)?;
     Ok(())
 }
 
 pub(crate) fn finish_farm_goal(state: &mut BattleState, game: &GameData) -> Result<(), String> {
-    let generated = finish_battle(state, game, &[], false, None)?;
+    let generated = finish_battle(state, game, &[], &[], false, None)?;
     apply_rewards(state, game, &generated)
 }
 
 pub(crate) fn finish_farm_room(
     state: &mut BattleState, game: &GameData, group_ended: bool, entered_starting_room: bool,
 ) -> Result<(), String> {
-    finish_battle(state, game, &[], false, Some((group_ended, entered_starting_room)))?;
+    finish_battle(state, game, &[], &[], false, Some((group_ended, entered_starting_room)))?;
     Ok(())
 }
 
@@ -153,6 +167,7 @@ fn finish_battle(
     state: &mut BattleState,
     game: &GameData,
     dead: &[ActorKey],
+    uncredited: &[ActorKey],
     escaped: bool,
     farm_room: Option<(bool, bool)>,
 ) -> Result<crate::loot::Generated, String> {
@@ -330,7 +345,19 @@ fn finish_battle(
         }
     }
     if !escaped && farm_room.is_none() {
-        crate::lifecycle::credit_monster_deaths(state, game, dead, &[])?;
+        crate::lifecycle::credit_monster_deaths(state, game, dead, uncredited)?;
+    }
+    if state.steam_qualification.is_some() && !escaped && farm_room.is_none() && all_enemies_dead(state)? {
+        // Monster after-turn cleanup ends remaining temporary bodies directly
+        // once no counted enemy is alive, without another damage or kill event.
+        let actors = state.actors.clone();
+        for actor in actors.iter().filter(|actor| actor.key.side == Side::Monsters
+            && actor.hero.is_none() && actor.definition.mechanics.lifecycle.is_temporary())
+        {
+            if state.hp(actor.key)? > 0.0 && !crate::monster_life::awaits_death_skill(state, actor) {
+                crate::monster_life::start_death_without_damage(state, game, actor, 0.0)?;
+            }
+        }
     }
     let mut mode_skills = Vec::new();
     for actor in &heroes {

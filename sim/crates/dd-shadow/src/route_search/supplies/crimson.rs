@@ -45,7 +45,7 @@ pub(super) fn apply(
             return Err("无法预测: native Cure item effect shape".into());
         }
         let roll = state.rng.draw("Rules", supply.id(), Call::Uniform)?.parse::<f32>()?;
-        effects::trait_acceptance(state, raw, hero, "Rules")?;
+        effects::trait_acceptance(state, game, raw, hero, "Rules")?;
         let base = crate::native_number::darkest(text(raw, "chance")?)?;
         let chance = resolver.effect_chance_without_skill(state, hero, hero, supply.id(), base)?;
         if chance > roll {
@@ -69,7 +69,7 @@ fn apply_inline(
     let raw = game.effect_source(name)?;
     let roll = state.rng.draw("Rules", name, Call::Uniform)?.parse::<f32>()?;
     if effects::target_eligible(state, game, hero, raw)? {
-        effects::trait_acceptance(state, raw, hero, "Rules")?;
+        effects::trait_acceptance(state, game, raw, hero, "Rules")?;
         let attached = crate::stat_effect::apply_inventory_stats(state, game, hero, raw, roll)?;
         if !attached.is_empty() {
             supply.track(state, hero, &attached);
