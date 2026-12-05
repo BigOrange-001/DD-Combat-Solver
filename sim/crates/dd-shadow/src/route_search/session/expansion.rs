@@ -594,7 +594,7 @@ fn accept_calm_finishes(phases: &mut [Explored], initial: &Summary, settings: &S
     if candidates.len() < required || completed_order(candidates, settings.loot_preview).len() < required {
         return false;
     }
-    for phase in phases.iter_mut() { phase.finished.retain(&calm); }
+    // The witness ends the search. Keep other finished drops for the final ranking.
     phases[0].pressure_policy = Some("verified_calm_finish");
     true
 }
