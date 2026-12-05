@@ -17,6 +17,8 @@ pub(super) struct MemoryBudget {
     #[cfg(windows)]
     next_sample_ms: std::sync::atomic::AtomicU64,
     #[cfg(windows)]
+    peak_private: std::sync::atomic::AtomicUsize,
+    #[cfg(windows)]
     search_bytes: usize,
     #[cfg(windows)]
     system_reserve_bytes: u64,
@@ -28,6 +30,8 @@ impl Default for MemoryBudget {
             reached: AtomicBool::new(false),
             #[cfg(windows)]
             next_sample_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(windows)]
+            peak_private: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(windows)]
             search_bytes: std::env::var("DD_ROUTE_SEARCH_MEMORY_BYTES")
                 .ok().and_then(|value| value.parse().ok()).unwrap_or(DEFAULT_SEARCH_MEMORY_BYTES),
@@ -46,19 +50,47 @@ impl MemoryBudget {
             let next = self.next_sample_ms.load(Ordering::Relaxed);
             if now >= next
                 && self.next_sample_ms.compare_exchange(next, now + 4, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && (private_memory_bytes() >= self.search_bytes
-                    || self.system_reserve_bytes > 0
-                        && available_system_bytes().is_some_and(|bytes| bytes <= self.system_reserve_bytes))
             {
-                self.reached.store(true, Ordering::Relaxed);
+                let private = private_memory_bytes();
+                self.peak_private.fetch_max(private, Ordering::Relaxed);
+                if private >= self.search_bytes || (self.system_reserve_bytes > 0
+                    && available_system_bytes().is_some_and(|bytes| bytes <= self.system_reserve_bytes))
+                {
+                    self.reached.store(true, Ordering::Relaxed);
+                }
             }
         }
         self.reached.load(Ordering::Relaxed)
     }
 
+    fn allows_widening(&self, _base: NonZeroU8, _wider: NonZeroU8) -> bool {
+        #[cfg(windows)]
+        {
+            let current = private_memory_bytes() as u64;
+            let peak = (self.peak_private.load(Ordering::Relaxed) as u64).max(current);
+            let mut ceiling = self.search_bytes as u64;
+            if self.system_reserve_bytes > 0 {
+                let Some(available) = available_system_bytes() else { return false };
+                ceiling = ceiling.min(current.saturating_add(available.saturating_sub(self.system_reserve_bytes)));
+            }
+            widening_fits_memory(peak, ceiling, _base, _wider)
+        }
+        #[cfg(not(windows))]
+        { true }
+    }
+
     fn hit_limit(&self) -> bool {
         self.reached.load(Ordering::Relaxed)
     }
+}
+
+// Project the peak in proportion to beam width and leave 25% on top of
+// the estimate for larger layers and other applications. The live guard
+// stays active throughout the pass even when this projection fits.
+#[cfg(any(windows, test))]
+fn widening_fits_memory(peak: u64, ceiling: u64, base: NonZeroU8, wider: NonZeroU8) -> bool {
+    peak > 0 && u128::from(peak) * u128::from(wider.get()) * 5
+        <= u128::from(ceiling) * u128::from(base.get()) * 4
 }
 
 #[cfg(windows)]
@@ -137,6 +169,7 @@ fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
 }
 
 pub(super) enum Expansion {
+    RecoveryLimit,
     RoundLimit,
     DepthLimit,
     TimeLimit,
@@ -156,6 +189,7 @@ pub(super) struct Search<'a> {
     pub settings: &'a Settings,
     pub boss: bool,
     pub stable_boss_search: bool,
+    pub recovery_death_limit: Option<usize>,
     pub boss_pressure: bool,
     pub adaptive_search: bool,
     pub widening: bool,
@@ -265,6 +299,12 @@ impl Search<'_> {
     ) -> Option<Expansion> {
         if cancelled() {
             return None;
+        }
+        if self.recovery_death_limit.is_some_and(|deaths| route.summary.dead() >= deaths)
+            && !route.state().actors.iter().chain(&route.state().detached_actors)
+                .any(|actor| actor.key.side == Side::Monsters && actor.hero.is_some())
+        {
+            return Some(Expansion::RecoveryLimit);
         }
         let phases = 1 + route.state().input_context.monster_death_class_changes;
         let depth = self.scale.depth(route.tail.is_some()).saturating_mul(phases);
@@ -473,6 +513,8 @@ pub(super) struct Explored {
     pub farm_checkpoints: usize,
     pub opening_pruned: BTreeSet<Choice>,
     pub pruned: bool,
+    pub recovery_limited: bool,
+    pub widening_memory_limited: bool,
     pub depth_limited: bool,
     pub timed_out: bool,
 }
@@ -504,6 +546,69 @@ fn diversity_gap(phases: &[Explored]) -> bool {
         }
     }
     !safe || phases.iter().any(|phase| phase.opening_pruned.iter().any(|choice| !settled.contains(choice)))
+}
+
+// Only spend a further pass on a recovered party if it could save another hero.
+// Evaluate complete passes, so a short early win cannot crowd out a longer recovery.
+fn recovered_party(
+    phases: &[Explored], initial: &Summary, max_routes: usize, widened: bool,
+) -> Option<(usize, bool)> {
+    let finished = || phases.iter().flat_map(|phase| &phase.finished);
+    let has_safe = finished().any(Route::safe_ending);
+    let eligible = || finished().filter(|route| !has_safe || route.safe_ending());
+    let best = eligible().min_by_key(|route| rank(route))?;
+    let (deaths, lasting, doors, checks, afflictions) = best.harm();
+    if (lasting, doors, checks, afflictions) != (0, 0, 0, 0)
+        || best.summary.remaining_dot_tenths() != 0
+        || best.supply_count() > usize::from(deaths > 0)
+    {
+        return None;
+    }
+    let mut survivors = 0;
+    let mut deficit = 0;
+    let mut stress_gain = 0;
+    for hero in best.summary.heroes.iter().filter(|hero| !hero.dead) {
+        let before = initial.heroes.iter().find(|before| before.key == hero.key)?;
+        if hero.door || (hero.affliction && !before.affliction) {
+            return None;
+        }
+        survivors += 1;
+        deficit += hero.deficit;
+        stress_gain += before.stress - hero.stress;
+    }
+    if survivors == 0 {
+        return None;
+    }
+    // With little stress left, healing is the main remaining opportunity.
+    let recovered = if best.summary.stress() <= 50 {
+        deficit <= 30
+    } else {
+        stress_gain >= 40 * survivors && (deficit <= 30 * survivors
+            || (widened && deaths == 0 && best.summary.hp() >= initial.hp()))
+    };
+    if !recovered {
+        return None;
+    }
+    // Use the same non-dominated alternatives as the published plan. Multiple
+    // useful outcomes can share their first action, particularly in a boss fight.
+    let same_harm = eligible().filter(|route| route.harm() == best.harm());
+    if completed_order(same_harm, false).len() < max_routes {
+        return None;
+    }
+    // Only curtail the optional retry for one loss that occurred on the
+    // same decision as the player's target selection. A later unrelated
+    // death still gets all of the ordinary attempts to save that hero.
+    let chosen_losses = deaths == 1 && best.summary.heroes.iter().find(|hero| hero.dead)
+        .is_some_and(|victim| {
+            let mut previous_deaths = initial.dead();
+            best.legs.ordered().into_iter().any(|leg| {
+                let selected = leg.harm.0 > previous_deaths
+                    && leg.monster_targets.as_ref() == [victim.key];
+                previous_deaths = leg.harm.0;
+                selected
+            })
+        });
+    Some((deaths, chosen_losses))
 }
 
 impl Search<'_> {
@@ -643,15 +748,34 @@ impl Search<'_> {
             phases.iter().any(|phase| phase.finished.iter().any(Route::safe_ending))
         };
         let steam = self.adaptive_search && root.state().steam_qualification.is_some();
+        let allow_recovery_stop = steam && !self.settings.loot_preview
+            && self.settings.search_width.get() == 1;
+        let recovery_limit = |phases: &[Explored], widened| {
+            if allow_recovery_stop {
+                recovered_party(phases, &root.summary, self.settings.max_routes.clamp(1, 10), widened)
+            } else { None }
+        };
         let mut extra_seed = seed;
         if !boundary.is_empty() && !self.memory.hit_limit() {
             // Resume the simulated battle and RNG at each cutoff. Give these
             // proven prefixes priority over exploring a different opening.
-            phases.push(self.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
+            let recovery = recovery_limit(&phases, false);
+            if recovery.is_some_and(|(deaths, _)| deaths == 0) {
+                phases.last_mut().unwrap().recovery_limited = true;
+                return Ok(phases);
+            }
+            let resumed = Search { recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..*self };
+            phases.push(resumed.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
         }
         if widen && !self.memory.hit_limit() {
+            let limit = recovery_limit(&phases, false).map(|(deaths, _)| deaths);
+            if limit == Some(0) {
+                phases.last_mut().unwrap().recovery_limited = true;
+                return Ok(phases);
+            }
+            let focused = Search { recovery_death_limit: limit, ..*self };
             let rerun_started = Instant::now();
-            phases.push(self.explore(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled)?);
+            phases.push(focused.explore(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled)?);
             let elapsed = self.start.elapsed();
             let observed_cost = rerun_started.elapsed();
             if steam
@@ -660,10 +784,25 @@ impl Search<'_> {
                 && phases.last().is_some_and(|phase| phase.pruned && !phase.timed_out)
                 && diversity_gap(&phases)
             {
-                let adaptive = Search { scale: Scale::Extended(width), budget, widening: true, ..*self };
-                phases.push(adaptive.explore(
-                    vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled,
-                )?);
+                let recovery = recovery_limit(&phases, true);
+                // Once a full-width pass looking for fewer losses has exhausted its beam,
+                // skip the speculative double-width retry for a player-selected sacrifice.
+                let searched_for_survivors = recovery.is_some_and(|(deaths, chosen_losses)| {
+                    chosen_losses && limit == Some(deaths)
+                });
+                let limit = recovery.map(|(deaths, _)| deaths);
+                if limit == Some(0) || searched_for_survivors {
+                    phases.last_mut().unwrap().recovery_limited = true;
+                    return Ok(phases);
+                }
+                if self.memory.allows_widening(base, width) {
+                    let adaptive = Search { scale: Scale::Extended(width), budget, widening: true, recovery_death_limit: limit, ..*self };
+                    phases.push(adaptive.explore(
+                        vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled,
+                    )?);
+                } else {
+                    phases.last_mut().unwrap().widening_memory_limited = true;
+                }
             }
         }
         if self.stable_boss_search {
@@ -737,7 +876,7 @@ impl Search<'_> {
             let mut next = Vec::new();
             for (route, expansion) in self.layer(frontier, workers, cancelled)? {
                 let (children, reasons) = match expansion {
-                    Expansion::RoundLimit => continue,
+                    Expansion::RecoveryLimit | Expansion::RoundLimit => continue,
                     Expansion::DepthLimit => {
                         depth_limited = true;
                         if self.scale == Scale::Classic {
@@ -837,7 +976,7 @@ impl Search<'_> {
                     }
                 }
             }
-            if farm_boss_start.is_some() && !settings.farm_segmented_search && safe_ending_found {
+            if safe_ending_found && !(farm && settings.farm_segmented_search) {
                 // Whole-fight search never reopens these riskier prefixes
                 // once it has a safe finish. Release their combat states now.
                 deferred.clear();
@@ -954,8 +1093,25 @@ impl Search<'_> {
             farm_checkpoints,
             opening_pruned,
             pruned,
+            recovery_limited: self.recovery_death_limit.is_some(),
+            widening_memory_limited: false,
             depth_limited,
             timed_out,
         })
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn widening_respects_the_available_ceiling_and_keeps_margin() {
+        let base = NonZeroU8::new(8).unwrap();
+        let wider = NonZeroU8::new(16).unwrap();
+        assert!(widening_fits_memory(400, 1000, base, wider));
+        assert!(!widening_fits_memory(401, 1000, base, wider));
+        assert!(!widening_fits_memory(0, 1000, base, wider));
+        assert!(!widening_fits_memory(u64::MAX, u64::MAX, base, wider));
     }
 }

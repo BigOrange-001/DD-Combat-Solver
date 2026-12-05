@@ -53,8 +53,10 @@ impl<'a> Outcome<'a> {
     }
 }
 
-fn completed_order(routes: &[Route], loot_ordered: bool) -> Vec<usize> {
-    let outcomes = routes.iter().map(Outcome::of).collect::<Vec<_>>();
+fn completed_order<'a>(
+    routes: impl IntoIterator<Item = &'a Route>, loot_ordered: bool,
+) -> Vec<usize> {
+    let outcomes = routes.into_iter().map(Outcome::of).collect::<Vec<_>>();
     let frontier = outcomes
         .iter()
         .enumerate()
@@ -879,6 +881,7 @@ impl Session {
             boss,
             stable_boss_search,
             boss_pressure: false,
+            recovery_death_limit: None,
             adaptive_search,
             widening: false,
             start,
@@ -973,6 +976,12 @@ impl Session {
                 }
                 finished.extend(phase.finished);
                 partial.extend(phase.partial);
+                if phase.widening_memory_limited {
+                    limits.insert("预计自动加宽会超出内存余量，保留当前搜索宽度");
+                }
+                if phase.recovery_limited {
+                    limits.insert("已找到恢复良好的完整路线，缩减后续搜索");
+                }
                 if phase.pruned {
                     limits.insert("按预算随机保留部分分支");
                 }

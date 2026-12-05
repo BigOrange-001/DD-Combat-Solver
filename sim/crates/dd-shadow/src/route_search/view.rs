@@ -37,7 +37,7 @@ pub(super) struct HeroView {
 pub(super) struct Hero {
     pub key: ActorKey,
     pub view: HeroView,
-    deficit: i32,
+    pub(super) deficit: i32,
     pub stress: i32,
     pub hp_tenths: i32,
     pub remaining_dot_tenths: i64,
