@@ -123,6 +123,7 @@ pub(super) fn merge(routes: Vec<Route>) -> Vec<Route> {
             let prior = &unique[index];
             route.legs.len() == prior.legs.len()
                 && route.summary == prior.summary
+                && route.played_anchor == prior.played_anchor
                 && route.tail == prior.tail
                 && route.skipped_finish == prior.skipped_finish
                 && route.has_pass() == prior.has_pass()

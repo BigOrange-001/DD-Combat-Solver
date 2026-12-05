@@ -183,9 +183,28 @@ impl Leg {
     }
 }
 type Harm = (usize, usize, usize, usize, usize);
+const SETUP_ROUNDS: u32 = 4;
+
+#[derive(PartialEq, Eq)]
+struct SetupTrial {
+    round: u32,
+    enemy_hp: i32,
+    burden: i32,
+    primary_hp: Option<i64>,
+    phase_changes: usize,
+}
+
+impl SetupTrial {
+    fn expired(&self, round: u32) -> bool {
+        round.saturating_sub(self.round) >= SETUP_ROUNDS
+    }
+}
+
 #[derive(Clone)]
 struct Route {
     active: Option<Arc<BattleState>>,
+    setup_trial: Option<Arc<SetupTrial>>,
+    played_anchor: bool,
     loot_inventory: Option<Arc<loot_priority::Inventory>>,
     farm_boss_won: bool,
     summary: Summary,
@@ -255,6 +274,8 @@ impl Route {
         state.input_context.farm_boss_search = crate::farm_wave::boss_search(&state);
         Self {
             active: Some(Arc::new(state)),
+            setup_trial: None,
+            played_anchor: false,
             loot_inventory: None,
             farm_boss_won: false,
             summary: initial.clone(),
@@ -285,6 +306,16 @@ impl Route {
     fn safe_ending(&self) -> bool {
         self.ended && self.stop.is_none() && self.harm() == (0, 0, 0, 0, 0)
             && self.summary.heroes.iter().all(|hero| !hero.door && !hero.affliction)
+    }
+
+    fn protect_setup(&mut self, primary_hp: Option<i64>) {
+        if self.setup_trial.is_none() {
+            self.setup_trial = Some(Arc::new(SetupTrial {
+                round: self.summary.round, enemy_hp: self.summary.enemy_hp,
+                burden: self.summary.battle_loss(), primary_hp,
+                phase_changes: self.state().input_context.monster_death_class_changes,
+            }));
+        }
     }
 
     fn has_pass(&self) -> bool {
@@ -757,6 +788,8 @@ fn grow_prepared(
     let mut next = Route {
         farm_boss_won: crate::farm_wave::boss_search_defeated(&after),
         active: Some(Arc::new(after)),
+        setup_trial: route.setup_trial.clone(),
+        played_anchor: route.played_anchor,
         loot_inventory: route.loot_inventory.clone(),
         summary,
         stop,
@@ -866,8 +899,10 @@ fn retain(
     preserve_opening: bool,
     preserve_delayed: bool,
     boss_pressure: bool,
+    track_setups: bool,
     rng: &mut PruningRng,
 ) -> Vec<Route> {
+    if width == 0 { return Vec::new(); }
     if frontier.len() <= width {
         return frontier;
     }
@@ -928,11 +963,12 @@ fn retain(
             reserved.push(route);
         }
         let mut remainder = Vec::with_capacity(tickets.len());
-        for (ticket, index, route) in tickets {
+        for (ticket, index, mut route) in tickets {
             let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
             if reserved.len() < width / 4 && index >= lower_half && route.harm() == leading_harm
                 && diversity.is_some_and(|leg| openings.insert((leg.actor, leg.choice.clone())))
             {
+                if track_setups { route.protect_setup(None); }
                 reserved.push(route);
             } else {
                 remainder.push((ticket, index, route));
@@ -962,7 +998,7 @@ fn retain(
         }
     }
     tickets.truncate(width - reserved.len());
-    tickets.into_iter().map(|(_, _, r)| r).chain(reserved).collect()
+    tickets.into_iter().map(|(_, _, route)| route).chain(reserved).collect()
 }
 
 fn save_partial(partial: &mut Vec<Route>, mut route: Route, reason: &str) {

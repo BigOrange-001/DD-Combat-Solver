@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 mod expansion;
+mod long_fight;
 use expansion::{MEMORY_LIMIT_REASON, MemoryBudget, Search};
 
 #[derive(PartialEq, Eq)]
@@ -882,6 +883,9 @@ impl Session {
             stable_boss_search,
             boss_pressure: false,
             recovery_death_limit: None,
+            completion_targets: None,
+            track_setups: false,
+            anchor: None,
             adaptive_search,
             widening: false,
             start,
@@ -932,6 +936,9 @@ impl Session {
             }
             plan
         };
+        let mut setup_cuts = 0;
+        let mut memory_trims = 0;
+        let mut repair_windows = Vec::new();
         if search_more {
             let seed = if stable_boss_search {
                 // The probe sequence changes on a manual recalculation. Seed
@@ -969,6 +976,12 @@ impl Session {
             };
             for phase in search.passes(make_root(), workers, seed, &cancelled, &mut first_farm_finish)? {
                 attempts += phase.attempts;
+                setup_cuts += phase.setup_cuts;
+                memory_trims += phase.memory_trims;
+                if let Some((start, action)) = phase.repair_window {
+                    repair_windows.push(json!({"from_round": start, "action_round": action,
+                        "complete_candidates": phase.finished.len()}));
+                }
                 merged += phase.merged;
                 farm_checkpoints += phase.farm_checkpoints;
                 if let Scale::Extended(width) = phase.scale {
@@ -1163,6 +1176,9 @@ impl Session {
         plan["status_reason"] = json!(reason);
         plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),"timelines":attempts,
             "distinct_routes":distinct,"shown":alternatives.len(),"reused":reused,"limits":limits});
+        if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
+        if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
+        if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
         plan["unknown_actions"] = json!(refusals);
         plan["routes"] = json!(alternatives.iter().enumerate().map(|(i, route)| {
                 let score = loot_score(route);
