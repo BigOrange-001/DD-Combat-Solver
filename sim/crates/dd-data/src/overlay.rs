@@ -40,9 +40,15 @@ pub struct Overlay {
     pub unknown_extensions: BTreeMap<String, usize>,
 }
 pub fn combat_inventory_path(path: &str) -> bool {
-    path.starts_with("inventory/") && !path.contains("..") && !path.contains('\\')
+    (path.starts_with("inventory/") || inventory_dlc_root(path).is_some())
+        && !path.contains("..") && !path.contains('\\')
         && [".inventory.items.darkest", ".inventory.system_configs.darkest", ".inventory.extra_stack_limits.darkest"]
             .iter().any(|suffix| path.ends_with(suffix))
+}
+
+fn inventory_dlc_root(path: &str) -> Option<&str> {
+    let (root, _) = path.split_once("/inventory/")?;
+    PACKAGES.iter().any(|(_, roots)| roots.contains(&root) && !root.is_empty()).then_some(root)
 }
 
 pub fn prediction_source_path(path: &str) -> bool {
@@ -214,6 +220,7 @@ impl Overlay {
         if self.frozen004.is_some() || !self.mod_layers.is_empty() {
             return Err("combat sources already mounted".into());
         }
+        let stock_layers = self.layers.len();
         for entry in mods {
             let index = self.layers.len();
             let id = format!("mod:{index}");
@@ -225,6 +232,14 @@ impl Overlay {
                 if !prediction_source_path(path)
                     || !Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                     return Err(format!("invalid combat mod path {path}"));
+                }
+                if combat_inventory_path(path)
+                    && let Some(root) = inventory_dlc_root(path)
+                    && !self.layers[..stock_layers].iter().any(|layer| {
+                        layer.root == self.layers[0].root.join(root)
+                    })
+                {
+                    continue;
                 }
                 self.paths.insert(path.clone(), vec![index]);
             }
@@ -379,14 +394,25 @@ impl Overlay {
         }
         self.read_active_versions(relative)
     }
-    /// Shadow battle-end serialization needs the enabled inventory class
-    /// and system configuration records. Keep this explicit read scope apart
-    /// from the legacy combat and initial-campaign readers.
-    pub fn read_combat_inventory(&self, relative: &str) -> Result<Vec<Vec<u8>>> {
-        if !combat_inventory_path(relative) {
-            return Err("outside shadow combat inventory read scope".into());
+    pub(crate) fn combat_inventory_sources(&self, suffix: &str) -> Vec<(&str, usize, usize)> {
+        let mut sources = Vec::new();
+        for path in self.paths.keys().filter(|path| combat_inventory_path(path) && path.ends_with(suffix)) {
+            let priority = self.mod_priority(path);
+            for layer in self.sources(path) {
+                if priority == 0
+                    && let Ok(root) = self.layers[layer].root.strip_prefix(&self.layers[0].root)
+                    && !root.as_os_str().is_empty()
+                    && self.mod_priority(&root.join(path).to_string_lossy().replace('\\', "/")) > 0
+                {
+                    // DLC sources are indexed under their package-local path.
+                    // A mod can replace the full game-relative file.
+                    continue;
+                }
+                sources.push((path.as_str(), layer, priority));
+            }
         }
-        self.read_active_versions(relative)
+        sources.sort_by_key(|&(_, _, priority)| std::cmp::Reverse(priority));
+        sources
     }
     /// Exact definitions for shadow quest-goal listeners, separate from the
     /// combat/opening readers and from arbitrary player save paths.
@@ -616,6 +642,59 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
+
+    #[test]
+    fn inventory_mods_resolve_by_file_and_item_identity() {
+        let stock = Mini::new();
+        let lower = Mini::new();
+        let higher = Mini::new();
+        let stock_file = "inventory/base.inventory.items.darkest";
+        let lower_file = "inventory/changes.inventory.items.darkest";
+        let higher_file = "inventory/override.inventory.items.darkest";
+        let dlc_file = "dlc/702540_shieldbreaker/inventory/dlc.inventory.items.darkest";
+        stock.put(stock_file, "inventory_item: .type provision .id \"\" .base_stack_limit 12");
+        stock.put(dlc_file, concat!(
+            "inventory_item: .type estate .id prize .base_stack_limit 4\n",
+            "inventory_item: .type estate .id removed .base_stack_limit 1",
+        ));
+        lower.put(lower_file, concat!(
+            "inventory_item: .type provision .id \"\" .base_stack_limit 999\n",
+            "inventory_item: .type gem .id prize .base_stack_limit 10",
+        ));
+        higher.put(higher_file, "inventory_item: .type provision .id \"\" .base_stack_limit 10000");
+        higher.put(dlc_file, "inventory_item: .type estate .id prize .base_stack_limit 7");
+        let mods = [
+            ModLayer { root: lower.0.clone(), files: vec![lower_file.into()] },
+            ModLayer { root: higher.0.clone(), files: vec![higher_file.into(), dlc_file.into()] },
+        ];
+
+        let limits = |mut overlay: Overlay| {
+            overlay.mount_mods(&mods).unwrap();
+            overlay.freeze004().unwrap();
+            crate::library::inventory_records(&overlay, ".inventory.items.darkest", "inventory_item")
+                .unwrap().into_iter().map(|row| {
+                    let field = |name| crate::combat::text(&row, name).unwrap().to_owned();
+                    (field("type"), field("id"), field("base_stack_limit"))
+                }).collect::<Vec<_>>()
+        };
+        let config = ContentConfig::fixture();
+        let expected = |kind: &str, id: &str, limit: &str| (kind.to_owned(), id.to_owned(), limit.to_owned());
+        assert_eq!(
+            limits(Overlay::load(&stock.0, config.clone()).unwrap()),
+            [expected("provision", "", "10000"), expected("gem", "prize", "10")],
+        );
+        let mut config = config;
+        config.packages.push("shieldbreaker".into());
+        assert_eq!(
+            limits(Overlay::load(&stock.0, config).unwrap()),
+            [
+                expected("estate", "prize", "7"),
+                expected("provision", "", "10000"),
+                expected("gem", "prize", "10"),
+            ],
+        );
+    }
+
     #[test]
     fn mode_replaces_whole_files_and_package_modes_only_match_selected_mode() {
         let mini = Mini::new();

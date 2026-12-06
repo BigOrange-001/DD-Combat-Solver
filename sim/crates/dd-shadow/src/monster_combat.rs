@@ -286,7 +286,8 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     let plain_guard = !controlled && crate::guarding::steam_plain_guard(state, game, skill)?;
     let steam_friendly = state.steam_qualification.is_some() && skill.target.friendly
         && !skill.target.random && !skill.target.ranks.is_empty();
-    let live_support = (state.input_context.boss_rules() || collector_call
+    let targetless_movement = crate::monster_eligibility::steam_targetless_movement(state, &performer, skill);
+    let live_support = (state.input_context.boss_rules() || collector_call || targetless_movement
         || crate::reinforcements::corpse_bonus_summon(state, game, &performer, skill)?)
         && skill.target.ranks.is_empty() && choice.target == performer.key;
     let group_heal = (steam_friendly || state.input_context.boss_rules()) && skill.target.multi && heals
@@ -333,12 +334,15 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
         }
     }
     prepare_selected(state, game, &choice)?;
-    if state.input_context.boss_rules() {
+    if state.input_context.boss_rules() && !targetless_movement {
         crate::movement::monster_skill(state, game, skill)?;
     }
     // Original octo_guard:5a3189 (heal wrapper), then5a45b5 (effects).
     let raw=state.rng.draw("Battle", "Monster guard friendly heal range (5a3189)", dd_rng_exact::trace::Call::IntRange(range[0],range[1]))?
         .parse::<i32>().map_err(|e|e.to_string())?;
+    if targetless_movement {
+        crate::movement::monster_skill(state, game, skill)?;
+    }
     if crate::monster_life::awaits_death_skill(state, &performer) {
         let group = skill.effects.iter().find(|effect| effect.name == "kill_performer_group_other");
         let own = skill.effects.iter().find(|effect| effect.name == "kill_self_queued");
