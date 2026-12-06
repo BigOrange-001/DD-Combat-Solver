@@ -7,6 +7,7 @@ from ctypes import wintypes as W
 from datetime import datetime, timezone
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -18,6 +19,7 @@ from threading import Event, Thread
 import time
 from typing import NamedTuple
 import winreg
+import uuid
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import storage_budget
@@ -290,6 +292,36 @@ def find_profile(sample):
     return matches[0]
 
 
+# Rust's mapped_reply writer uses the same window. Acknowledging a block
+# transfers ownership back to the writer; @0 commits the complete UTF-8 reply.
+REPLY_WINDOW = 1024 * 1024
+
+
+def read_worker_reply(worker):
+    data = bytearray()
+    while True:
+        line = worker.stdout.readline()
+        if not line.endswith("\n"):
+            return None  # EOF, including a partial final line. Collect the exit reason.
+        if line.startswith("@"):
+            size = line[1:-1]
+            if size.isascii() and size.isdecimal() and len(size) <= len(str(REPLY_WINDOW)):
+                count = int(size)
+                if count == 0 and data:
+                    return json.loads(data)
+                if 0 < count <= REPLY_WINDOW:
+                    data.extend(worker.reply_map[:count])
+                    worker.stdin.write("+\n")
+                    worker.stdin.flush()
+                    continue
+        elif not data:
+            return json.loads(line)
+        # A producer might be blocked waiting for an acknowledgement. Retire
+        # the desynchronized worker before another decision can use its pipes.
+        stop(worker)
+        raise WorkerExited("战斗求解进程传回了无效的数据块。")
+
+
 def run_worker(worker, scratch, sample, memory, sequence, profile, settings, previous_published,
                expected_checkpoints=(), verify_only=False, playback_interval=None, loot_started=None,
                farm_first_route=None):
@@ -308,8 +340,7 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
     try:
         worker.stdin.write(json.dumps(request) + "\n")
         worker.stdin.flush()
-        while result := worker.stdout.readline():
-            reply = json.loads(result)
+        while (reply := read_worker_reply(worker)) is not None:
             status = reply["status"]
             if status not in ("snapshot_loot_search", "snapshot_farm_first_route"):
                 break
@@ -320,8 +351,8 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
             elif status == "snapshot_farm_first_route" and farm_first_route is not None:
                 farm_first_route(reply["plan"])
     except BrokenPipeError:
-        result = ""
-    if not result:
+        reply = None
+    if reply is None:
         storage_error = None
         try:
             try:
@@ -373,6 +404,7 @@ def close_worker_pipes(worker):
     with suppress(BrokenPipeError):
         worker.stdin.close()
     worker.stdout.close()
+    worker.reply_map.close()
 
 
 # Budget only the new, owned worker. Keep RAM and commit available for the
@@ -408,13 +440,22 @@ def start_worker(game_root, scratch):
     soft, hard = worker_memory_limits()
     environment = dict(os.environ, DD_ROUTE_SEARCH_MEMORY_BYTES=str(soft),
                        DD_ROUTE_SYSTEM_RESERVE_BYTES=str(WORKER_SYSTEM_RESERVE_BYTES))
-    with (scratch / "worker.stderr").open("wb") as stderr:
-        return subprocess.Popen(
-            [str(WORKER), str(game_root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-            text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
-            storage_expected_bytes=20_000_000,
-            env=environment, process_memory_limit_bytes=hard,
-        )
+    name = r"Local\DDRouteReply-" + uuid.uuid4().hex
+    environment["DD_ROUTE_REPLY_MAP"] = name
+    reply_map = mmap.mmap(-1, REPLY_WINDOW, tagname=name)
+    try:
+        with (scratch / "worker.stderr").open("wb") as stderr:
+            worker = subprocess.Popen(
+                [str(WORKER), str(game_root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+                storage_expected_bytes=20_000_000,
+                env=environment, process_memory_limit_bytes=hard,
+            )
+    except BaseException:
+        reply_map.close()
+        raise
+    worker.reply_map = reply_map
+    return worker
 
 
 def publish_search_wait(server, visible=None, *, live_turn=None, stopped=False):
