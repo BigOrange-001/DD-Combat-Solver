@@ -129,11 +129,13 @@ def remaining_timeline(route, start):
 
 
 class Playback:
-    def __init__(self, route, root, search_seconds, supply_policy=None, profile_snapshot=None):
+    def __init__(self, route, root, search_seconds, supply_policy=None, profile_snapshot=None,
+                 source_decision=None):
         self.actions = route_actions(route)
         self.route = route
         self.route_start = 0
         self.rank = route["rank"]
+        self.source_decision = source_decision
         self.supply_policy = supply_policy or {}
         self.complete_route = route["coverage"] == "complete"
         self.farm_boss_guids = frozenset(route.get("farm_boss_guids", ()))

@@ -6,6 +6,41 @@ use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet}};
 
 type Item = (String, String);
 
+#[derive(Default, serde::Serialize)]
+pub(super) struct FilterScore {
+    red_trinkets: i64,
+    blue_trinkets: i64,
+    heirlooms: i64,
+    gold: i64,
+}
+
+pub(super) fn filter_score(
+    loot: &Loot, transferred: &Loot, trinkets: Option<&dd_data::library::JsonLibrary>,
+) -> FilterScore {
+    let mut score = FilterScore::default();
+    for ((kind, id), &amount) in super::view::newly_earned_loot(loot, transferred).iter() {
+        match kind.as_str() {
+            "gold" => score.gold += amount,
+            "heirloom" => score.heirlooms += amount * Heirloom::from_id(id).map_or(0, Heirloom::value),
+            "trinket" => {
+                let entry = trinkets.and_then(|library| library.0.get(id));
+                let rarity = entry.and_then(|row| row["visual_rarity"].as_str().filter(|id| !id.is_empty())
+                    .or_else(|| row["rarity"].as_str()));
+                // Match the stock blue and red frames, including the named
+                // reward rarities that reuse the very-rare or ancestral art.
+                match rarity {
+                    Some("rare") => score.blue_trinkets += amount,
+                    Some("very_rare" | "ancestral" | "ancestral_shambler" | "collector"
+                        | "madman" | "crow" | "darkest_dungeon") => score.red_trinkets += amount,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    score
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Score {
     pub premium: i64,

@@ -323,8 +323,8 @@ def read_worker_reply(worker):
 
 
 def run_worker(worker, scratch, sample, memory, sequence, profile, settings, previous_published,
-               expected_checkpoints=(), verify_only=False, playback_interval=None, loot_started=None,
-               farm_first_route=None):
+               expected_checkpoints=(), verify_only=False, playback_interval=None, loot_updates=None,
+               farm_first_route=None, playback_route_rank=None):
     runtime, history, observation = sample
     (scratch / "decision.i2").write_bytes(runtime)
     (scratch / "decision.h2").write_bytes(history)
@@ -336,18 +336,21 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
     if verify_only:
         request["verify_only"] = True
         request["playback_interval"] = playback_interval
+        if playback_route_rank is not None:
+            request["playback_route_rank"] = playback_route_rank
     started = time.monotonic()
     try:
         worker.stdin.write(json.dumps(request) + "\n")
         worker.stdin.flush()
         while (reply := read_worker_reply(worker)) is not None:
             status = reply["status"]
-            if status not in ("snapshot_loot_search", "snapshot_farm_first_route"):
+            loot_phase = {"snapshot_loot_search": "loot_search", "snapshot_loot_results": "loot_results"}.get(status)
+            if loot_phase is None and status != "snapshot_farm_first_route":
                 break
             if reply["sequence"] != sequence or verify_only:
                 raise RuntimeError("搜索进度与当前请求不同。")
-            if status == "snapshot_loot_search" and loot_started is not None:
-                loot_started.set()
+            if loot_phase is not None and loot_updates is not None:
+                loot_updates.put(loot_phase)
             elif status == "snapshot_farm_first_route" and farm_first_route is not None:
                 farm_first_route(reply["plan"])
     except BrokenPipeError:
@@ -541,6 +544,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
             while running(memory) and (overlay is None or overlay.poll() is None):
                 wake.clear()
                 now = time.monotonic()
+                if pending is not None:
+                    while not pending_loot.empty():
+                        loot_progress = pending_loot.get_nowait()
                 command = server.take_control() if server is not None else None
                 if command and command[0] == "start":
                     start_request = command[1], command[2], battle_root
@@ -616,7 +622,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 preview_turn = turn
                                 server.publish(visible["status"], data=dict(
                                     visible, battle_progress="checking" if pending is None or requested_playback
-                                    else "loot_search" if pending_loot.is_set() else "planning",
+                                    else loot_progress or "planning",
                                     live_turn=preview_turn,
                                     search_request=sequence if pending is not None and not requested_playback else None))
                         if playback is None or start_request is not None or not playback.wait_for_native_action(hero_turn):
@@ -710,11 +716,16 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if battle_root != requested_root or preview_turn is not None:
                             raise ValueError("当前行动已更换，请重新选择路线。")
                         if decision is not None and hero_turn is not None:
-                            if not Playback.same_turn(hero_turn, expected):
+                            source = expected["decision_id"]
+                            if (not Playback.same_turn(hero_turn, expected) or visible is None
+                                    or visible["battle"]["decision_id"] != source):
                                 raise ValueError("当前行动已更换，请重新选择路线。")
                             playback = Playback(route, root, decision.settings["search_seconds"],
                                                 decision.settings["supply_policy"],
-                                                profile_snapshot=lambda: playback_profile(profile))
+                                                profile_snapshot=lambda: playback_profile(profile),
+                                                source_decision=source)
+                            visible = dict(visible, routes=[route], solve=dict(visible["solve"], shown=1))
+                            server.publish(visible["status"], data=visible)
                             halted = None
                             start_request = None
                             server.set_auto(True, playback.progress())
@@ -757,9 +768,10 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             server.publish("ready", data=dict(visible, battle_progress="refining",
                                                              search_request=sequence))
                     if (server is not None and decision == requested and not cancel.exists()
-                            and pending_loot.is_set() and not loot_progress_shown and not pending.done()):
-                        loot_progress_shown = True
-                        data = dict(visible or {}, battle_progress="loot_search", live_turn=preview_turn,
+                            and loot_progress is not None and loot_progress_shown != loot_progress
+                            and not pending.done()):
+                        loot_progress_shown = loot_progress
+                        data = dict(visible or {}, battle_progress=loot_progress, live_turn=preview_turn,
                                     search_request=sequence)
                         server.publish(visible["status"] if visible else "computing", data=data)
                     if pending_deadline is not None and not pending.done() and now >= pending_deadline:
@@ -881,10 +893,10 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if retry_decision != requested:
                             retry_decision = None
                         cancel.unlink(missing_ok=True)
-                        pending_loot = Event()
+                        pending_loot = SimpleQueue()
                         pending_farm = SimpleQueue()
                         pending_first_plan = None
-                        loot_progress_shown = False
+                        loot_progress = loot_progress_shown = None
 
                         def farm_first_route(plan, inbox=pending_farm):
                             inbox.put(plan)
@@ -893,7 +905,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         args = (worker, scratch, sample, memory, sequence, profile, decision.settings,
                                 previous_published, expected_checkpoints, verify_only,
                                 playback.replay_interval(hero_turn) if verify_only else None,
-                                pending_loot, farm_first_route)
+                                pending_loot, farm_first_route,
+                                playback.rank if verify_only and previous_published == playback.source_decision
+                                else None)
                         pending = executor.submit(run_worker, *args)
                         pending.add_done_callback(lambda _: wake.set())
                         pending_timeout = decision.settings["search_seconds"] + decision.settings["loot_seconds"] + 30

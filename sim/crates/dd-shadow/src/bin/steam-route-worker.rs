@@ -34,6 +34,8 @@ struct Decision {
     verify_only: bool,
     #[serde(default)]
     playback_interval: Option<serde_json::Value>,
+    #[serde(default)]
+    playback_route_rank: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +105,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "reason": reason,
                 "actual": Session::playback_checkpoint(&capture),
             });
+            if decision.verify_only && !cancel.exists()
+                && let Some((source, rank)) = decision.previous_published.as_deref().zip(decision.playback_route_rank)
+            {
+                routes.select_playback_route(source, rank);
+            }
             let interval = decision.playback_interval.as_ref();
             let mut proof = None;
             if decision.verify_only && !cancel.exists()
@@ -152,6 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let progress = match event {
                         SearchProgress::LootSearch =>
                             json!({"status":"snapshot_loot_search", "sequence":decision.sequence}),
+                        SearchProgress::LootResults =>
+                            json!({"status":"snapshot_loot_results", "sequence":decision.sequence}),
                         SearchProgress::FarmFirstRoute(plan) =>
                             json!({"status":"snapshot_farm_first_route", "sequence":decision.sequence, "plan":plan}),
                     };
