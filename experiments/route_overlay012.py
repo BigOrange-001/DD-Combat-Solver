@@ -18,7 +18,7 @@ SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
 DEFAULTS = {"loot_preview": False, "courtyard_loot_tail": True, "prefer_blood": False, "max_routes": 3, "search_width": 1,
-            "search_seconds": 60, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
+            "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
 
@@ -37,6 +37,8 @@ def read_settings(value):
         raise ValueError("搜索宽度须在 1 到 40 倍之间")
     if type(value["search_seconds"]) is not int or not 30 <= value["search_seconds"] <= 300:
         raise ValueError("搜索耗时上限须在 30 到 300 秒之间")
+    if type(value["loot_seconds"]) is not int or not 3 <= value["loot_seconds"] <= 30:
+        raise ValueError("收尾战利品搜索时间须在 3 到 30 秒之间")
     rounds = value["round_limit"]
     if rounds is not None and (type(rounds) is not int or not 0 <= rounds <= 0xffffffff):
         raise ValueError("回合上限须为非负整数")

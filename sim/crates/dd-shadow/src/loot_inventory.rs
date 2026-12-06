@@ -3,7 +3,7 @@
 use crate::{battle_state::BattleState, loot::Generated, native_schema::Value, native_tree::Node};
 use dd_data::{
     combat::{GameData, text},
-    darkest,
+    darkest, library,
 };
 
 pub(crate) fn records(
@@ -13,26 +13,8 @@ pub(crate) fn records(
 ) -> Result<std::sync::Arc<Vec<darkest::Record>>, String> {
     game.overlay
         .cached(&format!("shadow004:inventory:{suffix}:{key}"), &[], || {
-            build_records(game, suffix, key)
+            library::inventory_records(&game.overlay, suffix, key)
         })
-}
-fn build_records(game: &GameData, suffix: &str, key: &str) -> Result<Vec<darkest::Record>, String> {
-    let mut rows = vec![];
-    for path in game
-        .overlay
-        .paths
-        .keys()
-        .filter(|p| p.starts_with("inventory/") && p.ends_with(suffix))
-    {
-        for data in game.overlay.read_combat_inventory(path)? {
-            let doc = darkest::parse_str(std::str::from_utf8(&data).map_err(|e| e.to_string())?);
-            if !doc.warnings.is_empty() {
-                return Err("无法预测: ambiguous inventory source syntax".into());
-            }
-            rows.extend(doc.records.into_iter().filter(|r| r.key == key));
-        }
-    }
-    Ok(rows)
 }
 
 pub(crate) fn recover_fallen_equipment(
@@ -284,9 +266,14 @@ fn apply_result(
             if definition.param("tutorial_id").is_some(){text(definition,"tutorial_id")?;}
             let n = text(definition, "base_stack_limit")?
                 .parse::<i32>()
-                .map_err(|e| e.to_string())?;
-            if n <= 0 || limit.is_some_and(|old| old != n) {
-                return Err("无法预测: ambiguous loot item stack limit".into());
+                .ok()
+                .filter(|limit| *limit > 0)
+                .ok_or_else(|| format!("无法预测: invalid loot item stack limit {}:{}", item.kind, item.id))?;
+            if let Some(old) = limit && old != n {
+                return Err(format!(
+                    "无法预测: ambiguous loot item stack limit {}:{} ({old} / {n})",
+                    item.kind, item.id
+                ));
             }
             limit = Some(n);
         }

@@ -106,6 +106,20 @@ fn completed_order<'a>(
 const LOOT_HP_TOLERANCE: i32 = 100;
 const LOOT_STRESS_TOLERANCE: i32 = 150;
 
+fn safe_loot_finish(route: &Route) -> bool {
+    route.safe_ending() && route.safe_loot_kill && route.loot.is_some() && route.summary.loot_safe
+}
+
+// A known winning suffix of at most three hero decisions proves the fight can end here.
+fn loot_prefix(route: &Route) -> Option<usize> {
+    let start = route.legs.len().saturating_sub(3);
+    (start..route.legs.len()).find(|&i| route.legs.prefix(i + 1).last().is_some_and(|leg| leg.safe_loot_start))
+}
+
+fn ready_to_lock(route: &Route) -> bool {
+    safe_loot_finish(route) && loot_prefix(route).is_some()
+}
+
 fn eligible_loot_route(route: &Route) -> bool {
     route.loot.is_some()
         && route.harm() == (0, 0, 0, 0, 0)
@@ -878,7 +892,7 @@ impl Session {
         let adaptive_search = true;
         let mut limits = BTreeSet::new();
         let mut refusals = BTreeSet::new();
-        let loot_tail = settings.round_limit.is_none() && !farm && settings.loot_preview
+        let loot_tail = !farm && settings.loot_preview
             && state.steam_qualification.is_some();
         let courtyard_tail = loot_tail && settings.courtyard_loot_tail && state.context.dungeon == "courtyard"
             && crate::loot::has_courtyard_set_draw(state, &capture.game, false).unwrap_or(false);
@@ -886,12 +900,13 @@ impl Session {
             && crate::loot::has_courtier_draw(state, &capture.game, false).unwrap_or(false)
             && crate::loot::goblet_in_drop_pool(state, &capture.game).unwrap_or(false);
         let targeted_tail = courtyard_tail || courtier_tail;
-        let live_targeted_tail = targeted_tail && initial.enemies == 1;
-        let tail_budget = if targeted_tail { budget / 4 }
-            else { Duration::from_secs(2) };
+        let loot_rolls = loot_tail.then(|| Arc::new(crate::loot::RollCache::default()));
         let make_root = || {
             let mut root = Route::start(state, &initial, boss, settings.loot_preview);
-            Arc::make_mut(root.active.as_mut().unwrap()).avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
+            let start_state = Arc::make_mut(root.active.as_mut().unwrap());
+            start_state.loot_rolls = loot_rolls.clone();
+            start_state.input_context.loot_harm_seen = loot_tail && initial.heroes.iter().any(|h| h.dead || h.door || h.affliction);
+            start_state.avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
             root
         };
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
@@ -899,6 +914,9 @@ impl Session {
         let memory = MemoryBudget::for_battle(farm);
         let search = Search {
             memory: &memory,
+            incumbent_harm: None,
+            postpone_risky: false,
+            adaptive_risk: true,
             game: &capture.game,
             resolver: &resolver,
             settings: &settings,
@@ -915,7 +933,7 @@ impl Session {
             first_win_only: false,
             avoid_new_harm: false,
             start,
-            budget: if loot_tail { budget - tail_budget } else { budget },
+            budget,
             scale: Scale::Extended(settings.search_width),
         };
         // Only kept routes need action descriptions and past combat states.
@@ -963,6 +981,10 @@ impl Session {
             plan
         };
         let mut setup_cuts = 0;
+        let mut incumbent_cuts = 0;
+        let mut pressure_policy = None;
+        let mut expired_parents = 0;
+        let mut postponed_risky = 0;
         let mut memory_trims = 0;
         let mut repair_windows = Vec::new();
         let mut incumbent = None;
@@ -981,7 +1003,7 @@ impl Session {
             let seed = self.benchmark_seed.unwrap_or(seed);
             let mut first_finish_published = false;
             let mut first_farm_finish = |route: &Route, attempts| {
-                if first_finish_published {
+                if first_finish_published || (loot_tail && !safe_loot_finish(route)) {
                     return Ok(());
                 }
                 ensure_current()?;
@@ -994,7 +1016,7 @@ impl Session {
                     plan["solve"]["round_limit"] = json!(limit);
                 }
                 hydrate(route)?;
-                let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref());
+                let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new());
                 add_farm_outcome(&mut row, route);
                 plan["routes"] = json!([row]);
                 progress(SearchProgress::FarmFirstRoute(plan))?;
@@ -1006,6 +1028,10 @@ impl Session {
                 reward_complete |= phase.reward_complete;
                 attempts += phase.attempts;
                 setup_cuts += phase.setup_cuts;
+                incumbent_cuts += phase.incumbent_cuts;
+                pressure_policy = phase.pressure_policy.or(pressure_policy);
+                expired_parents += phase.expired_parents;
+                postponed_risky += phase.postponed_risky;
                 memory_trims += phase.memory_trims;
                 if let Some((start, action)) = phase.repair_window {
                     repair_windows.push(json!({"from_round": start, "action_round": action,
@@ -1044,49 +1070,36 @@ impl Session {
             }
         }
         let mut courtyard_tail_attempts = 0;
-        if loot_tail && (search_more || live_targeted_tail) {
-            let mut candidates: Vec<_> = finished.iter().filter(|route| eligible_loot_route(route)
-                && (live_targeted_tail || route.legs.len() >= 2)).collect();
-            candidates.sort_by_cached_key(|route| rank(route));
-            if targeted_tail && !live_targeted_tail {
-                for route in candidates.iter().take(8) { hydrate(route)?; }
-            }
-            let targeted = if live_targeted_tail {
-                candidates.first().map(|route| (*route, 0))
-            } else if targeted_tail {
-                candidates.iter().take(8).find_map(|route| {
-                    let min_round = route.summary.round.saturating_sub(1);
-                    route.legs.ordered().into_iter().take(route.legs.len() - 1).position(|leg| {
-                        leg.playback().after.context.round >= min_round
-                            && (courtyard_tail
-                                && crate::loot::has_courtyard_set_draw(&leg.playback().after, &capture.game, true).unwrap_or(false)
-                                || courtier_tail
-                                && crate::loot::has_courtier_draw(&leg.playback().after, &capture.game, true).unwrap_or(false))
-                    }).map(|index| (*route, index + 1))
-                })
-            } else {
-                None
-            };
-            if let Some((best, prefix)) = targeted.map(|(route, prefix)| (route, Some(prefix)))
-                .or_else(|| candidates.first().map(|route| (*route, None)))
-            {
+        let mut loot_choices = finished.iter().any(|route| route.loot_choice);
+        if loot_tail && search_more {
+            // Prefer a known safe victory. A safe prefix of another confirmed win
+            // can still yield a safe final blow even if the original ending failed.
+            let anchor = finished.iter().filter(|r| r.loot.is_some())
+                .filter_map(|r| loot_prefix(r).map(|prefix| (r, prefix)))
+                .min_by_key(|(r, _)| (!safe_loot_finish(r), rank(r)));
+            if let Some((best, mut prefix)) = anchor {
+                hydrate(best)?;
+                if targeted_tail {
+                    let legs = best.legs.ordered();
+                    let min_round = best.summary.round.saturating_sub(1);
+                    if let Some(earlier) = (0..prefix).find(|&i| {
+                        let before = if i == 0 { state } else { &legs[i - 1].playback().after };
+                        legs[i].safe_loot_start && before.context.round >= min_round
+                            && (courtyard_tail && crate::loot::has_courtyard_set_draw(before, &capture.game, true).unwrap_or(false)
+                                || courtier_tail && crate::loot::has_courtier_draw(before, &capture.game, true).unwrap_or(false))
+                    }) {
+                        prefix = earlier;
+                    }
+                }
                 ensure_current()?;
-                let deadline = if prefix.is_some() { budget } else {
-                    budget.min(start.elapsed() + Duration::from_secs(2))
-                };
-                let tail = Search { budget: deadline, ..search };
-                if !tail.timed_out() {
-                    progress(SearchProgress::LootSearch)?;
-                }
-                if prefix != Some(0) { hydrate(best)?; }
-                let (routes, tail_attempts) = tail.loot_endings(
-                    best, workers, prefix, make_root, &cancelled,
-                )?;
+                progress(SearchProgress::LootSearch)?;
+                let tail = Search { budget: start.elapsed() + Duration::from_secs(settings.loot_seconds), ..search };
+                let (routes, tail_attempts) = tail.loot_endings(best, workers, prefix, &finished, make_root, &cancelled)?;
                 attempts += tail_attempts;
-                if courtyard_tail && prefix.is_some() {
-                    courtyard_tail_attempts = tail_attempts;
-                }
-                finished.extend(routes);
+                if courtyard_tail { courtyard_tail_attempts = tail_attempts; }
+                finished = routes;
+                partial.clear();
+                loot_choices = true;
             }
         }
         ensure_current()?;
@@ -1134,7 +1147,8 @@ impl Session {
                 r.summary.health(),
             )
         });
-        let mut order = completed_order(&finished, loot_rules.is_some());
+        let mut order = if loot_choices { (0..finished.len()).collect() }
+            else { completed_order(&finished, loot_rules.is_some()) };
         let mut first_loot_band = if loot_rules.is_some() {
             order_by_loot_bands(&mut order, &finished, loot_score)
         } else {
@@ -1173,11 +1187,11 @@ impl Session {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
         let uncounted_win = incumbent.as_ref().is_some_and(|(win, _, _)|
             !alternatives.iter().any(|r| same_line(r, win)));
-        let distinct = alternatives.len() + repeated.len() + usize::from(uncounted_win);
+        let distinct = alternatives.len() + repeated.len() + usize::from(!loot_choices && uncounted_win);
         alternatives.extend(repeated);
         let max_routes = settings.max_routes.clamp(1, 10);
         let mut reward_slots=0u16;
-        if loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
+        if !loot_choices && loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
             && alternatives.len()>max_routes && alternatives[..max_routes].iter().all(|r|r.safe_ending() && r.loot.is_some())
             && fully_recovered_loot(&alternatives[0],&initial) {
             let covers=|idx:usize| (0..max_routes).fold(0u16,|mask,old| {
@@ -1204,9 +1218,9 @@ impl Session {
                 if idx!=slot {alternatives.swap(slot,idx);}
             }
         }
-        alternatives.truncate(max_routes);
+        if !loot_choices { alternatives.truncate(max_routes); }
         let mut pinned_slot = None;
-        if let Some((win, _, _)) = &incumbent {
+        if !loot_choices && let Some((win, _, _)) = &incumbent {
             // Retain the exact scout route even when ordinary ranking removes
             // it as a near duplicate. With one slot, allow only a verified upgrade.
             if let Some(index) = alternatives.iter().position(|r| same_line(r, win)) {
@@ -1242,6 +1256,8 @@ impl Session {
         let reason = if let Some(limit) = round_limit.filter(|_| alternatives.is_empty()) {
             Some(if limit == 0 { "0 回合内无法完成当前战斗".into() }
                 else { format!("本次搜索未找到 {limit} 回合内取胜的路线") })
+        } else if alternatives.is_empty() && loot_choices {
+            Some("收尾搜索未找到符合血量、压力和安全条件的战利品路线".into())
         } else if alternatives.is_empty() && limits.contains(MEMORY_LIMIT_REASON) {
             Some(MEMORY_LIMIT_REASON.into())
         } else if alternatives.is_empty() {
@@ -1268,10 +1284,16 @@ impl Session {
         }
         if reward_complete {plan["solve"]["pressure_policy"]=json!("sampled_reward_frontier");}
         if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
+        if incumbent_cuts > 0 { plan["solve"]["incumbent_cuts"] = json!(incumbent_cuts); }
+        if postponed_risky > 0 { plan["solve"]["postponed_risky"] = json!(postponed_risky); }
+        if let Some(policy) = pressure_policy { plan["solve"]["pressure_policy"] = json!(policy); }
+        if expired_parents > 0 { plan["solve"]["expired_parents"] = json!(expired_parents); }
         if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
         if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
+        if loot_choices { plan["solve"]["loot_choices"] = json!(true); }
         plan["unknown_actions"] = json!(refusals);
-        plan["routes"] = json!(alternatives.iter().enumerate().map(|(i, route)| {
+        let mut checkpoints = BTreeMap::new();
+        plan["routes"] = Json::Array(alternatives.iter().enumerate().map(|(i, route)| {
                 let score = loot_score(route);
                 let mut tags = route_tags(route, &alternatives[0], i);
                 if i == 0 && first_loot_band > 1 {
@@ -1280,10 +1302,10 @@ impl Session {
                 if score.is_some_and(|value| value.premium > 0) {
                     tags.push("jackpot");
                 }
-                let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref());
+                let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref(), &mut checkpoints);
                 add_farm_outcome(&mut row, route);
                 if i > 0 && alternatives[0].ended {
-                    row["rank_reason"] = json!(if reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
+                    row["rank_reason"] = json!(if i < max_routes && reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
                         loot_band_rank_reason(score, first_loot_score)
                     } else if first_loot_band > 1 && eligible_loot_route(route) {
                         "按掉血与压力分组，首选所在组优先"

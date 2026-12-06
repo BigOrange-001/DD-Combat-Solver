@@ -457,6 +457,8 @@ pub struct BattleState {
     // Search's terminal display scope. The strict native/archive path uses None.
     pub(crate) route_loot: Option<bool>,
     pub(crate) avoid_stall_reinforcements: bool,
+    pub(crate) loot_rolls: Option<Arc<crate::loot::RollCache>>,
+    pub(crate) safe_final_blow: bool,
     pub(crate) route_loot_error: Option<String>,
     pub live_runtime_buffs: BTreeMap<ActorKey, Vec<Node>>,
     pub(crate) clear_on_activation: Arc<crate::conditional_buffs::ClearOnActivation>,
@@ -739,6 +741,8 @@ impl BattleState {
             route_loot: None,
             avoid_stall_reinforcements: false,
             route_loot_error: None,
+            loot_rolls: None,
+            safe_final_blow: false,
             live_runtime_buffs: BTreeMap::new(),
             clear_on_activation: Arc::default(),
             detached_actors: Vec::new(),

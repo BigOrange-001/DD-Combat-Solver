@@ -50,6 +50,7 @@ pub(super) struct Hero {
 #[derive(Clone, PartialEq)]
 pub(super) struct Summary {
     pub heroes: Vec<Hero>,
+    pub loot_safe: bool,
     pub enemies: usize,
     pub enemy_hp: i32,
     // Remaining bodies, bodies that still need a death-class transition, and HP.
@@ -187,12 +188,59 @@ fn remaining_dot_tenths(statuses: &[Status]) -> i64 {
     (remaining * 10.0).round() as i64
 }
 
+// Accumulate native values before the HUD rounds them to tenths.
+#[derive(Default)]
+struct LootHealth {
+    count: usize,
+    invalid: bool,
+    hp: f64,
+    maximum: f64,
+    stress: f64,
+}
+impl LootHealth {
+    fn observe(&mut self, hp: f32, maximum: Option<f32>, stress: f32) {
+        let Some(max) = maximum.filter(|v| v.is_finite() && *v > 0.0) else {
+            self.invalid = true;
+            return;
+        };
+        let (hp, max) = (f64::from(hp), f64::from(max));
+        if hp.is_finite() && hp * 5.0 > max * 3.0 && stress.is_finite() {
+            self.count += 1;
+            self.hp += hp;
+            self.maximum += max;
+            self.stress += f64::from(stress);
+        } else {
+            self.invalid = true;
+        }
+    }
+    fn safe(&self) -> bool {
+        !self.invalid && self.count == 4 && self.hp * 5.0 >= self.maximum * 4.0 && self.stress < 40.0
+    }
+}
+
+pub(crate) fn safe_at_final_blow(state: &BattleState, game: &dd_data::combat::GameData) -> bool {
+    let Ok(resolver) = Resolver::new(game) else { return false };
+    let mut health = LootHealth::default();
+    for hero in state.actors.iter().chain(&state.detached_actors).filter(|actor| actor.hero.is_some()) {
+        if crate::lifecycle::hero_is_dead(state, hero) != Ok(false)
+            || string(field(state, hero, &hero.path, "affliction_type_id")).is_some() {
+            return false;
+        }
+        let Ok(hp) = state.hp(hero.key) else { return false };
+        let Ok(stress) = state.properties.float(&hero.document, &format!("{}/m_Stress", hero.path))
+            else { return false };
+        health.observe(hp, resolver.hp_reaction_maximum(state, hero).ok(), stress);
+    }
+    health.safe()
+}
+
 pub(super) fn summary(
     state: &BattleState,
     resolver: &Resolver<'_>,
     prior: Option<&Summary>,
 ) -> Result<Summary, String> {
     let mut heroes = Vec::new();
+    let mut health = LootHealth::default();
     let mut enemies = 0;
     let mut enemy_hp = 0;
     let mut teleport_threat = (0, 0);
@@ -227,6 +275,9 @@ pub(super) fn summary(
         let virtue = string(field(state, a, &a.path, "virtue_type_id"));
         let door = hp == 0.0 && !dead;
         let maximum = (!dead).then(|| resolver.hp_reaction_maximum(state, a).ok()).flatten();
+        if !dead && affliction.is_none() {
+            health.observe(hp, maximum, stress);
+        }
         let mut lasting = BTreeSet::new();
         if field(state, a, &a.path, "visited_deaths_door") == Some(&Value::Bool(true)) {
             lasting.insert("visited_deaths_door".into());
@@ -295,6 +346,7 @@ pub(super) fn summary(
     }
     heroes.sort_by_key(|h| (h.dead, h.view.slot));
     Ok(Summary {
+        loot_safe: heroes.len() == 4 && health.safe(),
         heroes,
         enemies,
         enemy_hp,
@@ -826,6 +878,7 @@ pub(super) fn display(
     settings: &Settings,
     tags: &[&str],
     execution_root: Option<&ExecutionCheckpoint>,
+    checkpoints: &mut BTreeMap<*const BattleState, ExecutionCheckpoint>,
 ) -> Json {
     let mut steps = Vec::new();
     let mut decision_steps = Vec::new();
@@ -836,7 +889,8 @@ pub(super) fn display(
             "step": steps.len(),
         });
         if let Some(current) = checkpoint.take() {
-            let after = execution_checkpoint(&leg.playback().after);
+            let after = checkpoints.entry(std::sync::Arc::as_ptr(&leg.playback().after))
+                .or_insert_with(|| execution_checkpoint(&leg.playback().after));
             decision["checkpoint"] = json!(current.playback);
             decision["exact_checkpoint"] = json!(current.exact);
             decision["checkpoint_details"] = current.details;
@@ -845,7 +899,7 @@ pub(super) fn display(
             if matches!(leg.choice, super::Choice::Skill(..)) {
                 decision["selection_phase"] = json!(current.phase);
             }
-            checkpoint = Some(after);
+            checkpoint = Some(after.clone());
         }
         decision_steps.push(decision);
         for step in &leg.playback().steps {
@@ -921,4 +975,33 @@ pub(super) fn display(
             "stress":number((route.summary.stress()-initial.stress()) as f32/10.0),"supplies_used":used},
         "steps":steps,"decision_steps":decision_steps,
         "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loot_health_checks_weighted_party_hp_each_hero_and_unrounded_stress() {
+        let allows = |rows: &[(f32, f32, f32)]| {
+            let mut health = LootHealth::default();
+            for &(hp, max, stress) in rows { health.observe(hp, Some(max), stress); }
+            health.safe()
+        };
+        let mut party = [(65.0, 100.0, 10.0), (19.0, 20.0, 10.0),
+            (36.0, 40.0, 10.0), (40.0, 40.0, 9.99)];
+        // Exactly 80% pooled HP; lower the current HP without relying on HUD rounding.
+        assert!(allows(&party));
+        party[0].0 -= 0.01;
+        assert!(!allows(&party));
+        party[0].0 = 100.0;
+        party[1].0 = 12.0;
+        assert!(!allows(&party));
+        party[1].0 += 0.01;
+        assert!(allows(&party));
+        party[3].2 = 10.0;
+        assert!(!allows(&party));
+        assert!(!allows(&party[..3]));
+    }
+
 }

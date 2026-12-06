@@ -75,7 +75,7 @@ mod tests {
             choice: if optional_pass { Choice::Pass } else { Choice::Move(actor) },
             actor, round, cursor: 0, supplies: supplies.into(), monster_targets: Box::default(),
             details: Default::default(), move_destination: None, optional_pass,
-            terminal: None, harm: (0, 0, 0, 0, 0),
+            safe_loot_start: false, terminal: None, harm: (0, 0, 0, 0, 0),
         })
     }
 

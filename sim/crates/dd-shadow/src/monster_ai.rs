@@ -846,12 +846,11 @@ pub(crate) fn targets(
     {
         return Err(format!("无法预测: Monster special target eligibility {} / {}: random={}, extra={}",actor.class,skill.id,skill.target.random,skill.tactical.extra_targets_count));
     }
-    // Original targetless movement (for example the ordinary Swinetaur
-    // retreat) is an available AI choice. An empty player-target mask does
-    // not prove this skill unusable. Until its dispatch is aligned, reject
-    // the whole reachable AI decision rather than biasing the skill table.
+    // A movement-only skill with an empty mask can select its performer.
+    // Keep it in the ordinary skill and target desire tables.
     if skill.target.ranks.is_empty(){
         if skill.target.friendly && (state.input_context.boss_rules()
+            || crate::monster_eligibility::steam_targetless_movement(state, actor, skill)
             || crate::reinforcements::corpse_bonus_summon(state, game, actor, skill)?
             || crate::reinforcements::collector_call(state, actor, skill)) {
             // Battle's targetless NPC dispatch uses the performing actor as

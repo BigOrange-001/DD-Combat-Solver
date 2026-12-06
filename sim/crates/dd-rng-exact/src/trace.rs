@@ -276,6 +276,17 @@ impl TracedStreams {
             .map(TaggedRng::state)
             .ok_or_else(|| format!("无法预测: unknown RNG stream {stream}"))
     }
+    /// Advance only the affected stream after reusing a search-mode draw.
+    pub fn apply_cached_search_draws(&mut self, stream: &str, after: u32, messages: u64) -> Result<(), String> {
+        if self.recording != Recording::Search {
+            return Err("cached draws require search recording".into());
+        }
+        let rng = self.streams.get_mut(stream).ok_or_else(|| format!("unknown RNG stream {stream}"))?;
+        rng.rng = Minstd::from_state(after)?;
+        rng.messages += messages;
+        self.messages += messages;
+        Ok(())
+    }
     /// Check each generator without drawing or materializing a snapshot map.
     pub fn same_future(&self, other: &Self) -> bool {
         self.recording == other.recording
