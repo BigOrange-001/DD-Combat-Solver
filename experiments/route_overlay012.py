@@ -17,7 +17,7 @@ ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).r
 SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
-DEFAULTS = {"reverse_courtyard": False, "loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
+DEFAULTS = {"reverse_targets": None, "reverse_courtyard": False, "loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
             "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
@@ -65,6 +65,12 @@ def read_settings(value):
     # Store only overrides. The version-0 default is auto with no reserve.
     value["supply_policy"] = {item:policy for item,policy in policies.items()
                               if policy != {"mode":"auto", "reserve":0}}
+    targets = value["reverse_targets"]
+    if targets is not None:
+        if (not isinstance(targets, list) or len(targets) > 4096
+                or any(not isinstance(item, str) or not 0 < len(item) <= 200 for item in targets)):
+            raise ValueError("饰品清单无效")
+        value["reverse_targets"] = sorted(set(targets))
     if value["reverse_courtyard"]:
         value["loot_preview"] = True
     return value
@@ -125,8 +131,11 @@ class RouteServer(ThreadingHTTPServer):
         self.applied_mods = ()
         self.mod_roots = ()
         self.mod_labels = {}
+        self.tooltip_terms = {}
+        names = combat_names(game_root, self.tooltip_terms)
+        self.stock_trinkets = names["trinkets"]
         self.combat_names_script = (
-            "globalThis.DD_COMBAT_NAMES = " + json.dumps(combat_names(game_root)) + ";"
+            "globalThis.DD_COMBAT_NAMES = " + json.dumps(names) + ";"
         ).encode("utf-8")
         self.confirm_display = confirm_display
         self.displayed = None
@@ -210,7 +219,7 @@ class RouteServer(ThreadingHTTPServer):
             mods = tuple(tuple(row) for row in data["applied_mods"])
             if mods != self.applied_mods:
                 roots = active_mod_roots(self.game_root, mods)
-                labels = mod_names(roots)
+                labels = mod_names(roots, self.game_root, self.stock_trinkets, self.tooltip_terms)
                 with self.lock:
                     self.mod_roots, self.mod_labels, self.applied_mods = roots, labels, mods
         with self.lock:

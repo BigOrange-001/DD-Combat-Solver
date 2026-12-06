@@ -1017,7 +1017,8 @@ impl Session {
             let entries = dd_data::library::json_library_arc(
                 &capture.game.overlay, "trinkets/", ".entries.trinkets.json", "entries",
             )?;
-            let targets: BTreeSet<_> = entries.0.iter().filter(|(_, row)| row["rarity"] == "crimson_court")
+            let targets: BTreeSet<_> = entries.0.iter().filter(|(id, row)| settings.reverse_targets.as_ref()
+                .map_or_else(|| row["rarity"] == "crimson_court", |ids| ids.contains(*id)))
                 .map(|(id, _)| id.clone()).collect();
             let is_target = |r: &Route| r.ended && r.stop.is_none() && r.loot.as_ref().zip(r.loot_inventory.as_ref())
                 .is_some_and(|(loot, inventory)| newly_earned_loot(loot, &inventory.transferred).keys()
@@ -1061,8 +1062,8 @@ impl Session {
                 }
             }
             if finished.is_empty() {
-                refusals.insert(if loot_tail && !targets.is_empty() {"本次倒推未找到能赢且掉落庭院套装饰品的路线"}
-                    else {"当前战斗没有可倒推的庭院套装掉落来源"}.to_owned());
+                refusals.insert(if loot_tail && !targets.is_empty() {"本次倒推未找到能赢且掉落所选饰品的路线"}
+                    else {"当前模式或已启用内容中没有可搜索的目标"}.to_owned());
             }
         } else if search_more {
             let seed = if stable_boss_search {

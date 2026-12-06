@@ -170,6 +170,20 @@ button.stop{border-color:var(--blood);color:#ffb3aa;background:linear-gradient(#
 .trays:empty{display:none}
 .trays img{width:14px;height:14px}
 .num{font-size:11px;color:var(--dim);display:flex;justify-content:space-between;margin-top:1px}
+.wish-book{border-block:1px solid var(--gold-d);margin:8px 0 12px;padding:6px 0;background:linear-gradient(100deg,#19150f99,transparent)}
+.wish-tools,.wish-tabs,.wish-foot{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.wish-book button{background:none;border:0;color:var(--dim);padding:2px 1px;letter-spacing:1px}
+.wish-book button:hover,.wish-book button:focus-visible,.wish-book button[aria-pressed=true]{color:var(--gold);text-decoration:underline;text-underline-offset:4px}
+.wish-tools input{font:inherit;color:var(--bone);background:transparent;border:0;border-bottom:1px solid var(--gold-d);max-width:160px}
+.wish-tabs{gap:9px;margin:5px 0}
+.wish-spread{display:grid;grid-template-columns:minmax(145px,1fr) minmax(140px,1fr);border-block:1px solid var(--line)}
+.wish-rows,.wish-note{height:146px;overflow:auto;scrollbar-width:thin}
+.wish-rows label{display:flex;align-items:center;gap:7px;padding:2px 6px;cursor:pointer}
+.wish-rows img{width:20px;height:26px;object-fit:contain}
+.wish-rows label:hover,.wish-rows label:focus-within{background:#66502e38;color:var(--gold)}
+.wish-note{border-left:1px solid var(--line);padding:6px 12px;box-sizing:border-box;line-height:1.5;color:var(--bone)}
+.wish-note strong,.wish-foot output{color:var(--gold)}.wish-note small{display:block;color:var(--dim)}
+.wish-foot{justify-content:space-between;margin-top:4px}.wish-foot button{color:var(--gold)}.wish-book button:disabled{opacity:.4}
 .set{display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center}
 .set label,.set .grp{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px}
 .set label[hidden]{display:none}
@@ -341,8 +355,13 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
         <p class="dim" style="font-size:12px;margin:6px 0 0">Boss 战与危险局面会搜索圣水、狗狗饼干、绷带和解毒剂。路线优先避免减员和长期损伤，同等战损时少用补给。</p>
       </div>
       <div class="pane" id="pane-settings" hidden>
-        <div class="set">
-          <label>计算模式 <select id="search-mode"><option value="forward">正推</option><option value="reverse">倒推 · 庭院套装饰品</option></select></label>
+        <label>计算模式 <select id="search-mode"><option value="forward">正推</option><option value="reverse">倒推 · 指定饰品</option></select></label>
+        <section id="wish-book" class="wish-book" aria-label="倒推饰品清单" hidden>
+          <div class="wish-tools"><input type="search" id="wish-query" placeholder="查找饰品…" aria-label="查找饰品"><button id="wish-all">全选当前列表</button><button id="wish-none">取消当前列表</button></div>
+          <nav id="wish-tabs" class="wish-tabs" aria-label="饰品分类"></nav>
+          <div class="wish-spread"><div class="wish-rows" id="wish-rows" aria-label="饰品列表"></div><aside class="wish-note" id="wish-note" aria-label="饰品效果"></aside></div>
+          <div class="wish-foot"><output id="wish-count"></output><button id="wish-apply">应用目标并倒推 ›</button></div>
+        </section><div class="set">
           <label><input type="checkbox" id="loot" checked> 战利品预览</label>
           <label id="default-reinforcements-setting" hidden><input type="checkbox" id="default-reinforcements" checked> 默认刷增援</label>
           <label id="loot-seconds-setting" hidden>收尾战利品搜索时间
@@ -853,7 +872,7 @@ function chip(){
   if(p.battle_progress==='checking')return ['busy','核对当前局面'];
   if(p.battle_progress==='loot_results')return ['busy','正在整理战利品路线'];
   if(p.battle_progress==='loot_search')return ['busy',`正在细搜战利品掉落 <i id="tick-c">${elapsed()}</i>`];
-  if(p.battle_progress==='refining'&&p.settings?.reverse_courtyard)return ['busy','已找到庭院饰品 · 正在降低战损'];
+  if(p.battle_progress==='refining'&&p.settings?.reverse_courtyard)return ['busy','已找到所选饰品 · 正在降低战损'];
   if(p.battle_progress==='refining')return ['busy',`已找到路线 · 继续搜索 <i id="tick-c">${elapsed()}</i>`];
   if(p.battle_progress==='planning')return ['busy',`更新路线 <i id="tick-c">${elapsed()}</i>`];
   if(p.auto?.running)return ['busy','自动执行中'];
@@ -889,6 +908,9 @@ function banners(r){
   else if(check.last==='off_route'){
     const dv=currentDeviation();
     out.push(dv?[dv.cls,dv.title,dv.text]:['warn','走了另一步',esc(check.note||'已按你的操作重新计算。')]);
+  }
+  if(plan.settings?.reverse_courtyard&&r?.coverage==='complete'&&r.totals.deaths>0){
+    out.push(['warn','预计阵亡 '+r.totals.deaths+' 人',isSearching(plan)?'已找到目标饰品，正在寻找更低战损的胜线。':'本次搜索未找到无阵亡的目标胜线。']);
   }
   if(r?.coverage==='partial'&&r.stop?.reason)out.push(['warn','路线到此为止',esc(displayReason(r.stop.reason))]);
   const auto=plan.auto||{},message=controlError||auto.message;
@@ -1284,13 +1306,67 @@ for(const {input,output,reset} of roundControls){
   input.onchange=()=>{roundLimit=+input.value;sel=0;draw();saveSettings();};
   reset.onclick=()=>{roundLimit=null;sel=0;draw();saveSettings();};
 }
-$('search-mode').onchange=saveSettings;
+const favouriteItems=new Set(['moon_ring','rampart_shield','focus_ring','demons_cauldron','blasphemous_vial','fortifying_garlic']);
+const wishGroups={'全部':()=>true,'常用':(r,id)=>favouriteItems.has(id),'蓝装':r=>(r.visual||r.rarity)==='rare','红装':r=>['very_rare','ancestral','ancestral_shambler','collector','madman','crow','darkest_dungeon'].includes(r.visual||r.rarity),'庭院':r=>r.rarity==='crimson_court','先祖':r=>['ancestral','ancestral_shambler'].includes(r.rarity),'已选':(_,id)=>wishDraft.has(id)};
+let wishDraft=new Set(),wishApplied=null,wishGroup='常用',wishDirty=false,wishEditing=false,wishVisible=[];
+const wishName=id=>lootName({kind:'trinket',item:id});
+function showWish(id){
+  const item=combatNames.trinkets?.[id],note=$('wish-note');
+  note.replaceChildren();
+  if(!item){note.textContent='将鼠标移到饰品名称上查看效果';return}
+  const title=document.createElement('strong');title.textContent=wishName(id);note.append(title);
+  const heroes=(item.heroes||[]).map(hero=>combatNames.heroes?.[hero]||hero);
+  if(heroes.length){const line=document.createElement('small');line.textContent=heroes.join('、');note.append(line)}
+  for(const effect of item.effects.length?item.effects:['没有可显示的效果说明']){
+    const line=document.createElement('div');line.textContent=effect;note.append(line);
+  }
+}
+function wishCount(){
+  $('wish-count').textContent='已选 '+wishDraft.size+' 件 · 命中任意一件';
+  $('wish-apply').disabled=!wishDraft.size||!!plan?.auto?.running;
+}
+function renderWishes(){
+  const catalog=combatNames.trinkets||{},query=$('wish-query').value.trim().toLowerCase();
+  wishVisible=Object.keys(catalog).filter(id=>wishGroups[wishGroup](catalog[id],id)&&
+    (!query||wishName(id).toLowerCase().includes(query)||id.toLowerCase().includes(query)))
+    .sort((a,b)=>wishName(a).localeCompare(wishName(b),'zh-CN'));
+  const rows=$('wish-rows'),frag=document.createDocumentFragment();
+  for(const id of wishVisible){
+    const row=document.createElement('label'),box=document.createElement('input'),img=document.createElement('img');
+    box.type='checkbox';box.checked=wishDraft.has(id);box.dataset.item=id;box.setAttribute('aria-describedby','wish-note');
+    img.alt='';img.loading='lazy';img.src=lootIcon({kind:'trinket',item:id});
+    row.append(box,img,document.createTextNode(wishName(id)));frag.append(row);
+    row.onmouseenter=box.onfocus=()=>showWish(id);
+    box.onchange=()=>{wishDirty=true;if(box.checked)wishDraft.add(id);else wishDraft.delete(id);
+      if(wishGroup==='已选')renderWishes();else wishCount()};
+  }
+  rows.replaceChildren(frag);rows.scrollTop=0;if(!wishVisible.length)rows.textContent='没有匹配的饰品';
+  for(const btn of $('wish-tabs').children)btn.setAttribute('aria-pressed',String(btn.textContent===wishGroup));
+  showWish(wishVisible[0]);wishCount();
+}
+for(const group of Object.keys(wishGroups)){
+  const btn=document.createElement('button');btn.textContent=group;btn.onclick=()=>{wishGroup=group;renderWishes()};$('wish-tabs').append(btn);
+}
+$('wish-query').oninput=renderWishes;
+for(const [id,select] of [['wish-all',true],['wish-none',false]])$(id).onclick=()=>{
+  for(const item of wishVisible){if(select)wishDraft.add(item);else wishDraft.delete(item)}
+  wishDirty=true;renderWishes();
+};
+$('wish-apply').onclick=()=>{if(!wishDraft.size||plan?.auto?.running)return;
+  const ids=[...wishDraft].sort();
+  const same=plan?.settings?.reverse_courtyard&&JSON.stringify(ids)===JSON.stringify(wishApplied);
+  wishApplied=ids;wishDirty=false;wishEditing=false;
+  if(same&&plan.controls&&plan.status!=='idle')sendControl('recalculate');else saveSettings()};
+$('search-mode').onchange=()=>{
+  const reverse=$('search-mode').value==='reverse';$('wish-book').hidden=!reverse;
+  wishEditing=reverse;if(reverse){renderWishes();fitPane()}else{wishDirty=false;saveSettings()}
+};
 async function saveSettings(){
-  const reverse=$('search-mode').value==='reverse';
+  const reverse=wishEditing?!!plan?.settings?.reverse_courtyard:$('search-mode').value==='reverse';
   if(reverse)$('loot').checked=true;
   $('loot').disabled=reverse;
-  $('loot-seconds-setting').hidden=!$('loot').checked;
-  desired={reverse_courtyard:reverse,loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
+  $('loot-seconds-setting').hidden=reverse||!$('loot').checked;
+  desired={reverse_targets:wishApplied,reverse_courtyard:reverse,loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
     search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
     farm_segmented_search:$('farm-segmented-search').checked,
     combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
@@ -1402,7 +1478,10 @@ async function refresh(){
     planTag=response.headers.get('ETag');
     disconnectedSince=null;
     if(next.seq!==plan?.seq){
-      if(JSON.stringify(next.mod_labels)!==JSON.stringify(plan?.mod_labels))useModNames(next.mod_labels);
+      if(JSON.stringify(next.mod_labels)!==JSON.stringify(plan?.mod_labels)){
+        useModNames(next.mod_labels);
+        if(!$('wish-book').hidden)renderWishes();
+      }
       const before=plan;
       const settingsChanged=JSON.stringify(before?.settings)!==JSON.stringify(next.settings);
       const routesChanged=before?.route_version!==next.route_version;
@@ -1436,11 +1515,17 @@ async function refresh(){
         roundLimit=next.settings.round_limit??null;
         $('loot').checked=next.settings.loot_preview;
         syncBloodPriority(next.settings.prefer_blood??false);
-        $('search-mode').value=next.settings.reverse_courtyard?'reverse':'forward';
+        if(!wishEditing&&!wishDirty){
+          wishApplied=next.settings.reverse_targets??null;
+          wishDraft=new Set(wishApplied??(next.settings.reverse_courtyard?Object.keys(combatNames.trinkets||{}).filter(id=>combatNames.trinkets[id].rarity==='crimson_court'):[]));
+          $('search-mode').value=next.settings.reverse_courtyard?'reverse':'forward';
+          $('wish-book').hidden=!next.settings.reverse_courtyard;
+          if(next.settings.reverse_courtyard)renderWishes();
+        }
         $('loot').disabled=!!next.settings.reverse_courtyard;
         $('farm-segmented-search').checked=next.settings.farm_segmented_search??true;
         $('default-reinforcements').checked=next.settings.default_reinforcements??true;
-        $('loot-seconds-setting').hidden=!$('loot').checked;
+        $('loot-seconds-setting').hidden=!!next.settings.reverse_courtyard||!$('loot').checked;
         $('loot-seconds').value=next.settings.loot_seconds??5;
         updateLootTime();
         $('cnt').value=next.settings.max_routes;

@@ -35,6 +35,7 @@ pub enum SearchProgress {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub reverse_courtyard: bool,
+    pub reverse_targets: Option<BTreeSet<String>>,
     pub loot_preview: bool,
     pub prefer_blood: bool,
     // Old worker requests and replay settings may still contain this field.
@@ -147,6 +148,7 @@ impl Default for Settings {
             search_width: NonZeroU8::MIN,
             search_seconds: 60,
             reverse_courtyard: false,
+            reverse_targets: None,
             loot_seconds: 5,
             round_limit: None,
             supply_policy: BTreeMap::new(),

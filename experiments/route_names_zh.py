@@ -1,5 +1,6 @@
 """Load display-only combat names from the local single-player installation."""
 
+import json
 import re
 from pathlib import Path
 from xml.etree import ElementTree
@@ -46,6 +47,7 @@ def string_tables(game_root):
     localization = game_root / "localization"
     for name in ("heroes", "miscellaneous"):
         yield localization / f"{name}.string_table.xml"
+    yield localization / "PSN.string_table.xml"
     for dlc in SINGLE_PLAYER_DLC:
         package = game_root / "dlc" / dlc
         for directory in (package, *sorted((package / "features").glob("*"))):
@@ -134,9 +136,100 @@ def duelist_effect_names(terms):
     return effects
 
 
-def combat_names(game_root):
+def trinket_roots(game_root):
+    roots = [game_root]
+    for package in SINGLE_PLAYER_DLC:
+        root = game_root / "dlc" / package
+        roots.extend((root, *sorted((root / "features").glob("*"))))
+    return roots
+
+
+def trinket_index(roots, terms):
+    buffs, items, sets, actions = {}, {}, {}, {}
+    for root in roots:
+        for path in sorted((root / "effects").glob("*.effects.darkest")):
+            if not path.resolve().is_relative_to(root.resolve()):
+                continue
+            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                if not line.lstrip().startswith("effect:"):
+                    continue
+                fields = {key: quoted or bare for key, quoted, bare in re.findall(
+                    r'\.(\w+)\s+(?:"([^"]*)"|([^\s]+))', line)}
+                if "name" in fields:
+                    actions[fields["name"]] = fields
+    for root in roots:
+        for folder, pattern, key, dest in (
+            ("shared/buffs", "*.buffs.json", "buffs", buffs),
+            ("trinkets", "*.entries.trinkets.json", "entries", items),
+            ("trinkets", "*.sets.trinkets.json", "sets", sets),
+        ):
+            for path in sorted((root / folder).glob(pattern)):
+                if not path.resolve().is_relative_to(root.resolve()):
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                for row in data.get(key, []):
+                    if isinstance(row, dict) and isinstance(row.get("id"), str):
+                        dest[row["id"]] = row
+
+    def effect(key):
+        buff = buffs.get(key, {})
+        stat, sub = buff.get("stat_type", ""), buff.get("stat_sub_type", "")
+        template = terms.get("buff_stat_tooltip_" + stat + "_" + sub) or terms.get("buff_stat_tooltip_" + stat)
+        if not template:
+            return terms.get("buff_tooltip_" + key, key)
+        amount = buff.get("amount", 0)
+        scaled = "%%" in template or stat == "combat_stat_add" and sub in ("attack_rating", "defense_rating")
+        value = round(amount * (100 if scaled else 1))
+        description = template.replace("%+d", f"{value:+}").replace("%d", str(value)).replace("%%", "%")
+        rule = buff.get("rule_type", "always")
+        condition = terms.get("buff_rule_tooltip_" + rule + ("_false" if buff.get("is_false_rule") else ""))
+        if rule == "always":
+            return description
+        data = buff.get("rule_data", {})
+        if not condition:
+            return f"{description}（{rule} {data.get('string') or data.get('float', '')}）"
+        threshold = data.get("float", 0)
+        if rule in ("in_rank", "target_in_rank"):
+            threshold += 1
+        if rule in ("hpabove", "hpbelow"):
+            threshold *= 100
+        return condition.replace("%s", description, 1).replace("%s", str(data.get("string", ""))).replace("%d", f"{threshold:g}").replace("%%", "%")
+
+    result = {}
+    for ident, row in items.items():
+        effects = list(dict.fromkeys(effect(key) for key in row.get("buffs", [])))
+        hooks = {"attack_skill": "攻击时", "was_hit": "被命中时", "kill_performer": "击杀时自身",
+                 "kill_all_monsters": "击杀时全体敌人", "was_killed_all_heroes": "阵亡时全体英雄",
+                 "riposte_crit": "反击暴击时", "riposte_kill": "反击击杀时"}
+        for field, names in row.items():
+            if not field.endswith("_additional_effects") or not isinstance(names, list):
+                continue
+            event = field.removesuffix("_additional_effects")
+            for name in names:
+                if not isinstance(name, str):
+                    continue
+                fields = actions.get(name, {})
+                details = [label + " " + fields[key] for key, label in
+                           (("heal", "治疗"), ("healstress", "压力恢复"), ("blight", "腐蚀"),
+                            ("bleed", "流血"), ("chance", "基础概率")) if key in fields]
+                if fields.get("buff_ids") in buffs:
+                    details.append(effect(fields["buff_ids"]))
+                text = name + ("（" + "、".join(details) + "）" if details else "")
+                effects.append(hooks.get(event, event) + " · " + text)
+        bonus = sets.get(row.get("set_id"), {}).get("buffs", [])
+        effects.extend("套装 · " + line for line in dict.fromkeys(effect(key) for key in bonus))
+        result[ident] = {"rarity": row.get("rarity"), "visual": row.get("visual_rarity"), "effects": effects, "heroes": row.get("hero_class_requirements", [])}
+    return result
+
+
+def combat_names(game_root, tooltip_terms=None):
     labels = {group: {} for group in PREFIXES}
     duelist_terms = {}
+    if tooltip_terms is None:
+        tooltip_terms = {}
     for path in string_tables(game_root):
         try:
             language = ElementTree.parse(path).getroot().find("language[@id='schinese']")
@@ -148,6 +241,8 @@ def combat_names(game_root):
             key, name = entry.get("id", ""), (entry.text or "").strip()
             if not CHINESE.search(name):
                 continue
+            if key.startswith(("buff_stat_tooltip_", "buff_rule_tooltip_", "buff_tooltip_")):
+                tooltip_terms[key] = TOOLTIP_MARKUP.sub("", name)
             if key in DUELIST_TERMS:
                 duelist_terms[key] = TOOLTIP_MARKUP.sub("", name)
             for group, prefix in PREFIXES.items():
@@ -168,6 +263,7 @@ def combat_names(game_root):
     monster_skills.setdefault("kill_self", "阶段转换")
     labels["heroArt"] = hero_art(game_root)
     labels["itemArt"] = item_art(game_root)
+    labels["trinkets"] = trinket_index(trinket_roots(game_root), tooltip_terms)
     labels["duelistEffects"] = duelist_effect_names(duelist_terms)
     return labels
 
@@ -186,9 +282,10 @@ def active_mod_roots(game, mods):
     return tuple(roots)
 
 
-def mod_names(roots):
+def mod_names(roots, game_root=None, stock_trinkets=None, tooltip_terms=None):
     labels = {key: {} for key in PREFIXES}
     labels["heroArt"] = {}
+    terms = dict(tooltip_terms or {})
     for root in roots:
         fallback, chinese = {}, {}
         for path in sorted((root / "localization").glob("*.xml")):
@@ -207,9 +304,14 @@ def mod_names(roots):
                     if key and value:
                         table[key] = TOOLTIP_MARKUP.sub("", value)
         for key, value in (fallback | chinese).items():
+            if key.startswith(("buff_stat_tooltip_", "buff_rule_tooltip_", "buff_tooltip_")):
+                terms[key] = value
             for category, prefix in PREFIXES.items():
                 if key.startswith(prefix):
                     labels[category][key[len(prefix):]] = value
                     break
         labels["heroArt"].update(hero_art(root))
+    if roots and game_root is not None:
+        updated = trinket_index([*trinket_roots(game_root), *roots], terms)
+        labels["trinkets"] = {k: v for k, v in updated.items() if (stock_trinkets or {}).get(k) != v}
     return {key: table for key, table in labels.items() if table}
