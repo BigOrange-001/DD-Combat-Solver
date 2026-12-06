@@ -11,16 +11,18 @@ pub(super) struct FilterScore {
     red_trinkets: i64,
     blue_trinkets: i64,
     heirlooms: i64,
-    gold: i64,
+    gold_total: Option<i64>,
+    gold_fits: Option<i64>,
 }
 
 pub(super) fn filter_score(
     loot: &Loot, transferred: &Loot, trinkets: Option<&dd_data::library::JsonLibrary>,
+    rules: Option<&Rules>, bag: Option<&CashBag>,
 ) -> FilterScore {
+    let earned = super::view::newly_earned_loot(loot, transferred);
     let mut score = FilterScore::default();
-    for ((kind, id), &amount) in super::view::newly_earned_loot(loot, transferred).iter() {
+    for ((kind, id), &amount) in earned.iter() {
         match kind.as_str() {
-            "gold" => score.gold += amount,
             "heirloom" => score.heirlooms += amount * Heirloom::from_id(id).map_or(0, Heirloom::value),
             "trinket" => {
                 let entry = trinkets.and_then(|library| library.0.get(id));
@@ -38,7 +40,51 @@ pub(super) fn filter_score(
             _ => {}
         }
     }
+    if let Some(rules) = rules {
+        let cash = earned.iter().filter(|((kind, _), _)| matches!(kind.as_str(), "gold" | "gem"));
+        score.gold_total = cash.clone().map(|(key, count)| {
+            let unit_value = if key.0 == "gold" { 1 } else { rules.values.get(key)?.gold };
+            Some(count * unit_value)
+        }).sum();
+        if let Some(bag) = bag {
+            score.gold_fits = bag.value(cash, &rules.values);
+        }
+    }
     score
+}
+
+pub(super) struct CashBag {
+    empty: usize,
+    stack_room: BTreeMap<Item, i64>,
+    limits: BTreeMap<Item, i64>,
+}
+
+impl CashBag {
+    fn value<'a>(
+        &self, cash: impl Iterator<Item = (&'a Item, &'a i64)>,
+        values: &BTreeMap<Item, ItemValue>,
+    ) -> Option<i64> {
+        let mut stacked = 0;
+        let mut new_stacks = Vec::new();
+        for (key, &count) in cash {
+            let unit_value = values.get(key)?.gold;
+            let merged = count.min(self.stack_room.get(key).copied().unwrap_or(0));
+            stacked += merged * unit_value;
+            let limit = *self.limits.get(key)?;
+            let mut remaining = count - merged;
+            for _ in 0..self.empty {
+                if remaining == 0 {
+                    break;
+                }
+                let count = remaining.min(limit);
+                new_stacks.push(count * unit_value);
+                remaining -= count;
+            }
+        }
+        // Each new stack takes one slot, so the most valuable stacks fit first.
+        new_stacks.sort_unstable_by_key(|value| Reverse(*value));
+        Some(stacked + new_stacks.into_iter().take(self.empty).sum::<i64>())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +102,7 @@ pub(super) struct Score {
 struct ItemValue {
     limit: i64,
     gold: i64,
+    can_modify_limit: bool,
 }
 
 pub(super) struct Rules {
@@ -110,7 +157,9 @@ impl Rules {
                 "gem" => text(row, "sell_gold_value")?.parse::<i64>().map_err(|e| e.to_string())?,
                 _ => 0,
             };
-            let value = ItemValue { limit, gold };
+            let can_modify_limit = row.param("can_modify_stack_limit").is_none()
+                || text(row, "can_modify_stack_limit")?.eq_ignore_ascii_case("true");
+            let value = ItemValue { limit, gold, can_modify_limit };
             if !(1..=i64::from(i32::MAX)).contains(&limit) || !(0..=1_000_000).contains(&gold)
                 || values.insert(key.clone(), value).is_some_and(|previous| previous != value)
             {
@@ -143,6 +192,58 @@ impl Rules {
             0
         };
         Ok(Self { values, premiums, gold_bonus })
+    }
+
+    pub(super) fn cash_bag(&self, game: &GameData, state: &BattleState) -> Option<CashBag> {
+        let district_ids = if game.overlay.config.packages.iter().any(|package| package == "districts") {
+            state.district_light011.stack_bonuses.as_deref()?
+        } else {
+            &[]
+        };
+        let bonuses = if district_ids.is_empty() {
+            Vec::new()
+        } else {
+            let rows = records(game, ".inventory.extra_stack_limits.darkest", "extra_stack_limit").ok()?;
+            district_ids.iter().map(|id| {
+                let mut matches = rows.iter().filter(|row| text(row, "id") == Ok(id.as_str()));
+                let row = matches.next()?;
+                if matches.any(|other| !dd_data::library::same_record(row, other)) {
+                    return None;
+                }
+                let kind = text(row, "item_type").ok()?;
+                let item = row.param("item_id").map(|_| text(row, "item_id")).transpose().ok()?;
+                let amount: i32 = text(row, "amount").ok()?.parse().ok()?;
+                (amount >= 0).then_some((kind.to_owned(), item.map(str::to_owned), i64::from(amount)))
+            }).collect::<Option<Vec<_>>>()?
+        };
+        let antiquarians = state.actors.iter().filter(|actor| actor.class == "antiquarian").count() as i64;
+        let limits = self.values.iter()
+            .filter(|(key, _)| matches!(key.0.as_str(), "gold" | "gem"))
+            .map(|(key, definition)| {
+                let mut limit = definition.limit;
+                if definition.can_modify_limit {
+                    if key.0 == "gold" && key.1.is_empty() {
+                        limit += self.gold_bonus * antiquarians;
+                    }
+                    limit += bonuses.iter()
+                        .filter(|(kind, id, _)| *kind == key.0 && id.as_ref().is_none_or(|id| *id == key.1))
+                        .map(|(_, _, amount)| amount).sum::<i64>();
+                }
+                (limit <= i64::from(i32::MAX)).then(|| (key.clone(), limit))
+            }).collect::<Option<BTreeMap<_, _>>>()?;
+        let mut stack_room = BTreeMap::new();
+        let mut empty = 0;
+        for slot in &state.party.slots {
+            if let Some(item) = &slot.item {
+                let key = (item.item_type.clone(), item.id.clone());
+                if let Some(limit) = limits.get(&key) {
+                    *stack_room.entry(key).or_default() += (limit - i64::from(item.amount)).max(0);
+                }
+            } else {
+                empty += 1;
+            }
+        }
+        Some(CashBag { empty, stack_room, limits })
     }
 
     pub fn evaluate(&self, inventory: &Inventory, loot: &Loot, settings: &super::Settings) -> Score {

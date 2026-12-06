@@ -1142,12 +1142,14 @@ impl Session {
             finished.retain(|route| settings.allows_round(initial.round, route.summary.round));
             partial.clear();
         }
-        let loot_rules = (!farm && settings.loot_preview && finished.iter().any(|route| route.loot.is_some()))
+        let filter_rules = (settings.loot_preview && finished.iter().any(|route| route.loot.is_some()))
             .then(|| loot_priority::Rules::load(&capture.game, state));
-        let loot_ranking_error = loot_rules.as_ref().and_then(|rules| rules.as_ref().err()).cloned();
-        let loot_rules = loot_rules.and_then(Result::ok);
+        let loot_ranking_error = filter_rules.as_ref().and_then(|rules| rules.as_ref().err()).cloned();
+        let filter_rules = filter_rules.and_then(Result::ok);
+        let loot_rules = filter_rules.as_ref().filter(|_| !farm);
+        let cash_bag = filter_rules.as_ref().and_then(|rules| rules.cash_bag(&capture.game, state));
         let loot_score = |route: &Route| {
-            Some(loot_rules.as_ref()?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
+            Some(loot_rules?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
         };
         if loot_rules.is_some() {
             finished.sort_by_cached_key(|route| {
@@ -1345,6 +1347,7 @@ impl Session {
                 if settings.loot_preview && route.ended && let Some(loot) = &route.loot {
                     row["loot_filter"] = json!(loot_priority::filter_score(
                         loot, &route.state().input_context.transferred_loot, trinket_entries.as_deref(),
+                        filter_rules.as_ref(), cash_bag.as_ref(),
                     ));
                 }
                 if i > 0 && alternatives[0].ended {

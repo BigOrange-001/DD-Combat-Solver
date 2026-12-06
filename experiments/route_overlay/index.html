@@ -120,6 +120,7 @@ button.stop{border-color:var(--blood);color:#ffb3aa;background:linear-gradient(#
 .pane{max-height:var(--pane-h,212px);overflow:auto;padding:6px 2px 0;scrollbar-width:thin;scrollbar-color:#4b4335 transparent}
 .pane[hidden]{display:none}
 .loot-filters{margin-bottom:6px}
+.loot-filters .seg{flex-wrap:wrap}
 .rt{display:flex;gap:10px;align-items:center;min-height:38px;padding:2px 9px;line-height:1.2;margin-bottom:3px;background:linear-gradient(90deg,var(--ink3),var(--ink2));border:1px solid #2c2821;cursor:pointer}
 .rt:hover{border-color:var(--gold-d)}
 .rt.on{border-color:var(--gold);background:linear-gradient(90deg,#2b2314,var(--ink2));box-shadow:inset 3px 0 0 var(--gold)}
@@ -327,7 +328,8 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
             <button type="button" data-loot-filter="all" class="on" aria-pressed="true">全部</button>
             <button type="button" data-loot-filter="trinket" aria-pressed="false">饰品</button>
             <button type="button" data-loot-filter="heirloom" aria-pressed="false">祖产</button>
-            <button type="button" data-loot-filter="gold" aria-pressed="false">金币</button>
+            <button type="button" data-loot-filter="gold-total" aria-pressed="false" title="金币与换金道具的总价值">金币总值</button>
+            <button type="button" data-loot-filter="gold-fits" aria-pressed="false" title="保留现有物品时，当前背包可装入的最高金币价值">可装入金币</button>
           </span>
         </div>
         <div id="list"></div><div class="why" id="why" hidden></div>
@@ -721,8 +723,9 @@ let lootFilter='all';
 const lootFilterViews=new WeakMap();
 const lootFilterRules={
   trinket:{amount:score=>score.red_trinkets+score.blue_trinkets,tie:score=>score.red_trinkets},
-  heirloom:{amount:score=>score.heirlooms,tie:score=>score.gold},
-  gold:{amount:score=>score.gold,tie:()=>0},
+  heirloom:{amount:score=>score.heirlooms,tie:score=>score.gold_total??0},
+  'gold-total':{amount:score=>score.gold_total,tie:()=>0},
+  'gold-fits':{amount:score=>score.gold_fits,tie:score=>score.gold_total,includes:score=>score.gold_total>0&&score.gold_fits!=null},
 };
 let computingSince=null,ticker=null;
 const SEAL={ready:'方案就绪',computing:'推演中',partial:'部分方案',unavailable:'无法预测',idle:'未在战斗'};
@@ -892,6 +895,13 @@ function banners(r){
 }
 function emptyBody(filteredEmpty=false){
   let reason=filteredEmpty?'当前筛选没有符合的掉落路线。':displayReason(plan.status_reason||'');
+  if(filteredEmpty&&lootFilter==='gold-total'&&plan.routes.some(r=>r.loot_filter?.gold_total===null)){
+    reason='当前掉落的金币总值无法确认。';
+  }
+  if(filteredEmpty&&lootFilter==='gold-fits'&&plan.routes.some(r=>r.loot_filter&&(r.loot_filter.gold_total===null||
+      (r.loot_filter.gold_total>0&&r.loot_filter.gold_fits===null)))){
+    reason='当前背包的可装入价值无法确认。';
+  }
   if(!reason||reason===SEAL[plan.status])reason=plan.status==='idle'?'进入战斗后，轮到英雄行动时显示路线。':'等待实机状态';
   if(plan.status==='computing'){
     if(plan.battle_progress==='loot_results')
@@ -975,8 +985,9 @@ function routesHtml(rs,on){
     const value=x.loot_filter;
     const explanation=filtered&&value?{
       trinket:[value.red_trinkets?`红色 ×${value.red_trinkets}`:'',value.blue_trinkets?`蓝色 ×${value.blue_trinkets}`:''].filter(Boolean).join(' · '),
-      heirloom:`祖产 ${value.heirlooms} 分 · 金币 ${value.gold.toLocaleString()}`,
-      gold:`金币 ${value.gold.toLocaleString()}`,
+      heirloom:`祖产 ${value.heirlooms} 分`+(value.gold_total==null?'':` · 金币总值 ${value.gold_total.toLocaleString()}`),
+      'gold-total':value.gold_total==null?'':`金币总值 ${value.gold_total.toLocaleString()}`,
+      'gold-fits':value.gold_fits==null?'':`可装入 ${value.gold_fits.toLocaleString()} / 总值 ${value.gold_total.toLocaleString()}`,
     }[lootFilter]:x.rank_reason;
     const detail=`${explanation?`<b>${esc(explanation)}</b><br>`:''}${deltaHtml(x,best,!filtered)}`;
     return `<div class="rt ${i==sel?'on':''} ${drops?'with-loot':''}" data-i="${i}"><span class="nm">${routeName(x,on)}${tag}</span>${totsHtml(x,false)}<span class="delta">${detail}</span>${drops}</div>`;
@@ -1151,8 +1162,8 @@ function visibleRoutes(p){
   let views=lootFilterViews.get(routes);
   if(!views){views=new Map();lootFilterViews.set(routes,views)}
   if(!views.has(lootFilter)){
-    const {amount,tie}=lootFilterRules[lootFilter];
-    views.set(lootFilter,routes.filter(route=>route.loot_filter&&amount(route.loot_filter)>0)
+    const {amount,tie,includes=score=>amount(score)>0}=lootFilterRules[lootFilter];
+    views.set(lootFilter,routes.filter(route=>route.loot_filter&&includes(route.loot_filter))
       .sort((a,b)=>amount(b.loot_filter)-amount(a.loot_filter)
         || tie(b.loot_filter)-tie(a.loot_filter) || a.rank-b.rank));
   }
