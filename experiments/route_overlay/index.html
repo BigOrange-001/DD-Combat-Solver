@@ -332,7 +332,10 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
           <label><input type="checkbox" id="loot" checked> 战利品预览</label>
           <label id="default-reinforcements-setting" hidden><input type="checkbox" id="default-reinforcements" checked> 默认刷增援</label>
           <label id="courtyard-loot-setting" hidden><input type="checkbox" id="courtyard-loot" checked> 猩红庭院收尾加搜专属饰品</label>
-          <label>最多显示路线 <input type="range" id="cnt" min="1" max="10" step="1" value="3"><span id="cntv" class="gold">3</span></label>
+          <label id="loot-seconds-setting" hidden>收尾战利品搜索时间
+            <input type="range" id="loot-seconds" min="3" max="30" step="1" value="5">
+            <output id="loot-time" for="loot-seconds" class="gold">5 秒</output></label>
+          <label>普通路线显示上限 <input type="range" id="cnt" min="1" max="10" step="1" value="3"><span id="cntv" class="gold">3</span></label>
           <span class="grp">搜索宽度 <span class="seg" id="depth" role="group" aria-label="搜索宽度">
             <button data-w="1">快 1×</button><button data-w="2">标准 2×</button><button data-w="8">深 8×</button></span>
             <span id="depth-other"></span></span>
@@ -663,8 +666,14 @@ function totsHtml(r,on){
   const diseases=(r.new_diseases||[]).map(d=>`${esc(d.hero||'英雄')} · ${nm(d.id)}`);
   if(diseases.length)out.push(`<span class="t bad" title="${diseases.join('、')}">新疾病 ${diseases.length}</span>`);
   if(t.lasting)out.push(`<span class="t warn">长期损伤 ${t.lasting}</span>`);
-  out.push(`<span class="t">${HP_ICON}${signed(-t.hp_lost)}</span>`);
-  out.push(`<span class="t ${t.stress>20?'warn':''}">压力 ${signed(t.stress)}</span>`);
+  if(plan?.solve?.loot_choices){
+    const total=key=>Math.round(r.party_end.reduce((sum,h)=>sum+h[key],0)*10)/10;
+    out.push(`<span class="t">终局血量 ${total('hp')}/${total('hp_max')}</span>`);
+    out.push(`<span class="t">总压力 ${total('stress')}</span>`);
+  }else{
+    out.push(`<span class="t">${HP_ICON}${signed(-t.hp_lost)}</span>`);
+    out.push(`<span class="t ${t.stress>20?'warn':''}">压力 ${signed(t.stress)}</span>`);
+  }
   if(!partial&&t.remaining_dot>0)out.push(`<span class="t warn" title="剩余中毒和流血的基础伤害总量">脱战 DOT ${t.remaining_dot}</span>`);
   out.push(`<span class="t">${partial?'停在第 '+((plan.battle?.round||1)+t.rounds-1)+' 回合':t.rounds+' 回合'}</span>`);
   const u=t.supplies_used||[];
@@ -672,6 +681,7 @@ function totsHtml(r,on){
   if(on&&r.loot_value&&plan?.settings?.prefer_blood&&r.loot_value.blood>0)out.push(`<span class="t">可带走血酿 ×${r.loot_value.blood}</span>`);
   if(on&&r.loot_value&&plan?.settings?.heirloom_priority?.length)out.push(`<span class="t">优先祖产价值 ${r.loot_value.preferred_heirlooms}</span>`);
   if(on&&r.loot?.length)out.push(`<span class="loot">${r.loot.map(lootSlot).join('')}</span>`);
+  else if(on&&plan?.solve?.loot_choices&&r.loot?.length===0)out.push('<span class="dim">无掉落</span>');
   else if(on&&r.loot===null&&r.loot_reason)out.push(`<span class="dim">${esc(r.loot_reason)}</span>`);
   return `<div class="tots">${out.join('')}</div>`;
 }
@@ -1001,7 +1011,7 @@ let routeListKey='',detailKey='',partyKey='',roundMoved=false;
 function draw(){
   if(!plan)return;
   const on=$('loot').checked&&!!plan.settings?.loot_preview;
-  const n=Math.min(+$('cnt').value,(plan.routes||[]).length),rs=(plan.routes||[]).slice(0,n);
+  const n=visibleRouteCount(),rs=(plan.routes||[]).slice(0,n);
   $('cntv').textContent=$('cnt').value;
   document.querySelectorAll('.panel').forEach(e=>e.style.setProperty('--alpha',$('alpha').value/100));
   const idle=idleOut(plan);
@@ -1019,7 +1029,7 @@ function draw(){
   drawSupplies();
   const roundLimit=plan.solve?.round_limit;
   const footer=$('msg');
-  footer.innerHTML=[tallyText(tally),roundLimit!=null&&rs.length?'限 '+roundLimit+' 回合（含当前）':null]
+  footer.innerHTML=[plan.solve?.loot_choices?rs.length+' 种战利品组合':null,tallyText(tally),roundLimit!=null&&rs.length?'限 '+roundLimit+' 回合（含当前）':null]
     .filter(Boolean).join(' · ');
   footer.hidden=!footer.innerHTML;
   if(eff==='badge'){
@@ -1080,8 +1090,12 @@ function fitPane(){
   const limit=IN_GAME?innerHeight-24:Math.min(innerHeight-24,600);
   panel.style.setProperty('--pane-h',Math.max(110,Math.floor(limit-used))+'px');
 }
+function visibleRouteCount(){
+  const count=plan?.routes?.length||0;
+  return plan?.solve?.loot_choices?count:Math.min(+$('cnt').value,count);
+}
 function stepRoute(d){
-  const n=Math.min(+$('cnt').value,(plan?.routes||[]).length);
+  const n=visibleRouteCount();
   if(n<2)return;
   sel=(sel+d+n)%n;controlError='';draw();
 }
@@ -1189,7 +1203,8 @@ for(const {input,output,reset} of roundControls){
 }
 async function saveSettings(){
   $('courtyard-loot-setting').hidden=!$('loot').checked;
-  desired={loot_preview:$('loot').checked,courtyard_loot_tail:$('courtyard-loot').checked,max_routes:+$('cnt').value,
+  $('loot-seconds-setting').hidden=!$('loot').checked;
+  desired={loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,courtyard_loot_tail:$('courtyard-loot').checked,max_routes:+$('cnt').value,
     search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
     farm_segmented_search:$('farm-segmented-search').checked,
     combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
@@ -1214,6 +1229,8 @@ async function saveSettings(){
   finally{saving=false;}
 }
 $('loot').onchange=saveSettings;$('cnt').oninput=draw;$('cnt').onchange=saveSettings;
+function updateLootTime(){ $('loot-time').textContent=$('loot-seconds').value+' 秒'; }
+$('loot-seconds').oninput=updateLootTime;$('loot-seconds').onchange=saveSettings;
 $('courtyard-loot').onchange=saveSettings;
 $('farm-segmented-search').onchange=saveSettings;
 $('default-reinforcements').onchange=saveSettings;
@@ -1329,6 +1346,9 @@ async function refresh(){
         $('farm-segmented-search').checked=next.settings.farm_segmented_search??true;
         $('default-reinforcements').checked=next.settings.default_reinforcements??true;
         $('courtyard-loot-setting').hidden=!$('loot').checked;
+        $('loot-seconds-setting').hidden=!$('loot').checked;
+        $('loot-seconds').value=next.settings.loot_seconds??5;
+        updateLootTime();
         $('cnt').value=next.settings.max_routes;
         if(!$('search-width').matches(':active')){
           searchWidth=next.settings.search_width??1;

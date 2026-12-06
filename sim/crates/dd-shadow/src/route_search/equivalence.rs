@@ -45,6 +45,8 @@ fn same_future(a: &BattleState, b: &BattleState) -> bool {
         route_loot,
         avoid_stall_reinforcements,
         route_loot_error,
+        loot_rolls,
+        safe_final_blow,
         live_runtime_buffs,
         clear_on_activation,
         district_light011,
@@ -67,6 +69,8 @@ fn same_future(a: &BattleState, b: &BattleState) -> bool {
     *context == b.context
         && *queue == b.queue
         && rng.same_future(&b.rng)
+        && *safe_final_blow == b.safe_final_blow
+        && same_optional_arc(loot_rolls, &b.loot_rolls)
         && *route_loot == b.route_loot
         && *avoid_stall_reinforcements == b.avoid_stall_reinforcements
         && *route_loot_error == b.route_loot_error

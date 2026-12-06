@@ -771,6 +771,7 @@ fn finish_one(
             .properties
             .set(&hero.document, &counter, Value::Uint32(next))?;
         history.afflictions.insert(selected.clone(), count);
+        state.input_context.loot_harm_seen |= state.loot_rolls.is_some();
         state.input_context.pending_virtue = None;
         if state.input_context.stop_at_settlement {
             let mut rows = Vec::with_capacity(ids.len());

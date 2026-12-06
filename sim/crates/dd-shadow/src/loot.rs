@@ -66,19 +66,39 @@ fn journal_page(
     Ok(journal.take_random(min as u32, max as u32, rolled))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Item {
     pub table: String,
     pub kind: String,
     pub id: String,
     pub amount: i32,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Generated {
     pub codes: Vec<String>,
     pub items: Vec<Item>,
     pub darkness_bonus: bool,
 }
+// One cache belongs to one captured battle. The game data, district, dungeon,
+// difficulty, DLC, journal and observed trinket ownership are fixed at its root.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RollKey {
+    rules: u32,
+    codes: Vec<String>,
+    darkness_row: usize,
+    hero_count: usize,
+    present_heroes: Vec<u32>,
+}
+#[derive(Debug)]
+struct CachedRoll {
+    generated: Generated,
+    rules_after: u32,
+    messages: u64,
+}
+type RollCell = std::sync::Arc<std::sync::OnceLock<Result<CachedRoll, String>>>;
+#[derive(Debug, Default)]
+pub(crate) struct RollCache(std::sync::Mutex<BTreeMap<RollKey, RollCell>>);
+
 pub(crate) struct Library {
     tables: BTreeMap<String, Vec<Json>>,
     darkness: Json,
@@ -677,12 +697,7 @@ pub fn generate(
             }
         }
     }
-    let mut items = vec![];
-    let mut journal = state.steam_qualification.as_ref().and_then(|bound| bound.journal()).cloned();
-    for code in &codes {
-        library.draw(state, game, code, &mut items, &mut vec![], &mut journal)?;
-    }
-    let darkness=state.district_light011.active.as_ref().map(|d|&d.loot).unwrap_or(&library.darkness).clone();
+    let darkness=state.district_light011.active.as_ref().map(|d|&d.loot).unwrap_or(&library.darkness);
     let rows = darkness
         .as_array()
         .ok_or("invalid loot darkness list")?;
@@ -695,9 +710,9 @@ pub fn generate(
     }
     let light = f32::from_bits(state.context.torch_bits);
     let mut selected = None;
-    for row in battle[0]["data"]
+    for (index, row) in battle[0]["data"]
         .as_array()
-        .ok_or("invalid darkness bonus records")?
+        .ok_or("invalid darkness bonus records")?.iter().enumerate()
     {
         let threshold = row["darkness"]
             .as_f64()
@@ -705,9 +720,43 @@ pub fn generate(
         if light < threshold {
             break;
         }
-        selected = Some(row);
+        selected = Some((index, row));
     }
-    let bonus = selected.ok_or("无法预测: loot darkness bonus absent")?;
+    let (darkness_row, bonus) = selected.ok_or("无法预测: loot darkness bonus absent")?;
+    let bonus = bonus.clone();
+    let roll = |state: &mut BattleState| draw_codes(state, game, &library, codes.clone(), &bonus);
+    let Some(cache) = state.loot_rolls.clone().filter(|_| state.rng.recording() == dd_rng_exact::trace::Recording::Search)
+        else { return roll(state) };
+    let mut present_heroes = state.actors.iter().chain(&state.detached_actors)
+        .filter(|actor| actor.hero.is_some()).map(|actor| actor.key.guid).collect::<Vec<_>>();
+    present_heroes.sort_unstable();
+    let key = RollKey {
+        rules: state.rng.state("Rules")?, codes: codes.clone(), darkness_row,
+        hero_count: state.actors.iter().filter(|actor| actor.key.side == Side::Heroes).count(),
+        present_heroes,
+    };
+    let cell = cache.0.lock().map_err(|_| "loot cache poisoned")?.entry(key).or_default().clone();
+    let mut rolled_here = false;
+    let cached = cell.get_or_init(|| {
+        rolled_here = true;
+        let before = state.rng.message_count();
+        let generated = roll(state)?;
+        Ok(CachedRoll { generated, rules_after: state.rng.state("Rules")?, messages: state.rng.message_count() - before })
+    }).as_ref().map_err(Clone::clone)?;
+    if !rolled_here {
+        state.rng.apply_cached_search_draws("Rules", cached.rules_after, cached.messages)?;
+    }
+    Ok(cached.generated.clone())
+}
+
+fn draw_codes(
+    state: &mut BattleState, game: &GameData, library: &Library, codes: Vec<String>, bonus: &Json,
+) -> Result<Generated, String> {
+    let mut items = vec![];
+    let mut journal = state.steam_qualification.as_ref().and_then(|bound| bound.journal()).cloned();
+    for code in &codes {
+        library.draw(state, game, code, &mut items, &mut vec![], &mut journal)?;
+    }
     let chance = bonus["chance"]
         .as_f64()
         .ok_or("invalid loot darkness chance")? as f32;

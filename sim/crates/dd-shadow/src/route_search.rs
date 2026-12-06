@@ -18,6 +18,7 @@ use std::{
 };
 mod history;
 use history::History;
+pub(crate) use view::safe_at_final_blow;
 mod equivalence;
 mod loot_priority;
 pub(crate) mod supplies;
@@ -43,6 +44,8 @@ pub struct Settings {
     pub search_width: NonZeroU8,
     #[serde(deserialize_with = "read_search_seconds")]
     pub search_seconds: u64,
+    #[serde(deserialize_with = "read_loot_seconds")]
+    pub loot_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub round_limit: Option<u32>,
     pub supply_policy: BTreeMap<String, SupplyPolicy>,
@@ -64,6 +67,12 @@ fn read_search_width<'de, D: serde::Deserializer<'de>>(input: D) -> Result<NonZe
     NonZeroU8::new(width)
         .filter(|n| n.get() <= 40)
         .ok_or_else(|| serde::de::Error::custom("搜索宽度须在 1 到 40 倍之间"))
+}
+
+fn read_loot_seconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+    let seconds = u64::deserialize(input)?;
+    (3..=30).contains(&seconds).then_some(seconds)
+        .ok_or_else(|| serde::de::Error::custom("收尾战利品搜索时间须在 3 到 30 秒之间"))
 }
 
 fn read_search_seconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
@@ -129,6 +138,7 @@ impl Default for Settings {
             max_routes: 3,
             search_width: NonZeroU8::MIN,
             search_seconds: 60,
+            loot_seconds: 5,
             round_limit: None,
             supply_policy: BTreeMap::new(),
             heirloom_priority: BTreeSet::new(),
@@ -160,6 +170,7 @@ impl Choice {
 }
 #[derive(Clone)]
 struct Leg {
+    safe_loot_start: bool,
     choice: Choice,
     actor: ActorKey,
     round: u32,
@@ -220,6 +231,8 @@ struct Route {
     tail: Option<Tail>,
     skipped_finish: Option<(u32, i32)>,
     loot: Option<Loot>,
+    loot_choice: bool,
+    safe_loot_kill: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Tail {
@@ -291,6 +304,8 @@ impl Route {
             tail: (!boss && initial.enemies == 1).then(|| Tail::new(initial)),
             skipped_finish: None,
             loot: None,
+            loot_choice: false,
+            safe_loot_kill: false,
         }
     }
 
@@ -792,6 +807,7 @@ fn grow_prepared(
         .saturating_sub(before.input_context.deathblow_checks);
     let mut next = Route {
         farm_boss_won: crate::farm_wave::boss_search_defeated(&after),
+        safe_loot_kill: after.safe_final_blow && !after.input_context.loot_harm_seen,
         active: Some(Arc::new(after)),
         setup_trial: route.setup_trial.clone(),
         played_anchor: route.played_anchor,
@@ -809,6 +825,7 @@ fn grow_prepared(
         tail: route.tail.clone(),
         skipped_finish: route.skipped_finish,
         loot: route.loot.clone(),
+        loot_choice: route.loot_choice,
     };
     for h in &next.summary.heroes {
         if let Some(old) = route.summary.heroes.iter().find(|o| o.key == h.key) {
@@ -844,6 +861,7 @@ fn grow_prepared(
         }
     }
     next.legs.push(Arc::new(Leg {
+        safe_loot_start: route.summary.loot_safe && !before.input_context.loot_harm_seen && route.harm() == (0, 0, 0, 0, 0),
         actor: current.key,
         round,
         cursor: before.context.cursor,

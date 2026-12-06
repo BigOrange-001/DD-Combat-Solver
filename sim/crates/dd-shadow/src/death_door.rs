@@ -217,6 +217,7 @@ pub(crate) fn commit_entry(
         return Err("无法预测: pending Death-door callback state changed".into());
     }
     crate::town_goals::deaths_door(state, game)?;
+    state.input_context.loot_harm_seen |= state.loot_rolls.is_some();
     state.properties.set(
         &source.document,
         &format!("{}/current_hp", source.actor_path),

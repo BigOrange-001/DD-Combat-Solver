@@ -85,6 +85,8 @@ pub struct InputContext {
     /// Items transferred from the party's owned loot into the final result.
     pub(crate) transferred_loot: BTreeMap<(String, String), i64>,
     pub(crate) deathblow_checks: usize,
+    /// Sticky within a search branch, including harm recovered inside a single action.
+    pub(crate) loot_harm_seen: bool,
     pub(crate) fallen_at_deaths_door: BTreeSet<ActorKey>,
     /// Actor+1240, drained by the native after-turn reflection phase.
     pub(crate) pending_reflection: BTreeMap<ActorKey, u32>,

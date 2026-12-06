@@ -389,7 +389,7 @@ impl Search<'_> {
         if !self.settings.allows_round(route.state().source_runtime.round, route.summary.round) {
             return Some(Expansion::RoundLimit);
         }
-        if self.settings.round_limit.is_none() && !self.scale.is_farm() && self.completion_targets.is_none() && route.legs.len() >= depth {
+        if self.settings.round_limit.is_none() && !self.scale.is_farm() && self.completion_targets.is_none() && !route.loot_choice && route.legs.len() >= depth {
             return Some(Expansion::DepthLimit);
         }
         if self.timed_out() {
@@ -397,7 +397,7 @@ impl Search<'_> {
         }
         let stalling = !self.boss
             && (route.tail.is_some() || (route.legs.is_empty() && route.summary.enemies == 1));
-        let can_pass = stalling
+        let can_pass = route.loot_choice || stalling
             && (!self.scale.is_farm() && self.settings.loot_preview
                 || route.summary.deficit() + route.summary.stress() > 0);
         let Choices {
@@ -505,7 +505,7 @@ impl Search<'_> {
             return None;
         }
         if !timed_out
-            && try_pass(safe_move, only_move_or_pass, stalling)
+            && (route.loot_choice || try_pass(safe_move, only_move_or_pass, stalling))
             && let Some(pass) = pass.clone()
         {
             let (_, outcomes) = attempt(pass, &[], None);
@@ -758,14 +758,12 @@ impl Search<'_> {
         &self,
         best: &Route,
         workers: usize,
-        targeted_prefix: Option<usize>,
+        prefix_len: usize,
+        known_endings: &[Route],
         root: impl FnOnce() -> Route,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(Vec<Route>, usize), String> {
-        let targeted_loot = targeted_prefix.is_some();
-        let prefix_len = targeted_prefix.unwrap_or_else(|| best.legs.len().saturating_sub(2).max(1));
-        let max_round = best.summary.round.saturating_add(u32::from(!self.boss));
-        let tail_width = if targeted_loot { 256 } else { 8 };
+        let tail_width = 48;
         let mut frontier = vec![if prefix_len == 0 {
             root()
         } else {
@@ -794,53 +792,70 @@ impl Search<'_> {
                 ..best.clone()
             }
         }];
-        let mut finished = Vec::new();
+        let first_round = frontier[0].state().source_runtime.round;
+        frontier[0].loot_choice = true;
+        let mut finished = BTreeMap::<Loot, Route>::new();
+        let mut record = |mut route: Route| {
+            if safe_loot_finish(&route) {
+                route.loot_choice = true;
+                let key = route.loot.as_ref().unwrap();
+                let cost = |r: &Route| (r.summary.round, r.legs.len(), r.supply_count(), r.summary.battle_loss());
+                if finished.get(key).is_none_or(|old| cost(&route) < cost(old)) {
+                    finished.insert(key.clone(), route.archived());
+                }
+            }
+        };
+        let locked = best.legs.prefix(prefix_len);
+        for route in known_endings {
+            // Siblings already settled by the main search are free candidates.
+            // Shared legs establish the identical action prefix and RNG history.
+            if route.legs.len() > prefix_len && (prefix_len == 0
+                || route.legs.prefix(prefix_len).last().zip(locked.last()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))) {
+                record(route.clone());
+            }
+        }
         let mut attempts = 0;
-        let mut depth = 0;
-        while !frontier.is_empty() && !self.timed_out() && (targeted_loot || depth < 3) {
-            depth += 1;
+        let mut deferred = Vec::new();
+        while !frontier.is_empty() && !self.timed_out() {
             let mut next = Vec::new();
             for (_, expansion) in self.layer(std::mem::take(&mut frontier), workers, cancelled)? {
                 let Expansion::Children { children, count, .. } = expansion else { continue };
                 attempts += count;
                 for child in children {
-                    if child.stop.is_some() || child.harm() != best.harm() || child.summary.round > max_round {
+                    if child.stop.is_some() || child.state().input_context.loot_harm_seen || child.harm() != (0, 0, 0, 0, 0)
+                        || !self.settings.allows_round(first_round, child.summary.round) {
                         continue;
                     }
                     if !child.ended {
                         next.push(child);
-                    } else if eligible_loot_route(&child) && child.loot != best.loot
-                        && (child.summary.hp() - best.summary.hp()).abs() <= LOOT_HP_TOLERANCE
-                        && (child.summary.stress() - best.summary.stress()).abs() <= LOOT_STRESS_TOLERANCE
-                    {
-                        finished.push(child.archived());
+                    } else {
+                        record(child);
                     }
                 }
             }
             next = crate::route_search::equivalence::merge(next);
             next.sort_by_cached_key(rank);
-            if targeted_loot {
-                // Loot tables draw from Rules. Keep the best ending prefix
-                // for each seed before filling spare slots with duplicates.
-                let mut seeds = BTreeSet::new();
-                let mut repeated = Vec::new();
-                for child in next {
-                    if frontier.len() == tail_width {
-                        break;
-                    }
-                    if seeds.insert(child.state().rng.state("Rules")?) {
-                        frontier.push(child);
-                    } else if repeated.len() < tail_width {
-                        repeated.push(child);
-                    }
+            // Prefer different Rules states without discarding combat states
+            // that share the seed but can still reach different future draws.
+            let mut seeds = BTreeSet::new();
+            let mut repeated = Vec::new();
+            for child in next {
+                if frontier.len() < tail_width && seeds.insert(child.state().rng.state("Rules")?) {
+                    frontier.push(child);
+                } else {
+                    repeated.push(child);
                 }
-                frontier.extend(repeated.into_iter().take(tail_width - frontier.len()));
-            } else {
-                next.truncate(tail_width);
-                frontier = next;
+            }
+            let fill = (tail_width - frontier.len()).min(repeated.len());
+            frontier.extend(repeated.drain(..fill));
+            // Resume a deferred sibling if the preferred continuations run out.
+            // Exact equivalents have already been merged; seed alone is not a merge key.
+            deferred.extend(repeated.into_iter().rev());
+            if frontier.is_empty() {
+                frontier.extend((0..tail_width).map_while(|_| deferred.pop()));
             }
         }
-        Ok((finished, attempts))
+        Ok((finished.into_values().collect(), attempts))
     }
 
     pub(super) fn passes(
@@ -881,6 +896,9 @@ impl Search<'_> {
             } else {
                 scout.complete_long_fight(&root, &[], &mut phases, workers, seed, cancelled)?;
             }
+        }
+        if root.state().loot_rolls.is_some() && phases.iter().any(|p| p.finished.iter().any(ready_to_lock)) {
+            return Ok(phases);
         }
         let mut width = requested;
         if let Some((win, found_at)) = phases.iter().find_map(|phase|
@@ -1015,6 +1033,7 @@ impl Search<'_> {
             ..*self
         };
         let mut classic = initial.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+        if classic.finished.iter().any(ready_to_lock) { return Ok(vec![classic]); }
         let widen = classic.pruned || classic.timed_out;
         let boundary = std::mem::take(&mut classic.boundary);
         let mut phases = vec![classic];
@@ -1063,6 +1082,7 @@ impl Search<'_> {
             let resumed = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..search };
             phases.push(resumed.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
         }
+        if phases.iter().any(|p| p.finished.iter().any(ready_to_lock)) { return Ok(phases); }
         if widen && steam && self.generic_loot && self.settings.loot_preview
             && !root.summary.exposed() && root.summary.heroes.iter().all(|h|h.stress==0
                 && h.view.hp_max.is_some_and(|max|f64::from(h.hp_tenths)>=(10.0*max).round()))
@@ -1100,7 +1120,7 @@ impl Search<'_> {
                 && accept_calm_finishes(&mut phases, &root.summary, search.settings) {
                 return Ok(phases);
             }
-            if steam
+            if steam && !phases.iter().any(|p| p.finished.iter().any(ready_to_lock))
                 && let Scale::Extended(base) = search.scale
                 && let Some((width, budget)) = widening_budget(base, elapsed, search.budget, observed_cost)
                 && phases.last().is_some_and(|phase| phase.pruned && !phase.timed_out)
@@ -1254,6 +1274,7 @@ impl Search<'_> {
         let boss = self.boss;
         let settings = self.settings;
         let capped = settings.round_limit.is_some();
+        let lock_loot = frontier.first().is_some_and(|r| r.state().loot_rolls.is_some());
         let first_round = frontier.first().map_or(0, |route| route.state().source_runtime.round);
         let farm = self.scale.is_farm();
         let farm_boss_start = frontier.first().filter(|route| route.state().input_context.farm_boss_search.is_some())
@@ -1446,6 +1467,9 @@ impl Search<'_> {
                         next.push(child);
                     }
                 }
+            }
+            if lock_loot && finished.iter().any(ready_to_lock) {
+                break;
             }
             if best_harm != layer.incumbent_harm && let Some(best) = best_harm {
                 let before = deferred.len() + next.len();

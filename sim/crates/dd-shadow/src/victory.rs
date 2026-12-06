@@ -176,6 +176,9 @@ fn finish_battle(
     {
         return Err("无法预测: victory component requires all living enemies dead".into());
     }
+    if state.loot_rolls.is_some() {
+        state.safe_final_blow = crate::route_search::safe_at_final_blow(state, game);
+    }
     if state.input_context.steam_boss_rules {
         let captor = state.actors.iter().find(|actor| {
             crate::captor011::steam_death_release_captor(state, actor)
@@ -465,6 +468,9 @@ fn finish_battle(
         } else {
             skill.settle(state, game)?;
         }
+    }
+    if state.safe_final_blow {
+        state.safe_final_blow = crate::route_search::safe_at_final_blow(state, game);
     }
     let loot = match state.route_loot {
         _ if farm_room.is_some() => crate::loot::Generated { codes: vec![], items: vec![], darkness_bonus: false },

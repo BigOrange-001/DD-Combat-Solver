@@ -485,7 +485,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
             generation = 0
             generation_reason = None
             sequence = 0
-            capture_timeout = saved_settings["search_seconds"] + 45
+            capture_timeout = saved_settings["search_seconds"] + saved_settings["loot_seconds"] + 45
             deadline = time.monotonic() + capture_timeout
             profile = explicit_profile
             profile_root = None
@@ -849,7 +849,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 pending_loot, farm_first_route)
                         pending = executor.submit(run_worker, *args)
                         pending.add_done_callback(lambda _: wake.set())
-                        pending_timeout = decision.settings["search_seconds"] + 30
+                        pending_timeout = decision.settings["search_seconds"] + decision.settings["loot_seconds"] + 30
                         pending_deadline = None if verify_only else time.monotonic() + pending_timeout
                         pending_timeout_reason = None
                         if visible is None and server is not None:
