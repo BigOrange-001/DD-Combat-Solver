@@ -244,6 +244,79 @@ pub(super) fn completion_frontier(
     kept
 }
 
+/// Keep a few independent lines for boss damage, summons and party survival.
+/// All three make progress toward victory, so a defensive line must still
+/// spend actions on the encounter.
+pub(super) fn first_win_frontier(routes: Vec<Route>, targets: &[ActorKey], width: usize) -> Vec<Route> {
+    if routes.len() <= 1 {
+        return routes;
+    }
+    let width = width.min(routes.len());
+
+    let mut scores = Vec::with_capacity(routes.len());
+    let mut shapes = Vec::with_capacity(routes.len());
+    for route in &routes {
+        let primary = primary_hp(route, targets);
+        let secondary = (i64::from(route.summary.enemy_hp) - primary).max(0);
+        let state = route.state();
+        let upcoming_add_actions = state.queue.iter().skip(state.context.cursor as usize)
+            .filter(|slot| slot.actor.is_some_and(|key| {
+                key.side == Side::Monsters && !targets.contains(&key)
+            })).count() as i64;
+        let danger: i64 = route.summary.heroes.iter().filter(|hero| !hero.dead).map(|hero| {
+            let net_hp = i64::from(hero.hp_tenths) - hero.remaining_dot_tenths;
+            2 * (100 - net_hp).max(0) + i64::from((hero.stress - 850).max(0))
+        }).sum();
+        let loss = i64::from(route.summary.battle_loss());
+        let deaths = route.summary.dead() as i64;
+        let damage_score = 8 * primary + 2 * secondary + danger + loss + 600 * deaths;
+        let control_score = 5 * primary + 6 * secondary + 100 * upcoming_add_actions
+            + 2 * danger + loss + 800 * deaths;
+        let survival_score = 5 * primary + 3 * secondary + 4 * danger + 2 * loss + 1600 * deaths;
+        scores.push([damage_score, control_score, survival_score]);
+        let first_round = state.source_runtime.round;
+        shapes.push((
+            primary / 40, secondary / 30, upcoming_add_actions, danger / 40,
+            (route.summary.round < first_round.saturating_add(2))
+                .then(|| route.legs.first().map(|leg| &leg.choice)).flatten(),
+            route.legs.last().map(|leg| &leg.choice),
+        ));
+    }
+
+    let mut rankings = std::array::from_fn::<_, 3, _>(|tactic| {
+        let mut indices: Vec<_> = (0..routes.len()).collect();
+        indices.sort_unstable_by_key(|&i| (scores[i][tactic], i));
+        indices.into_iter()
+    });
+    let mut used = vec![false; routes.len()];
+    let mut selected = Vec::with_capacity(width);
+    let mut distinct = BTreeSet::new();
+    while selected.len() < width {
+        let before = selected.len();
+        for ranking in &mut rankings {
+            if let Some(index) = ranking.find(|&i| !used[i] && distinct.insert(shapes[i])) {
+                used[index] = true;
+                selected.push(index);
+            }
+            if selected.len() == width {
+                break;
+            }
+        }
+        if selected.len() == before {
+            break;
+        }
+    }
+    // Keep the remaining capacity available for different exact states that
+    // happen to share the same coarse search scores.
+    if selected.len() < width {
+        let mut remaining: Vec<_> = (0..routes.len()).filter(|&i| !used[i]).collect();
+        remaining.sort_unstable_by_key(|&i| (scores[i][0], i));
+        selected.extend(remaining.into_iter().take(width - selected.len()));
+    }
+    let mut routes: Vec<_> = routes.into_iter().map(Some).collect();
+    selected.into_iter().map(|i| routes[i].take().unwrap()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

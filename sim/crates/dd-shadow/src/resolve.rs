@@ -30,27 +30,23 @@ pub(crate) struct PendingVirtue {
 
 pub(crate) fn has_pending(state: &BattleState, hero: crate::battle_state::ActorKey) -> bool {
     (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
-        && state.input_context.pending_virtue.iter().chain(&state.input_context.queued_resolves)
-            .any(|pending| pending.hero == hero)
+        && pending_trait(state, hero).is_some()
+}
+
+fn pending_trait(state: &BattleState, hero: crate::battle_state::ActorKey) -> Option<&PendingVirtue> {
+    state.input_context.pending_virtue.iter().chain(&state.input_context.queued_resolves)
+        .find(|pending| pending.hero == hero)
+}
+
+fn clear_pending(state: &mut BattleState, hero: crate::battle_state::ActorKey) {
+    if state.input_context.pending_virtue.as_ref().is_some_and(|plan| plan.hero == hero) {
+        state.input_context.pending_virtue = None;
+    }
+    state.input_context.queued_resolves.retain(|plan| plan.hero != hero);
 }
 
 pub(crate) fn has_pending_resolves(state: &BattleState) -> bool {
     state.input_context.pending_virtue.is_some() || !state.input_context.queued_resolves.is_empty()
-}
-
-pub(crate) fn limit_pending_resolve_pressure(
-    state: &BattleState,
-    hero: crate::battle_state::ActorKey,
-    stress: f32,
-) -> f32 {
-    // Steam checks both pending trait IDs before clamping further pressure.
-    if stress.is_finite() && state.steam_qualification.is_some() && state.route_loot.is_some()
-        && has_pending(state, hero)
-    {
-        stress.min(100.0)
-    } else {
-        stress
-    }
 }
 
 fn uniform(
@@ -75,20 +71,16 @@ fn set_stress(state: &mut BattleState, hero: &Actor, value: f32) -> Result<(), S
     )
 }
 
-pub(crate) fn settle_max_stress(state: &mut BattleState, game: &GameData, hero: &Actor) -> Result<f32, String> {
-    let virtue_path = format!("{}/virtue_type_id", hero.path);
-    let virtue = state.properties.value(&hero.document, &virtue_path)?;
-    if matches!(virtue, Value::String(id) if supports_virtue(state, game, id)) {
-        let history = state.input_context.trait_history.as_mut()
-            .and_then(|state| state.heroes.iter_mut().find(|entry| entry.actor == hero.key))
-            .ok_or("无法预测: expiring virtue lacks history")?;
-        history.permanent_virtue_buffs.clear();
-        state.properties.set(&hero.document, &virtue_path, Value::String(String::new()))?;
-        set_stress(state, hero, 0.0)?;
-        return Ok(0.0);
-    }
-    crate::death_door::heart_attack(state, game, hero)?;
-    state.properties.float(&hero.document, &format!("{}/m_Stress", hero.path))
+fn expire_virtue(state: &mut BattleState, hero: &Actor) -> Result<(), String> {
+    let history = state.input_context.trait_history.as_mut()
+        .and_then(|state| state.heroes.iter_mut().find(|entry| entry.actor == hero.key))
+        .ok_or("无法预测: expiring virtue lacks history")?;
+    history.permanent_virtue_buffs.clear();
+    clear_pending(state, hero.key);
+    state.properties.set(
+        &hero.document, &format!("{}/virtue_type_id", hero.path), Value::String(String::new()),
+    )?;
+    set_stress(state, hero, 0.0)
 }
 /// Pass and stall pressure have no incoming Skill. Reuse the native
 /// Resolve scheduler when their pressure crosses the same Hero boundary.
@@ -101,17 +93,15 @@ pub(crate) fn add_contextless_pressure(
 pub(crate) fn add_pressure(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>, hero: &Actor, amount: f32,
 ) -> Result<(), String> {
+    if state.steam_qualification.is_some() && state.route_loot.is_some() {
+        return add_steam_pressure(state, game, skill, hero, amount);
+    }
     let before = state.properties.float(&hero.document, &format!("{}/m_Stress", hero.path))?;
-    let after = limit_pending_resolve_pressure(state, hero.key, before + amount);
+    let after = before + amount;
     if !after.is_finite() || amount < 0.0 {
         return Err("无法预测: invalid Hero pressure".into());
     }
     if after >= 200.0 {
-        if state.steam_qualification.is_some() && state.route_loot.is_some()
-            && before < 200.0 && !has_pending(state, hero.key)
-        {
-            return settle_max_stress(state, game, hero).map(|_| ());
-        }
         return Err("无法预测: Hero pressure heart-attack boundary".into());
     }
     let mut has_trait = false;
@@ -126,15 +116,71 @@ pub(crate) fn add_pressure(
         return Err("无法预测: unresolved Hero already at the stress threshold".into());
     }
     set_stress(state, hero, after)?;
-    if state.steam_qualification.is_some() && state.route_loot.is_some()
-        && hero.key.side == Side::Monsters
+    if onset {
+        begin_pending_with(state, game, skill, hero)?;
+    }
+    Ok(())
+}
+
+fn add_steam_pressure(
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>, hero: &Actor, amount: f32,
+) -> Result<(), String> {
+    if !amount.is_finite() || amount < 0.0 {
+        return Err("无法预测: invalid Hero pressure".into());
+    }
+    if amount == 0.0 || crate::lifecycle::hero_is_dead(state, hero)? {
+        return Ok(());
+    }
+    let before = state.properties.float(&hero.document, &format!("{}/m_Stress", hero.path))?;
+    let after = before + amount;
+    if !after.is_finite() {
+        return Err("无法预测: invalid Hero pressure".into());
+    }
+    let Value::String(affliction) = state.properties.value(
+        &hero.document, &format!("{}/affliction_type_id", hero.path),
+    )? else { return Err("invalid Hero affliction field".into()); };
+    let Value::String(virtue) = state.properties.value(
+        &hero.document, &format!("{}/virtue_type_id", hero.path),
+    )? else { return Err("invalid Hero virtue field".into()); };
+    let afflicted = !affliction.is_empty();
+    let virtued = !virtue.is_empty();
+    if afflicted && virtued {
+        return Err("无法预测: simultaneous Hero affliction and virtue".into());
+    }
+    let pending = pending_trait(state, hero.key);
+    // The virtue branch checks both the active and pending slots before the
+    // Resolve cap. With virtue loss disabled those slots instead hold at 100.
+    if game.rules.stress.virtue_can_lose_from_stress
+        && (virtued || pending.is_some_and(|trait_plan| !trait_plan.affliction))
+    {
+        if after < 200.0 {
+            return set_stress(state, hero, after);
+        }
+        if hero.hero_skill_rank_override != Some(0) || virtued && !supports_virtue(state, game, virtue) {
+            return Err("无法预测: unsupported virtue expiration at maximum stress".into());
+        }
+        return expire_virtue(state, hero);
+    }
+    if virtued || pending.is_some() {
+        return set_stress(state, hero, after.min(100.0));
+    }
+    if afflicted && after >= 200.0 {
+        set_stress(state, hero, 200.0)?;
+        return if before < 200.0 { crate::death_door::heart_attack(state, game, hero) } else { Ok(()) };
+    }
+    set_stress(state, hero, after)?;
+    let after = if !afflicted && after >= 100.0 {
+        // Resolve reads the incoming pressure before its pending trait caps it.
+        begin_pending_with(state, game, skill, hero)?;
+        100.0
+    } else {
+        after
+    };
+    if hero.key.side == Side::Monsters
         && [50.0, 75.0, 90.0].into_iter().any(|threshold| before < threshold && after > threshold)
         && let Some(rng) = state.input_context.auxiliary_rng.as_mut()
     {
         rng.uniform();
-    }
-    if onset {
-        begin_pending_with(state, game, skill, hero)?;
     }
     Ok(())
 }
@@ -390,10 +436,7 @@ pub(crate) fn settle_stress_relief(
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     let severity = format!("{}/affliction_severity", hero.path);
     if steam && pressure < 100.0 && has_pending(state, hero.key) {
-        if state.input_context.pending_virtue.as_ref().is_some_and(|plan| plan.hero == hero.key) {
-            state.input_context.pending_virtue = None;
-        }
-        state.input_context.queued_resolves.retain(|plan| plan.hero != hero.key);
+        clear_pending(state, hero.key);
         state.properties.set(&hero.document, &severity, Value::Int32(0))?;
     }
     if pressure > 0.0 {
@@ -452,7 +495,10 @@ pub(crate) fn begin_pending_with(
             &format!("{}/has_had_heart_attack", hero.path),
         )? == &Value::Bool(false)
         && !crate::lifecycle::hero_is_dead(state, hero)?;
-    if !(100.0..200.0).contains(&pressure) || (hp <= 0.0 && !ordinary_zero_hp) {
+    let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    if !pressure.is_finite() || pressure < 100.0 || (pressure >= 200.0 && !steam)
+        || (hp <= 0.0 && !ordinary_zero_hp)
+    {
         return Err("无法预测: resolve heart-attack/life boundary".into());
     }
     for actor in state.actors.iter().filter(|a| a.key.side == Side::Heroes) {

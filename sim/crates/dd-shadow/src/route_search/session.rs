@@ -926,6 +926,7 @@ impl Session {
             boss_pressure: false,
             recovery_death_limit: None,
             completion_targets: None,
+            diverse_width: None,
             track_setups: false,
             anchor: None,
             adaptive_search,

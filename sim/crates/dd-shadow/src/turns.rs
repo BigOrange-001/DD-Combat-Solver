@@ -484,6 +484,8 @@ pub(crate) fn finish_actor_with_captor_callbacks(
         Value::Int32(seed),
     )?;
     state.context.phase = 47;
+    // Native phase 17 clears the target-status trees before the next decision.
+    state.input_context.friendly_target_refusals.clear();
     if crate::farm_wave::boss_search_defeated(state) {
         return Ok(changes);
     }

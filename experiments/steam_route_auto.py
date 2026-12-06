@@ -5,11 +5,12 @@ import struct
 
 from steam_live_snapshot import (
     BAG_STRIDE, SELECT_SKILL_PHASE, SELECT_TARGET_PHASE, capture_runtime,
-    captured_skill_use_count, read_hero_turn,
+    captured_skill_use_count, friendly_target_status_keys, read_hero_turn,
 )
 
 SELECT, TARGET, MOVE, PASS, ITEM = 1, 2, 3, 4, 5
 ACTION_ACCEPTED, SKILL_UI_NOT_READY, SKILL_SLOT_CHANGED = 3, 5, 7
+FRIENDLY_REFUSAL_KEYS = frozenset({1, 2, 3})
 ACTION_FAILURES = {
     4: "游戏拒绝了这一步",
     6: "提交时实机行动点、选招状态或随机数已变化",
@@ -147,6 +148,7 @@ class Playback:
         self.mismatch = None
         self.last_action_sample = None
         self.skill_use_count = None
+        self.refusal_witnesses = ()
         self.last_action_profile = {}
         self.profile_snapshot = profile_snapshot
         self.rebased_at = None
@@ -243,7 +245,7 @@ class Playback:
                 return "已执行路线的最后一步。"
             return "战斗已离开预定路线，自动执行已停止。"
 
-        turn = read_live(read_hero_turn, memory, root, phase) if phase in (29, 30) else None
+        turn = read_live(self.read_turn, memory, root, phase) if phase in (29, 30) else None
         decision, step, target = self.actions[self.index]
         self.manual_boss_target = None
         if self.stage == "settling" and phase == SELECT_TARGET_PHASE and turn is None:
@@ -436,6 +438,20 @@ class Playback:
             return "游戏进入了不同的目标选择，自动执行已停止。"
         return None
 
+    def read_turn(self, memory, root, phase):
+        turn = read_hero_turn(memory, root, phase)
+        if (turn is None or self.stage != "settling" or phase != SELECT_SKILL_PHASE
+                or root != self.root or not self.same_turn(turn, self.actions[self.index][0])):
+            return turn
+        for pointer, guid, previous in self.refusal_witnesses:
+            if memory.actor(pointer) != (guid, True):
+                continue
+            present = set(friendly_target_status_keys(memory, pointer))
+            if FRIENDLY_REFUSAL_KEYS.intersection(present - previous):
+                turn["friendly_refusal"] = True
+                break
+        return turn
+
     def wait_for_native_action(self, turn):
         if self.stage == "settling":
             return (self.pending or not self.settlement_observed(turn)
@@ -450,10 +466,10 @@ class Playback:
         decision, step, _ = self.actions[self.index]
         if not self.same_turn(turn, decision):
             return True
-        # Continue-turn skills can return control at the same initiative slot.
-        # The native skill-use history advances on execution, not on aiming.
-        return (step["kind"] == "skill" and self.skill_use_count is not None
-                and turn.get("skill_use_count", self.skill_use_count) > self.skill_use_count)
+        # A refused skill can return control without adding a native history row.
+        return step["kind"] == "skill" and (
+            turn.get("friendly_refusal", False) or self.skill_use_count is not None
+            and turn.get("skill_use_count", self.skill_use_count) > self.skill_use_count)
 
     def needs_pass_button(self):
         index = self.index + (self.stage == "settling")
@@ -549,6 +565,7 @@ class Playback:
         hero = next(row for row in actors if row["side"] == 0 and row["guid"] == decision["actor_guid"])
         self.actor = address(self.runtime, 0, hero["index"], hero["guid"])
         self.skill_address, self.self_only = 0, False
+        self.refusal_witnesses = ()
         if step["kind"] == "skill":
             skills = [skill for skill in hero["equipped_skills"] if skill["id"] == step["id"]]
             if len(skills) != 1:
@@ -562,3 +579,9 @@ class Playback:
             if len(candidates) != 1:
                 raise ValueError("路线目标已变化。")
             self.target = address(self.runtime, self.target_side, candidates[0]["index"], target["guid"])
+            if step["kind"] == "skill" and self.target_side == 0:
+                self.refusal_witnesses = tuple(
+                    (address(self.runtime, 0, row["index"], row["guid"]), row["guid"],
+                     frozenset(row["actor"]["target_status_keys"]))
+                    for row in actors if row["side"] == 0 and row["guid"] != hero["guid"]
+                )

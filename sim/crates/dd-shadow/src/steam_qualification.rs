@@ -931,6 +931,26 @@ impl Bound {
         self.matrix_with_opening_snapshot(state, game, true)
     }
 
+    pub(crate) fn friendly_target_status_keys(
+        &self, state: &crate::battle_state::BattleState, target: ActorKey,
+    ) -> Option<BTreeSet<i32>> {
+        if target.side != Side::Heroes {
+            return None;
+        }
+        let same_turn = state.input_context.combat_teleport_destination.is_none()
+            && (state.context.round, state.context.cursor)
+                == (state.source_runtime.round, state.source_runtime.cursor);
+        let mut keys = if same_turn {
+            self.observation.actor(target)?.actor.target_status_keys.clone()
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(refusals) = state.input_context.friendly_target_refusals.get(&target) {
+            keys.extend(refusals);
+        }
+        Some(keys)
+    }
+
     pub(crate) fn after_skill_selection(
         &self, state: &crate::battle_state::BattleState, game: &dd_data::combat::GameData,
     ) -> Result<QualificationMatrix, String> {
@@ -946,6 +966,7 @@ impl Bound {
             && state.context.cursor == state.source_runtime.cursor
             && state.rng.state("Rules")? == state.source_runtime.rules_seed
             && state.rng.state("Battle")? == state.source_runtime.battle_seed
+            && state.input_context.friendly_target_refusals.is_empty()
         {
             return Ok(self.initial.clone());
         }
@@ -1033,7 +1054,9 @@ impl Bound {
         let source = state.game_sources.as_ref().ok_or("缺少原版数据标识")?;
         let new_turn = new_battle || (state.context.round, state.context.cursor)
             > (state.source_runtime.round, state.source_runtime.cursor);
-        if new_turn && (current_mode == 0 || supported_mode)
+        let selection_reopened = !state.input_context.friendly_target_refusals.is_empty()
+            && state.input_context.known_empty_selections.contains(&current.key);
+        if (new_turn || selection_reopened) && (current_mode == 0 || supported_mode)
             && self.observation.pass_button.as_ref().is_some_and(|button| button.enabled)
             && current_row.native_hero && current_row.pass_actor_clear
             && performer.controlled == Verdict::Denied
@@ -1137,11 +1160,14 @@ impl Bound {
                     let burning = crate::buffs::burn_row(state, target)?.is_some();
                     gates.burning_requirement.insert(fact.key, Verdict::observed(burning));
                 }
-                let keys = (new_turn && target.key.side == Side::Heroes
-                    && (state.route_loot.is_some() || required.get(&current_mode).is_some_and(|required| {
-                        crate::trait_turns::require_no_block_reactions(state, game, target, required).is_ok()
-                    })))
-                .then_some(&empty_keys);
+                let known_keys = (!new_turn || state.route_loot.is_some())
+                    .then(|| self.friendly_target_status_keys(state, target.key)).flatten();
+                let keys = known_keys.as_ref().or_else(|| {
+                    (new_turn && target.key.side == Side::Heroes
+                        && required.get(&current_mode).is_some_and(|required| {
+                            crate::trait_turns::require_no_block_reactions(state, game, target, required).is_ok()
+                        })).then_some(&empty_keys)
+                });
                 gates.friendly_status_requirements.insert(
                     fact.key,
                     legal_actions::target_status_requirement(Some(current_mode), Some(&required), keys),

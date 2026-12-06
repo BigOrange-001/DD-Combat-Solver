@@ -133,26 +133,27 @@ pub(crate) fn monster_stress_from(
                 rules.companion_stress_relief
             } as f32;
             let amount = resolver.skill_stress_from(state, performer, &actor, skill, raw, "monster_crit")?;
-            after = crate::resolve::limit_pending_resolve_pressure(state, actor.key, before + amount);
-            let onset = (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
-                && !afflicted && !virtuous
-                && before < 100.0 && (100.0..200.0).contains(&after);
-            let existing_affliction = (state.input_context.stop_at_settlement || aligned_affliction) && afflicted
-                && !virtuous && after < 200.0;
-            let already_resolving = after < 200.0 && crate::resolve::has_pending(state, actor.key);
-            let max_stress = state.steam_qualification.is_some() && state.route_loot.is_some()
-                && (aligned_affliction && !virtuous || virtuous && !afflicted)
-                && before < 200.0 && after >= 200.0 && !crate::resolve::has_pending(state, actor.key);
-            let existing_virtue = state.steam_qualification.is_some() && virtuous && after < 200.0;
-            if !after.is_finite() || (after >= 100.0 && !onset && !existing_affliction && !already_resolving && !existing_virtue && !max_stress) {
-                return Err("无法预测: critical stress resolve/heart-attack transition".into());
-            }
-            if max_stress {
-                after = crate::resolve::settle_max_stress(state, game, &actor)?;
+            if steam {
+                crate::resolve::add_pressure(state, game, Some(skill), &actor, amount)?;
+                after = state.properties.float(&actor.document, &path)?;
             } else {
-                state.properties.set(&actor.document, &path, Value::Float32 {
-                    bits: after.to_bits(), value: f64::from(after),
-                })?;
+                after = before + amount;
+                let onset = (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
+                    && !afflicted && !virtuous
+                    && before < 100.0 && (100.0..200.0).contains(&after);
+                let existing_affliction = (state.input_context.stop_at_settlement || aligned_affliction)
+                    && afflicted && !virtuous && after < 200.0;
+                let already_resolving = after < 200.0 && crate::resolve::has_pending(state, actor.key);
+                let existing_virtue = state.steam_qualification.is_some() && virtuous && after < 200.0;
+                if !after.is_finite()
+                    || (after >= 100.0 && !onset && !existing_affliction && !already_resolving && !existing_virtue)
+                {
+                    return Err("无法预测: critical stress resolve/heart-attack transition".into());
+                }
+                state.properties.set(
+                    &actor.document, &path,
+                    Value::Float32 { bits: after.to_bits(), value: f64::from(after) },
+                )?;
                 if onset {
                     crate::resolve::begin_pending(state, game, skill, &actor)?;
                     after = state.properties.float(&actor.document, &path)?;

@@ -1,6 +1,5 @@
 //! Native source7 stress attacks with the original cached effect roll.
-//! Proved resolve generation uses its pending Timeline. Already-depressed
-//! Heroes do not reroll onset; heart attacks and other paths still refuse.
+//! Steam pressure thresholds use the common Hero stress callback.
 use crate::{
     battle_state::{Actor, BattleState, Side},
     combat_stats::Resolver,
@@ -196,7 +195,8 @@ pub(crate) fn apply_record(
     let path = format!("{}/m_Stress", target.path);
     let before = state.properties.float(&target.document, &path)?;
     let mut after = before;
-    if accepted {
+    let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    if accepted && !(steam && crate::lifecycle::hero_is_dead(state, target)?) {
         let amount = if let Some(skill) = skill {
             resolver.monster_stress_amount(state, performer, target, skill, raw)?
         } else {
@@ -205,69 +205,51 @@ pub(crate) fn apply_record(
         if !amount.is_finite() || amount < 0.0 {
             return Err("无法预测: stress attack amount outside native range".into());
         }
-        after = crate::resolve::limit_pending_resolve_pressure(state, target.key, before + amount);
-        let affliction = state.properties.value(
-            &target.document,
-            &format!("{}/affliction_type_id", target.path),
-        )?;
-        let afflicted = matches!(affliction, Value::String(id) if id == "depressed"
-            || crate::resolve::steam_affliction(state, game, id)
-            || state.input_context.stop_at_settlement && !id.is_empty())
-            && state
-                .properties
-                .value(&target.document, &format!("{}/virtue_type_id", target.path))?
-                == &Value::String(String::new());
-        let virtued = matches!(state.properties.value(&target.document,
-            &format!("{}/virtue_type_id", target.path))?, Value::String(id) if !id.is_empty());
-        let resolving = crate::resolve::has_pending(state, target.key);
-        // Same Steam maximum-stress boundary as the critical stress callback:
-        // an aligned affliction has a heart attack, a virtue ends at 200.
-        let max_stress = state.steam_qualification.is_some() && state.route_loot.is_some()
-            && after.is_finite() && before < 200.0 && after >= 200.0 && !resolving
-            && (afflicted || virtued && affliction == &Value::String(String::new()));
-        if max_stress {
+        if steam {
             crate::resolve::add_pressure(state, game, skill, target, amount)?;
             after = state.properties.float(&target.document, &path)?;
-            return Ok(Applied {
-                name: p.name.clone(), target: target.key, cached_roll: p.roll, threshold, accepted,
-                stress_before: Some(before), stress_after: Some(after), buff: None,
-            });
-        }
-        let onset = after >= 100.0 && !afflicted && !virtued && !resolving;
-        let steam_unresolved = onset && state.steam_qualification.is_some()
-            && state.route_loot.is_some() && before >= 100.0
-            && affliction == &Value::String(String::new());
-        if steam_unresolved && after.is_finite() {
-            // Resolve selection precedes the maximum-stress branch for a
-            // Hero who has no trait yet. Start that branch at its threshold.
-            after = 100.0;
-        }
-        if !after.is_finite() || after >= 200.0 || (before >= 100.0 && onset && !steam_unresolved) {
-            return Err("无法预测: stress attack resolve/heart-attack transition".into());
-        }
-        if onset {
-            crate::resolve::require_history(state, target)?;
-        }
-        //46ac35's50/75/90 bark gate uses the separate unlogged2a35cf0
-        // presentation generator. Both branches join46ad4f without changing
-        // Battle/Rules or combat fields:750460 queues text atRoot+3180,
-        //730360 builds that text, and42b100 only resolves localization.
-        // The shadow has no rendering queue; do not invent a Rules draw for
-        // this presentation-only branch. Source7 numerical effects remain.
-        state.properties.set(
-            &target.document,
-            &path,
-            Value::Float32 {
-                bits: after.to_bits(),
-                value: f64::from(after),
-            },
-        )?;
-        //48d865 returns immediately for an already-afflicted Hero. The
-        //second source7 hit in original36 raises100 to121, without another
-        //onset/severity draw. Heart attacks and other traits still refuse.
-        if onset {
-            crate::resolve::begin_pending_with(state, game, skill, target)?;
-            after = state.properties.float(&target.document, &path)?;
+        } else {
+            after = before + amount;
+            let affliction = state.properties.value(
+                &target.document, &format!("{}/affliction_type_id", target.path),
+            )?;
+            let virtue = state.properties.value(
+                &target.document, &format!("{}/virtue_type_id", target.path),
+            )?;
+            let afflicted = matches!(affliction, Value::String(id) if id == "depressed"
+                || crate::resolve::steam_affliction(state, game, id)
+                || state.input_context.stop_at_settlement && !id.is_empty())
+                && virtue == &Value::String(String::new());
+            let virtued = matches!(virtue, Value::String(id) if !id.is_empty());
+            let onset = after >= 100.0 && !afflicted && !virtued
+                && !crate::resolve::has_pending(state, target.key);
+            if !after.is_finite() || after >= 200.0 || before >= 100.0 && onset {
+                return Err("无法预测: stress attack resolve/heart-attack transition".into());
+            }
+            if onset {
+                crate::resolve::require_history(state, target)?;
+            }
+            //46ac35's50/75/90 bark gate uses the separate unlogged2a35cf0
+            // presentation generator. Both branches join46ad4f without changing
+            // Battle/Rules or combat fields:750460 queues text atRoot+3180,
+            //730360 builds that text, and42b100 only resolves localization.
+            // The shadow has no rendering queue; do not invent a Rules draw for
+            // this presentation-only branch. Source7 numerical effects remain.
+            state.properties.set(
+                &target.document,
+                &path,
+                Value::Float32 {
+                    bits: after.to_bits(),
+                    value: f64::from(after),
+                },
+            )?;
+            //48d865 returns immediately for an already-afflicted Hero. The
+            //second source7 hit in original36 raises100 to121, without another
+            //onset/severity draw. Heart attacks and other traits still refuse.
+            if onset {
+                crate::resolve::begin_pending_with(state, game, skill, target)?;
+                after = state.properties.float(&target.document, &path)?;
+            }
         }
     }
     Ok(Applied {
@@ -314,6 +296,57 @@ mod steam_threshold_tests {
         seeds.insert("Rules".into(), (u64::from(seed) * 48271 % 2_147_483_646 + 1) as u32);
         state.rng = TracedStreams::from_states(seeds).unwrap();
         state
+    }
+
+    #[test]
+    #[ignore = "requires a frozen ordinary Steam combat snapshot"]
+    fn steam_pressure_enters_resolve_before_the_heart_attack_cap() {
+        let folder = std::path::PathBuf::from(std::env::var_os("DD_STEAM_STRESS_WITNESS").unwrap());
+        let game = std::path::PathBuf::from(std::env::var_os("DD_STEAM_GAME").unwrap());
+        let bytes = |name| std::fs::read(folder.join(name)).unwrap();
+        let capture = crate::steam_battle::Importer::for_live_prediction(game).load(
+            1, 1, &folder.join("profile"), &bytes("decision.i2"),
+            &bytes("decision.h2"), &bytes("decision.json"),
+        ).unwrap();
+        let hero = capture.state.current_actor().unwrap().clone();
+        let mut root = capture.state;
+        root.route_loot = Some(false);
+        assert!(text(&root, &hero, "affliction_type_id").is_empty());
+        assert!(text(&root, &hero, "virtue_type_id").is_empty());
+        let heart = format!("{}/has_had_heart_attack", hero.path);
+
+        for (before, gain) in [(99.0, 102.0), (105.0, 10.0)] {
+            let mut state = root.clone();
+            set(&mut state, &hero, "m_Stress", float(before));
+            crate::resolve::add_contextless_pressure(&mut state, &capture.game, &hero, gain).unwrap();
+            assert_eq!(stress(&state, &hero), 100.0);
+            assert!(crate::resolve::has_pending(&state, hero.key));
+            assert_eq!(state.properties.value(&hero.document, &heart).unwrap(), &Value::Bool(false));
+        }
+
+        for (before, gain) in [(199.0, 1.0), (200.0, 10.0)] {
+            let mut state = root.clone();
+            set(&mut state, &hero, "affliction_type_id", Value::String("fearful".into()));
+            set(&mut state, &hero, "m_Stress", float(before));
+            let rng_before = state.rng.snapshot();
+            crate::resolve::add_contextless_pressure(&mut state, &capture.game, &hero, gain).unwrap();
+            if before < 200.0 {
+                assert_eq!(state.hp(hero.key).unwrap(), 0.0);
+                assert_eq!(state.properties.value(&hero.document, &heart).unwrap(), &Value::Bool(true));
+            } else {
+                assert_eq!(state.hp(hero.key).unwrap(), root.hp(hero.key).unwrap());
+                assert_eq!(state.properties.value(&hero.document, &heart).unwrap(), &Value::Bool(false));
+                assert_eq!(state.rng.snapshot(), rng_before);
+                assert_eq!(stress(&state, &hero), 200.0);
+            }
+        }
+
+        let mut state = root;
+        set(&mut state, &hero, "virtue_type_id", Value::String("stalwart".into()));
+        set(&mut state, &hero, "m_Stress", float(199.0));
+        crate::resolve::add_contextless_pressure(&mut state, &capture.game, &hero, 1.0).unwrap();
+        assert_eq!(stress(&state, &hero), 0.0);
+        assert!(text(&state, &hero, "virtue_type_id").is_empty());
     }
 
     /// Beast-form Abomination pressure at phase26 uses the shared Steam

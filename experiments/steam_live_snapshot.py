@@ -276,8 +276,7 @@ def capture_actor_state(memory, address):
     state["colour_variation"], = struct.unpack_from("<i", raw, 0xB68)
     state["combat_ready"] = native_bool(raw, 0x58)
     state["immobilized"] = native_bool(raw, 0x1094)
-    state["target_status_keys"] = [struct.unpack_from("<i", row, 0x1C)[0]
-                                   for _, row in read_word_map(memory, address + 0x10B0, signed=True)[3]]
+    state["target_status_keys"] = friendly_target_status_keys(memory, address)
     state["blocking_status_bits"] = list(struct.unpack_from("<12I", raw, 0x1008))
     state["blocking_status_reasons"] = list(struct.unpack_from("<12I", raw, 0x1038))
     blocked, _ = read_rows(memory, address + 0x1068, 12, 128)
@@ -621,6 +620,11 @@ def hero_input_ready(memory, root, current):
             and memory.unpack("<Q", root + 0x4968)[0] == current
             and memory.unpack("<II", root + 0x4B24) == (0, 0)
             and memory.unpack("<B", root + 0x4B7A)[0] == 0)
+
+
+def friendly_target_status_keys(memory, address):
+    _, _, _, rows = read_word_map(memory, address + 0x10B0, signed=True)
+    return [struct.unpack_from("<i", row, 0x1C)[0] for _, row in rows]
 
 
 def read_hero_turn(memory, root, phase):
