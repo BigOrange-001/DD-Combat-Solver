@@ -131,7 +131,7 @@ pub struct Hero {
     pub skills: Vec<Skill>,
     pub definition: dd_data::combat::Blueprint,
     #[serde(skip_serializing)]
-    pub native_riposte:Option<Box<dd_data::combat::Skill>>,
+    pub native_riposte: Option<dd_data::combat::HeroRiposte>,
 }
 pub fn heroes(
     doc: &Document,
@@ -268,7 +268,7 @@ fn heroes_inner(
         } else {
             game.hero_ranked(&class, weapon_rank as usize, armour_rank as usize, &selection)?
         };
-        let native_riposte=game.native_hero_riposte(&class,&definition.stats)?.map(Box::new);
+        let native_riposte = game.native_hero_riposte(&class, &definition.stats)?;
         output.push(Hero {
             snapshot_index: index,
             guid,

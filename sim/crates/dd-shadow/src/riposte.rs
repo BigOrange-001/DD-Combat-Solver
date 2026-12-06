@@ -8,7 +8,7 @@ use crate::{
     native_schema::Value,
     skill_buffs::stat_buff_node,
 };
-use dd_data::combat::{GameData, Skill};
+use dd_data::combat::{GameData, HeroRiposte, Skill};
 use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct Counterattack {
@@ -28,9 +28,16 @@ pub(crate) fn steam_monster_counter(state: &BattleState, actor: &Actor) -> bool 
         && class_skill(actor).is_some()
 }
 
-pub(crate) fn class_skill(actor:&Actor)->Option<&Skill>{
-    actor.hero.as_ref().and_then(|h|h.native_riposte.as_deref())
-        .or(actor.definition.mechanics.riposte.as_deref())
+pub(crate) fn class_skill(actor: &Actor) -> Option<&Skill> {
+    match actor.hero.as_ref().and_then(|hero| hero.native_riposte.as_ref()) {
+        Some(HeroRiposte::Combat(skill)) => Some(skill),
+        _ => actor.definition.mechanics.riposte.as_deref(),
+    }
+}
+
+pub(crate) fn has_class_entry(actor: &Actor) -> bool {
+    actor.hero.as_ref().is_some_and(|hero| hero.native_riposte.is_some())
+        || actor.definition.mechanics.riposte.is_some()
 }
 
 /// The incoming Hero hit can break Siren control before 59ecb0 reaches the
@@ -87,8 +94,13 @@ pub(crate) fn build_for_attack(
             .find(|a| a.key == result.target)
             .ok_or("missing original counterattacker")?
             .clone();
-        let Some(skill) = class_skill(&actor) else {
-            continue;
+        let skill = class_skill(&actor);
+        let skill_id = match skill {
+            Some(skill) => &skill.id,
+            None => match actor.hero.as_ref().and_then(|hero| hero.native_riposte.as_ref()) {
+                Some(HeroRiposte::ArtOnly(id)) => id,
+                _ => continue,
+            },
         };
         let monster = actor.hero.is_none();
         let steam_monster = steam_monster_counter(state, &actor);
@@ -98,7 +110,7 @@ pub(crate) fn build_for_attack(
         {
             return Err("无法预测: counterattack outside ordinary Hero vs Monster".into());
         }
-        if !skill.tactical.valid_modes.is_empty() {
+        if let Some(skill) = skill && !skill.tactical.valid_modes.is_empty() {
             let mode = state.properties.value(&actor.document,
                 &format!("{}/current_mode_id", actor.actor_path))?;
             if !skill.tactical.valid_modes.iter().any(|id| {
@@ -148,10 +160,14 @@ pub(crate) fn build_for_attack(
             .riposte_gate
             .get(name)
             .ok_or("missing Riposte bounds")?;
-        let add =
-            resolver.effect_modifier(state, &actor, &enemy, skill, "combat_stat_add", name)?;
-        let multiply =
-            resolver.effect_modifier(state, &actor, &enemy, skill, "combat_stat_multiply", name)?;
+        let modifier = |stat| match skill {
+            Some(skill) => resolver.effect_modifier(state, &actor, &enemy, skill, stat, name),
+            // With no combat definition there is no Riposte skill context to
+            // supply. The native stat cache supplies the gate's base of zero.
+            None => resolver.contextless_stat(state, &actor, stat, name),
+        };
+        let add = modifier("combat_stat_add")?;
+        let multiply = modifier("combat_stat_multiply")?;
         let chance =
             (add + multiply * add).clamp(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
         // A class with a Riposte skill still tests the gate when its amount
@@ -163,6 +179,9 @@ pub(crate) fn build_for_attack(
             .map_err(|e| e.to_string())?;
         let accepted = chance >= roll;
         let target = if accepted {
+            let skill = skill.ok_or_else(|| format!(
+                "无法预测: accepted Riposte {skill_id} has only a class art definition"
+            ))?;
             // The Monster's temporary reaction skill is absent from the next
             // Steam Hero decision. Hero reactions retain their selected skill.
             if !steam_monster {
@@ -182,7 +201,7 @@ pub(crate) fn build_for_attack(
         };
         out.push(Counterattack {
             performer: actor.key,
-            skill: skill.id.clone(),
+            skill: skill_id.clone(),
             incoming_hit: result.result.hit,
             chance,
             roll,

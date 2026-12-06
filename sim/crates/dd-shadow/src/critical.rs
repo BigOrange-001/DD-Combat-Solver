@@ -133,7 +133,7 @@ pub(crate) fn monster_stress_from(
                 rules.companion_stress_relief
             } as f32;
             let amount = resolver.skill_stress_from(state, performer, &actor, skill, raw, "monster_crit")?;
-            after = crate::resolve::limit_pending_affliction_pressure(state, actor.key, before + amount);
+            after = crate::resolve::limit_pending_resolve_pressure(state, actor.key, before + amount);
             let onset = (state.input_context.stop_at_settlement || state.steam_qualification.is_some())
                 && !afflicted && !virtuous
                 && before < 100.0 && (100.0..200.0).contains(&after);
@@ -155,6 +155,7 @@ pub(crate) fn monster_stress_from(
                 })?;
                 if onset {
                     crate::resolve::begin_pending(state, game, skill, &actor)?;
+                    after = state.properties.float(&actor.document, &path)?;
                 }
             }
         }

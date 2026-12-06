@@ -528,6 +528,12 @@ pub struct Skill {
     pub per_battle_limit: Option<u32>,
     pub move_back: usize,
 }
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeroRiposte {
+    Combat(Box<Skill>),
+    ArtOnly(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TacticalSkill {
     /// Assumptions made while decoding this skill for the live route planner.
@@ -941,12 +947,27 @@ impl GameData {
     }
     /// Native class entry0 exists independently of equipped riposte-granting
     /// skills. Prepare it at import time for the original zero-chance gate.
-    pub fn native_hero_riposte(&self, id:&str, stats:&Stats)->Result<Option<Skill>> {
+    pub fn native_hero_riposte(&self, id: &str, stats: &Stats) -> Result<Option<HeroRiposte>> {
         crate::execution004::outside("native class Riposte preparation")?;
-        let doc=self.hero_document(id)?;
-        let Some(row)=doc.records_keyed("riposte_skill").next() else{return Ok(None)};
-        if integer(row,"level")?!=0{return Err("无法预测: native first Riposte class rank".into())}
-        self.skill(row,Some(stats)).map(Some)
+        let doc = self.hero_document(id)?;
+        if let Some(row) = doc.records_keyed("riposte_skill").next() {
+            if integer(row, "level")? != 0 {
+                return Err("无法预测: native first Riposte class rank".into());
+            }
+            return self.skill(row, Some(stats)).map(|skill| Some(HeroRiposte::Combat(Box::new(skill))));
+        }
+        if !self.overlay.steam_28385 {
+            return Ok(None);
+        }
+        let path = format!("heroes/{id}/{id}.art.darkest");
+        if self.overlay.sources(&path).is_empty() {
+            return Ok(None);
+        }
+        let art = self.overlay.cached(&format!("combat:hero_art:{id}"), std::slice::from_ref(&path),
+            || crate::library::read_document(&self.overlay, &path))?;
+        art.records_keyed("riposte_skill").next()
+            .map(|row| text(row, "id").map(|id| HeroRiposte::ArtOnly(id.to_owned())))
+            .transpose()
     }
     pub fn hero_skill_ids(&self, id: &str) -> Result<Vec<String>> {
         let mut ids = vec![];
@@ -2548,6 +2569,31 @@ mod stealth_value_tests {
         owned.effects.records.clear();
         assert_eq!(owned.effect_source("same").unwrap_err(), "missing effect same");
     }
+    #[test]
+    fn class_riposte_is_registered_from_art_even_without_combat_fields() {
+        let mut game = GameData::load(&crate::game_dir()).unwrap();
+        let jester = game.hero("jester", 0, 0, &["slice_off"]).unwrap();
+        let crusader = game.hero("crusader", 0, 0, &["smite"]).unwrap();
+        let highwayman = game.hero("highwayman", 0, 0, &["wicked_slice"]).unwrap();
+
+        let skin = crate::overlay::tests::Mini::new();
+        let jester_art = "heroes/jester/jester.art.darkest";
+        let crusader_art = "heroes/crusader/crusader.art.darkest";
+        skin.put(jester_art, "riposte_skill: .id parry_visual .anim counter");
+        skin.put(crusader_art, "combat_skill: .id smite .anim smite_visual");
+        game.overlay.mount_mods(&[crate::overlay::ModLayer {
+            root: skin.0.clone(),
+            files: vec![jester_art.into(), crusader_art.into()],
+        }]).unwrap();
+        game.overlay.steam_28385 = true;
+
+        assert_eq!(game.native_hero_riposte("jester", &jester.stats).unwrap(),
+                   Some(HeroRiposte::ArtOnly("parry_visual".into())));
+        assert_eq!(game.native_hero_riposte("crusader", &crusader.stats).unwrap(), None);
+        assert!(matches!(game.native_hero_riposte("highwayman", &highwayman.stats).unwrap(),
+                         Some(HeroRiposte::Combat(_))));
+    }
+
     #[test]
     fn native_monster_stall_default_differs_from_hostile_hero_and_authored_flags_win() {
         let g = GameData::load(&crate::game_dir()).unwrap();
