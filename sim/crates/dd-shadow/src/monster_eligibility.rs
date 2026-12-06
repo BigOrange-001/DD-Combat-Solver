@@ -96,6 +96,29 @@ pub(crate) fn battle_valid(state:&BattleState,game:&GameData,actor:&Actor,skill:
 
 fn hp_allowed(ratio:f32,low:f32,high:f32)->bool{ratio>=low&&high>=ratio}
 
+/// An ordinary empty-mask movement skill can select its performer and then
+/// use the friendly skill timeline. Other empty-mask skills have their own
+/// dispatch rules (summons, death phases, and controlled Hero commands).
+pub(crate) fn steam_targetless_movement(state: &BattleState, actor: &Actor, skill: &Skill) -> bool {
+    state.steam_qualification.is_some()
+        && actor.hero.is_none()
+        && skill.target.friendly
+        && skill.target.ranks.is_empty()
+        && !skill.target.multi
+        && !skill.target.random
+        && skill.tactical.self_target_valid
+        && !skill.tactical.requires_burning
+        && !skill.tactical.boss.user_selected
+        && !skill.tactical.boss.teleport
+        && skill.tactical.extra_targets_count == 0
+        && !skill.tactical.crit_valid
+        && skill.damage.is_none_or(|range| range == [0, 0])
+        && skill.heal.is_none_or(|range| range == [0, 0])
+        && skill.effects.is_empty()
+        && skill.tactical.mode_effects.is_empty()
+        && (skill.move_back != 0 || skill.move_forward != 0)
+}
+
 /// GetIsSkillTargetValid/GetIsTargetable, normal SP friendly Monster scope.
 /// The old guard component retains its separate guard-stat qualification.
 pub(crate) fn friendly_targets(state:&BattleState,game:&GameData,actor:&Actor,skill:&Skill)->Result<Vec<ActorKey>,String>{

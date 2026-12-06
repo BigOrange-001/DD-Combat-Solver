@@ -124,6 +124,32 @@ pub fn read_document(overlay: &Overlay, relative: &str) -> Result<Document> {
     let bytes = overlay.read(relative)?;
     parse_document(&bytes, relative)
 }
+
+/// Select inventory definitions by the enabled mod order even when a mod
+/// declares a stock item, system, or stack bonus in a different file.
+pub fn inventory_records(overlay: &Overlay, suffix: &str, key: &str) -> Result<Vec<Record>> {
+    let fields: &[&str] = match key {
+        "inventory_item" => &["type", "id"],
+        "inventory_system_config" => &["type"],
+        "extra_stack_limit" => &["id"],
+        _ => return Err(format!("unsupported combat inventory record {key}")),
+    };
+    let mut priorities = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (path, layer, priority) in overlay.combat_inventory_sources(suffix) {
+        let bytes = overlay.read_source004(path, layer).map_err(|e| format!("{path}: {e}"))?;
+        for record in parse_document(&bytes, path)?.records.into_iter().filter(|r| r.key == key) {
+            let identity = fields.iter()
+                .map(|field| text(&record, field).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|error| format!("{path}: {error}"))?;
+            if *priorities.entry(identity).or_insert(priority) == priority {
+                rows.push(record);
+            }
+        }
+    }
+    Ok(rows)
+}
 fn parse_document(bytes: &[u8], relative: &str) -> Result<Document> {
     if bytes.contains(&0) {
         return Err(format!("{relative}: binary .darkest content"));
