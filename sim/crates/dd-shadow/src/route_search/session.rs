@@ -900,7 +900,8 @@ impl Session {
             && (state.steam_qualification.is_some() || check["last"].is_null());
         let (mut finished, mut partial): (Vec<_>, Vec<_>) =
             continued.into_iter().partition(|r| r.ended);
-        let search_more = finished.is_empty() && !reuse_available;
+        let reverse = settings.reverse_courtyard;
+        let search_more = finished.is_empty() && (!reuse_available || reverse);
         let mut attempts = 0;
         let mut merged = 0;
         let mut farm_checkpoints = 0;
@@ -1010,7 +1011,60 @@ impl Session {
         let mut repair_windows = Vec::new();
         let mut incumbent = None;
         let mut reward_complete=false;
-        if search_more {
+        if reverse && search_more {
+            partial.clear();
+            let root = make_root();
+            let entries = dd_data::library::json_library_arc(
+                &capture.game.overlay, "trinkets/", ".entries.trinkets.json", "entries",
+            )?;
+            let targets: BTreeSet<_> = entries.0.iter().filter(|(_, row)| row["rarity"] == "crimson_court")
+                .map(|(id, _)| id.clone()).collect();
+            let is_target = |r: &Route| r.ended && r.stop.is_none() && r.loot.as_ref().zip(r.loot_inventory.as_ref())
+                .is_some_and(|(loot, inventory)| newly_earned_loot(loot, &inventory.transferred).keys()
+                    .any(|(kind, id)| kind == "trinket" && targets.contains(id)));
+            let scan_end = start.elapsed() + budget / 10;
+            if loot_tail && !targets.is_empty() {
+                let (offsets, hits) = crate::loot::courtyard_positions(root.state(), &capture.game, &targets,
+                    || cancelled() || start.elapsed() >= scan_end || search.timed_out())?;
+                let distance = |r: &Route| r.state().rng.state("Rules").ok()
+                    .and_then(|seed| offsets.get(&seed))
+                    .and_then(|offset| hits.get(hits.partition_point(|hit| hit < offset)).map(|hit| hit-offset))
+                    .unwrap_or(usize::MAX);
+                let mut frontier = vec![root];
+                while !frontier.is_empty() && !search.timed_out() {
+                    ensure_current()?;
+                    let batch = frontier.drain(..frontier.len().min(12)).collect();
+                    for (_, expansion) in search.layer(batch, workers, &cancelled)? {
+                        let expansion::Expansion::Children { children, count, .. } = expansion else { continue };
+                        attempts += count;
+                        for child in children {
+                            if child.stop.is_some() || !settings.allows_round(initial.round, child.summary.round) { continue; }
+                            if !child.ended {
+                                frontier.push(child);
+                            } else if is_target(&child) && finished.first().is_none_or(|old|
+                                (child.harm(), child.summary.battle_loss()) < (old.harm(), old.summary.battle_loss())) {
+                                hydrate(&child)?;
+                                let mut plan = base_plan();
+                                plan["status"] = json!("ready");
+                                plan["solve"] = json!({"seconds":start.elapsed().as_secs_f64(),"timelines":attempts,"shown":1,"distinct_routes":1});
+                                plan["routes"] = json!([display(&child, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new())]);
+                                self.remember(capture, identity.clone(), settings.clone(), vec![child.clone()]);
+                                progress(SearchProgress::FarmFirstRoute(plan))?;
+                                finished = vec![child];
+                            }
+                        }
+                    }
+                    frontier = super::equivalence::merge(frontier);
+                    frontier.sort_by_cached_key(|r| (r.harm(), if finished.is_empty() {0} else {r.summary.battle_loss()},
+                        r.summary.enemies, distance(r), r.summary.enemy_hp, r.legs.len()));
+                    frontier.truncate(96);
+                }
+            }
+            if finished.is_empty() {
+                refusals.insert(if loot_tail && !targets.is_empty() {"本次倒推未找到能赢且掉落庭院套装饰品的路线"}
+                    else {"当前战斗没有可倒推的庭院套装掉落来源"}.to_owned());
+            }
+        } else if search_more {
             let seed = if stable_boss_search {
                 // The probe sequence changes on a manual recalculation. Seed
                 // pruning from the combat state so an identical position
@@ -1093,7 +1147,7 @@ impl Session {
         let mut courtyard_tail_attempts = 0;
         let mut loot_search_time = None;
         let mut loot_choices = finished.iter().any(|route| route.loot_choice);
-        if loot_tail && search_more {
+        if loot_tail && search_more && !reverse {
             // Prefer a known safe victory. A safe prefix of another confirmed win
             // can still yield a safe final blow even if the original ending failed.
             let anchor = finished.iter().filter(|r| r.loot.is_some())

@@ -342,6 +342,7 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
       </div>
       <div class="pane" id="pane-settings" hidden>
         <div class="set">
+          <label>计算模式 <select id="search-mode"><option value="forward">正推</option><option value="reverse">倒推 · 庭院套装饰品</option></select></label>
           <label><input type="checkbox" id="loot" checked> 战利品预览</label>
           <label id="default-reinforcements-setting" hidden><input type="checkbox" id="default-reinforcements" checked> 默认刷增援</label>
           <label id="loot-seconds-setting" hidden>收尾战利品搜索时间
@@ -852,6 +853,7 @@ function chip(){
   if(p.battle_progress==='checking')return ['busy','核对当前局面'];
   if(p.battle_progress==='loot_results')return ['busy','正在整理战利品路线'];
   if(p.battle_progress==='loot_search')return ['busy',`正在细搜战利品掉落 <i id="tick-c">${elapsed()}</i>`];
+  if(p.battle_progress==='refining'&&p.settings?.reverse_courtyard)return ['busy','已找到庭院饰品 · 正在降低战损'];
   if(p.battle_progress==='refining')return ['busy',`已找到路线 · 继续搜索 <i id="tick-c">${elapsed()}</i>`];
   if(p.battle_progress==='planning')return ['busy',`更新路线 <i id="tick-c">${elapsed()}</i>`];
   if(p.auto?.running)return ['busy','自动执行中'];
@@ -1282,9 +1284,13 @@ for(const {input,output,reset} of roundControls){
   input.onchange=()=>{roundLimit=+input.value;sel=0;draw();saveSettings();};
   reset.onclick=()=>{roundLimit=null;sel=0;draw();saveSettings();};
 }
+$('search-mode').onchange=saveSettings;
 async function saveSettings(){
+  const reverse=$('search-mode').value==='reverse';
+  if(reverse)$('loot').checked=true;
+  $('loot').disabled=reverse;
   $('loot-seconds-setting').hidden=!$('loot').checked;
-  desired={loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
+  desired={reverse_courtyard:reverse,loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
     search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
     farm_segmented_search:$('farm-segmented-search').checked,
     combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
@@ -1430,6 +1436,8 @@ async function refresh(){
         roundLimit=next.settings.round_limit??null;
         $('loot').checked=next.settings.loot_preview;
         syncBloodPriority(next.settings.prefer_blood??false);
+        $('search-mode').value=next.settings.reverse_courtyard?'reverse':'forward';
+        $('loot').disabled=!!next.settings.reverse_courtyard;
         $('farm-segmented-search').checked=next.settings.farm_segmented_search??true;
         $('default-reinforcements').checked=next.settings.default_reinforcements??true;
         $('loot-seconds-setting').hidden=!$('loot').checked;
