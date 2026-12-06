@@ -1300,32 +1300,35 @@ fn random_move(
             None => return Err("无法预测: RandomCommand movement target eligibility".into()),
         }
     }
-    if targets.is_empty() {
-        return Err("无法预测: RandomCommand has no move destination".into());
-    }
-    let Value::Uint32(mode) = state.properties.value(
-        &actor.document, &format!("{}/current_mode_id", actor.actor_path),
-    )? else { return Err("random move Hero mode type".into()); };
-    let document = game.hero_document(&actor.class)?;
-    let move_skill = document.records_keyed("combat_move_skill").next().ok_or("native move definition absent")?;
-    let move_launch = dd_data::combat::text(move_skill, "launch")?.bytes()
-        .fold(0u32, |mask, rank| mask | 1 << (rank - b'1'));
-    let weights = state.steam_qualification.as_ref().ok_or("native random move data absent")?
-        .random_move_weights(actor, *mode, matrix, &ranks, move_launch)?;
-    // The move fallback consumes only the destination draw. Native counts
-    // usable skills at each destination, even if none has a live target.
-    let roll = state.rng.draw("Rules", "RandomCommand movement destination", Call::Uniform)?.parse::<f32>()?;
-    let index = weighted_index(roll, &weights);
+    let (destination, target, target_weights) = if targets.is_empty() {
+        // With neither a combat skill nor a legal move, the native selector
+        // returns no skill and passes the turn with the configured stress.
+        (actor.formation_mask.trailing_zeros(), actor.key, Vec::new())
+    } else {
+        let Value::Uint32(mode) = state.properties.value(
+            &actor.document, &format!("{}/current_mode_id", actor.actor_path),
+        )? else { return Err("random move Hero mode type".into()); };
+        let document = game.hero_document(&actor.class)?;
+        let move_skill = document.records_keyed("combat_move_skill").next().ok_or("native move definition absent")?;
+        let move_launch = dd_data::combat::text(move_skill, "launch")?.bytes()
+            .fold(0u32, |mask, rank| mask | 1 << (rank - b'1'));
+        let weights = state.steam_qualification.as_ref().ok_or("native random move data absent")?
+            .random_move_weights(actor, *mode, matrix, &ranks, move_launch)?;
+        // Native counts usable skills at each destination, even without a live target.
+        let roll = state.rng.draw("Rules", "RandomCommand movement destination", Call::Uniform)?.parse::<f32>()?;
+        let index = weighted_index(roll, &weights);
+        (ranks[index].trailing_zeros(), targets[index], targets.into_iter().zip(weights).collect())
+    };
     let order = (state.context.round, state.context.cursor);
-    let changes = crate::live_decision011::settle_move_or_pass(state, game, ranks[index].trailing_zeros())?.1;
+    let (gesture, changes) = crate::live_decision011::settle_move_or_pass(state, game, destination)?;
     durations.extend(changes.iter().cloned());
     automatic.push(crate::monster_combat::Turn {
         route_order: order, fallen: Vec::new(), death_stop: None,
         results: crate::monster_combat::Results {
             choice: crate::monster_ai::Choice {
-                actor: actor.key, skill: "move".into(), target: targets[index],
+                actor: actor.key, skill: gesture.into(), target,
                 additional_targets: Vec::new(), skill_weights: Vec::new(), skill_desires_skipped: true,
-                target_weights: targets.into_iter().zip(weights).collect(), complete_decision: true,
+                target_weights, complete_decision: true,
             },
             targets: Vec::new(), complete_decision: true, does_damage: false,
         },
