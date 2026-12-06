@@ -12,11 +12,32 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+// A candidate is scored many times but only published once. Keep values in
+// their native representation until the plan formatter serializes the party.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub(super) struct HeroView {
+    guid: u32,
+    slot: Option<u32>,
+    hero: String,
+    name: String,
+    hp: Json,
+    pub hp_max: Option<f64>,
+    stress: f64,
+    alive: bool,
+    deaths_door: bool,
+    affliction: Option<String>,
+    afflicted: bool,
+    virtue: Option<String>,
+    statuses: Vec<Status>,
+    captured: bool,
+    controlled: bool,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Hero {
     pub key: ActorKey,
-    pub view: Json,
-    deficit: i32,
+    pub view: HeroView,
+    pub(super) deficit: i32,
     pub stress: i32,
     pub hp_tenths: i32,
     pub remaining_dot_tenths: i64,
@@ -37,6 +58,26 @@ pub(super) struct Summary {
     pub round: u32,
 }
 impl Summary {
+    pub(super) fn preserves_heroes(&self, old: &Self) -> bool {
+        self.heroes.len() == old.heroes.len() && old.heroes.iter().all(|before| self.heroes.iter()
+            .find(|after| after.key == before.key).is_some_and(|after|
+                after.hp_tenths >= before.hp_tenths && after.stress <= before.stress
+                && after.remaining_dot_tenths <= before.remaining_dot_tenths
+                && after.lasting.is_subset(&before.lasting)
+                && (!after.dead || before.dead) && (!after.door || before.door)
+                && (!after.affliction || before.affliction)
+                && (!after.view.controlled || before.view.controlled)
+                && (!after.view.captured || before.view.captured)))
+    }
+
+    // Summary uses tenths for both HP and stress. A prisoner or a critically
+    // injured hero takes precedence over a seemingly healthy party total.
+    pub fn exposed(&self) -> bool {
+        self.heroes.iter().any(|h| h.dead || h.door || h.affliction || h.view.captured
+            || h.view.controlled || h.stress >= 850 || h.view.hp_max.is_none_or(|max|
+                f64::from(h.hp_tenths) <= max * 10.0 / 3.0))
+    }
+
     pub fn stress(&self) -> i32 {
         self.heroes.iter().map(|h| h.stress).sum()
     }
@@ -91,11 +132,19 @@ fn buffs(state: &BattleState, a: &Actor) -> Result<Vec<String>, String> {
         .properties
         .children(&a.document, &format!("{}/buff_group", a.actor_path))
 }
+#[derive(Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum Status {
+    Stack { id: &'static str, rounds: Option<i32>, amount: f64 },
+    Timer { id: &'static str, rounds: f64 },
+    Flag { id: &'static str },
+}
+
 pub(super) fn statuses(
     state: &BattleState,
     a: &Actor,
     resolver: &Resolver<'_>,
-) -> Result<Vec<Json>, String> {
+) -> Result<Vec<Status>, String> {
     let mut result = Vec::new();
     for row in buffs(state, a)? {
         let path = format!("{}/buff_group/{row}", a.actor_path);
@@ -113,31 +162,28 @@ pub(super) fn statuses(
         let amount = state
             .properties
             .float(&a.document, &format!("{path}/amount"))?;
-        result.push(json!({"id":id,"rounds":rounds,"amount":number(amount)}));
+        result.push(Status::Stack { id, rounds, amount: number(amount) });
     }
     if let Ok(timer) = state
         .properties
         .float(&a.document, &format!("{}/stunned", a.actor_path))
         && timer > 0.0
     {
-        result.push(json!({"id":"stun","rounds":number(timer)}));
+        result.push(Status::Timer { id: "stun", rounds: number(timer) });
     }
     for (name, id) in [("tagged", "mark"), ("stealthed", "stealth")] {
         if resolver.status(state, a, name)? {
-            result.push(json!({"id":id}));
+            result.push(Status::Flag { id });
         }
     }
     Ok(result)
 }
-fn remaining_dot_tenths(statuses: &[Json]) -> i64 {
-    let remaining = statuses.iter().filter_map(|status| {
-        if !matches!(status["id"].as_str(), Some("bleed" | "blight")) {
-            return None;
-        }
-        let amount = status["amount"].as_f64()?;
-        let rounds = status["rounds"].as_i64()?;
-        (amount > 0.0 && rounds > 0).then_some(amount * rounds as f64)
-    }).sum::<f64>();
+fn remaining_dot_tenths(statuses: &[Status]) -> i64 {
+    let remaining: f64 = statuses.iter().filter_map(|status| match status {
+        Status::Stack { id: "bleed" | "blight", rounds: Some(rounds), amount }
+            if *rounds > 0 && *amount > 0.0 => Some(amount * f64::from(*rounds)),
+        _ => None,
+    }).sum();
     (remaining * 10.0).round() as i64
 }
 
@@ -210,10 +256,13 @@ pub(super) fn summary(
         };
         let captured = state.detached_actors.iter().any(|prisoner| prisoner.key == a.key);
         let controlled = a.key.side == Side::Monsters;
-        let view = json!({"guid":a.key.guid,"slot":(!captured && !controlled).then(|| slot(a)),"hero":a.class,"name":hero.name,
-            "hp":number(hp.max(0.0)),"hp_max":maximum.map(number),"stress":number(stress),
-            "alive":!dead,"deaths_door":door,"affliction":affliction.or(virtue),
-            "afflicted":affliction.is_some(),"virtue":virtue,"statuses":conditions,"captured":captured,"controlled":controlled});
+        let view = HeroView {
+            guid: a.key.guid, slot: (!captured && !controlled).then(|| slot(a)),
+            hero: a.class.clone(), name: hero.name.clone(), hp: json!(number(hp.max(0.0))),
+            hp_max: maximum.map(number), stress: number(stress), alive: !dead, deaths_door: door,
+            affliction: affliction.or(virtue).map(str::to_owned), afflicted: affliction.is_some(),
+            virtue: virtue.map(str::to_owned), statuses: conditions, captured, controlled,
+        };
         heroes.push(Hero {
             key: ActorKey { side: Side::Heroes, guid: a.key.guid },
             view,
@@ -231,11 +280,11 @@ pub(super) fn summary(
         for hero in &prior.heroes {
             if heroes.iter().all(|h| h.key != hero.key) {
                 let mut dead = hero.clone();
-                dead.view["hp"] = json!(0);
-                dead.view["alive"] = json!(false);
-                dead.view["deaths_door"] = json!(false);
-                dead.view["captured"] = json!(false);
-                dead.view["controlled"] = json!(false);
+                dead.view.hp = json!(0);
+                dead.view.alive = false;
+                dead.view.deaths_door = false;
+                dead.view.captured = false;
+                dead.view.controlled = false;
                 dead.dead = true;
                 dead.hp_tenths = 0;
                 dead.remaining_dot_tenths = 0;
@@ -244,7 +293,7 @@ pub(super) fn summary(
             }
         }
     }
-    heroes.sort_by_key(|h| (h.dead, h.view["slot"].as_u64()));
+    heroes.sort_by_key(|h| (h.dead, h.view.slot));
     Ok(Summary {
         heroes,
         enemies,
@@ -296,7 +345,7 @@ pub(super) fn automatic_steps(
                 step["player_target_guid"] = json!(c.target.guid);
                 step["player_target_cursor"] = json!(m.route_order.1);
                 step["player_target_name"] = summary.heroes.iter().find(|hero| hero.key == c.target)
-                    .map_or(Json::Null, |hero| hero.view["name"].clone());
+                    .map_or(Json::Null, |hero| json!(hero.view.name));
             }
             automatic.push((m.route_order.0, m.route_order.1, 1, step));
         }
@@ -781,13 +830,13 @@ pub(super) fn display(
     let mut steps = Vec::new();
     let mut decision_steps = Vec::new();
     let mut checkpoint = execution_root.cloned();
-    for leg in &route.legs {
+    for leg in route.legs.ordered() {
         let mut decision = json!({
             "round": leg.round, "cursor": leg.cursor, "actor_guid": leg.actor.guid,
             "step": steps.len(),
         });
         if let Some(current) = checkpoint.take() {
-            let after = execution_checkpoint(&leg.after);
+            let after = execution_checkpoint(&leg.playback().after);
             decision["checkpoint"] = json!(current.playback);
             decision["exact_checkpoint"] = json!(current.exact);
             decision["checkpoint_details"] = current.details;
@@ -799,7 +848,7 @@ pub(super) fn display(
             checkpoint = Some(after);
         }
         decision_steps.push(decision);
-        for step in &leg.steps {
+        for step in &leg.playback().steps {
             let mut step = step.clone();
             step["n"] = json!(steps.len());
             if step["n"] == 0 && matches!(leg.choice, super::Choice::Skill(_, _, true, _)) {
@@ -818,10 +867,10 @@ pub(super) fn display(
         }
     }
     let used = used.into_iter().map(|(item, count)| json!({"item":item,"count":count})).collect::<Vec<_>>();
-    let boss_boundary_only = route.state.context.phase != 0 && crate::farm_wave::boss_search_defeated(&route.state);
+    let boss_boundary_only = route.state().context.phase != 0 && crate::farm_wave::boss_search_defeated(route.state());
     let loot_reason = (settings.loot_preview && route.loot.is_none() && !boss_boundary_only).then(|| {
         route
-            .state
+            .state()
             .route_loot_error
             .as_deref()
             .unwrap_or("尚未取得可预测的战利品结算")
@@ -831,7 +880,7 @@ pub(super) fn display(
             .iter()
             .map(|(key @ (kind, id), amount)| json!({
                 "kind":kind,"item":id,"amount":amount,
-                "recovered_amount":route.state.input_context.transferred_loot.get(key).copied().unwrap_or(0),
+                "recovered_amount":route.state().input_context.transferred_loot.get(key).copied().unwrap_or(0),
             }))
             .collect::<Vec<_>>()
     });
@@ -841,7 +890,7 @@ pub(super) fn display(
         hero.lasting.iter().filter(move |id| {
             !matches!(id.as_str(), "visited_deaths_door" | "has_had_heart_attack")
                 && !before.is_some_and(|old| old.lasting.contains(*id))
-        }).map(move |id| json!({"hero":hero.view["name"],"id":id}))
+        }).map(move |id| json!({"hero":hero.view.name,"id":id}))
     }).collect::<Vec<_>>();
     let mut listed = std::collections::BTreeSet::new();
     for step in &steps {
@@ -853,13 +902,13 @@ pub(super) fn display(
             if listed.insert(guid) {
                 let hero = route.summary.heroes.iter().find(|hero| u64::from(hero.key.guid) == guid);
                 casualties.push(json!({"guid":guid,"round":step["round"],"step":step["n"],
-                    "name":hero.and_then(|hero| hero.view["name"].as_str()),"hero":target["unit"]}));
+                    "name":hero.map(|hero| hero.view.name.as_str()),"hero":target["unit"]}));
             }
         }
     }
     json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
         "continued_from":route.continued_from,
-        "assumptions":route.state.input_context.prediction_assumptions,
+        "assumptions":route.state().input_context.prediction_assumptions,
         "coverage":if route.ended{"complete"}else{"partial"},"loot":loot,"loot_reason":loot_reason,
         "casualties":casualties,"new_diseases":diseases,
         "stop":route.stop.as_ref().map(|r|json!({"after_step":steps.len().saturating_sub(1),"reason":r})),

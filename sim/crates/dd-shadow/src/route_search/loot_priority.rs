@@ -38,6 +38,22 @@ fn premium(id: &str, rarity: &str) -> bool {
         || matches!(id, "madman_1" | "madman_2" | "madman_3" | "tempting_goblet")
 }
 
+pub(super) struct Inventory {
+    pub transferred: Loot,
+    party: std::sync::Arc<crate::native_party::Party>,
+    antiquarians: usize,
+}
+
+impl Inventory {
+    pub fn capture(state: &BattleState) -> Self {
+        Self {
+            transferred: state.input_context.transferred_loot.clone(),
+            party: state.party.clone(),
+            antiquarians: state.actors.iter().filter(|actor| actor.class == "antiquarian").count(),
+        }
+    }
+}
+
 impl Rules {
     pub fn load(game: &GameData, state: &BattleState) -> Result<Self, String> {
         let mut values = BTreeMap::new();
@@ -94,13 +110,13 @@ impl Rules {
         Ok(Self { values, premiums, gold_bonus })
     }
 
-    pub fn evaluate(&self, state: &BattleState, loot: &Loot, settings: &super::Settings) -> Score {
-        let loot = super::view::newly_earned_loot(loot, &state.input_context.transferred_loot);
-        let empty = state.party.slots.iter().filter(|slot| slot.item.is_none()).count();
-        let stacks = state.party.slots.iter().filter_map(|slot| slot.item.as_ref())
+    pub fn evaluate(&self, inventory: &Inventory, loot: &Loot, settings: &super::Settings) -> Score {
+        let loot = super::view::newly_earned_loot(loot, &inventory.transferred);
+        let empty = inventory.party.slots.iter().filter(|slot| slot.item.is_none()).count();
+        let stacks = inventory.party.slots.iter().filter_map(|slot| slot.item.as_ref())
             .map(|item| ((item.item_type.clone(), item.id.clone()), i64::from(item.amount)))
             .collect::<Vec<_>>();
-        let antiquarians = state.actors.iter().filter(|actor| actor.class == "antiquarian").count();
+        let antiquarians = inventory.antiquarians;
         self.score(&loot, stacks, empty, antiquarians, &settings.heirloom_priority, settings.prefer_blood)
     }
 

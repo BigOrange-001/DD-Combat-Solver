@@ -72,6 +72,9 @@ pub fn combat_path(path: &str) -> bool {
         || path == "shared/trait/trait_library.json"
         || ((path.starts_with("heroes/") || path.starts_with("monsters/"))
             && path.ends_with(".info.darkest"))
+        // A class art file can register a Riposte skill without an info record.
+        || path.strip_prefix("heroes/").and_then(|path| path.split_once('/'))
+            .is_some_and(|(class, file)| file.strip_suffix(".art.darkest") == Some(class))
         // Feeding changes the serialized Monster idle animation.
         || matches!(path,
             "monsters/viscount/viscount_A/viscount_A.art.darkest" |

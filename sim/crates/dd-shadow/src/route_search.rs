@@ -16,6 +16,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod history;
+use history::History;
 mod equivalence;
 mod loot_priority;
 pub(crate) mod supplies;
@@ -162,19 +164,51 @@ struct Leg {
     actor: ActorKey,
     round: u32,
     cursor: u32,
-    steps: Vec<Json>,
+    supplies: Box<[supplies::Supply]>,
+    monster_targets: Box<[ActorKey]>,
+    details: std::sync::OnceLock<Arc<LegDetails>>,
     move_destination: Option<u32>,
     optional_pass: bool,
     terminal: Option<Vec<TerminalHero>>,
-    after: Arc<BattleState>,
     harm: Harm,
 }
+#[derive(Clone)]
+struct LegDetails {
+    steps: Vec<Json>,
+    after: Arc<BattleState>,
+}
+impl Leg {
+    fn playback(&self) -> &LegDetails {
+        self.details.get().expect("published route has been reconstructed")
+    }
+}
 type Harm = (usize, usize, usize, usize, usize);
+const SETUP_ROUNDS: u32 = 4;
+
+#[derive(PartialEq, Eq)]
+struct SetupTrial {
+    round: u32,
+    enemy_hp: i32,
+    burden: i32,
+    primary_hp: Option<i64>,
+    phase_changes: usize,
+}
+
+impl SetupTrial {
+    fn expired(&self, round: u32) -> bool {
+        round.saturating_sub(self.round) >= SETUP_ROUNDS
+    }
+}
+
 #[derive(Clone)]
 struct Route {
-    state: Arc<BattleState>,
+    active: Option<Arc<BattleState>>,
+    setup_trial: Option<Arc<SetupTrial>>,
+    played_anchor: bool,
+    loot_inventory: Option<Arc<loot_priority::Inventory>>,
+    farm_boss_won: bool,
     summary: Summary,
-    legs: Vec<Arc<Leg>>,
+    legs: History,
     doors: usize,
     deathblow_checks: usize,
     afflictions: usize,
@@ -222,15 +256,30 @@ impl Tail {
 }
 
 impl Route {
+    fn state(&self) -> &Arc<BattleState> {
+        self.active.as_ref().unwrap_or_else(|| &self.legs.last().unwrap().playback().after)
+    }
+
+    // A finished or stopped candidate will never expand again. Its ranking
+    // fields stay available; only a selected route reconstructs this state.
+    fn archived(mut self) -> Self {
+        self.active = None;
+        self
+    }
+
     fn start(state: &BattleState, initial: &Summary, boss: bool, loot_preview: bool) -> Self {
         let mut state = state.clone();
         state.rng.set_recording(Recording::Search);
         state.route_loot = Some(loot_preview);
         state.input_context.farm_boss_search = crate::farm_wave::boss_search(&state);
         Self {
-            state: Arc::new(state),
+            active: Some(Arc::new(state)),
+            setup_trial: None,
+            played_anchor: false,
+            loot_inventory: None,
+            farm_boss_won: false,
             summary: initial.clone(),
-            legs: Vec::new(),
+            legs: History::default(),
             doors: 0,
             deathblow_checks: 0,
             afflictions: 0,
@@ -259,11 +308,21 @@ impl Route {
             && self.summary.heroes.iter().all(|hero| !hero.door && !hero.affliction)
     }
 
+    fn protect_setup(&mut self, primary_hp: Option<i64>) {
+        if self.setup_trial.is_none() {
+            self.setup_trial = Some(Arc::new(SetupTrial {
+                round: self.summary.round, enemy_hp: self.summary.enemy_hp,
+                burden: self.summary.battle_loss(), primary_hp,
+                phase_changes: self.state().input_context.monster_death_class_changes,
+            }));
+        }
+    }
+
     fn has_pass(&self) -> bool {
-        self.legs.iter().any(|l| l.optional_pass)
+        self.legs.has_pass()
     }
     fn supply_count(&self) -> usize {
-        self.legs.iter().flat_map(|leg| &leg.steps).filter(|step| step["kind"] == "item").count()
+        self.legs.supply_count()
     }
 
     fn recovering(&self) -> bool {
@@ -438,23 +497,94 @@ fn grow_with_monster_targets(
     supplies: &[supplies::Supply],
     monster_targets: &[ActorKey],
 ) -> Result<Route, GrowError> {
-    let mut prepared = None;
+    let prepared = prepare_supplies(route, game, supplies, true)?;
+    grow_prepared(route, choice, matrix, game, resolver, boss, settings, only_move_or_pass,
+        supplies, monster_targets, prepared.as_ref(), true, None)
+}
+
+struct PreparedSupplies {
+    state: BattleState,
+    steps: Vec<Json>,
+}
+
+fn prepare_supplies(route: &Route, game: &GameData, supplies: &[supplies::Supply], details: bool)
+    -> Result<Option<PreparedSupplies>, String>
+{
+    if supplies.is_empty() { return Ok(None); }
+    let mut state = route.state().as_ref().clone();
     let mut steps = Vec::new();
-    if !supplies.is_empty() || !monster_targets.is_empty() {
-        let mut state = (*route.state).clone();
-        state.input_context.planned_monster_targets.extend(monster_targets.iter().copied());
-        for &supply in supplies {
-            let actor = state.current_actor()?.clone();
-            supply.apply(&mut state, game)?;
+    for &supply in supplies {
+        let actor = state.current_actor()?.clone();
+        supply.apply(&mut state, game)?;
+        if details {
             let target = unit_target(&state, &state, actor.key);
             let mut prefix = step(&actor, state.context.round, "item", supply.id(), vec![target]);
             prefix["free"] = json!(true);
             prefix["after_checkpoint"] = json!(view::execution_checkpoint(&state).playback);
             steps.push(prefix);
         }
-        prepared = Some(state);
     }
-    let before = prepared.as_ref().unwrap_or(&route.state);
+    Ok(Some(PreparedSupplies { state, steps }))
+}
+
+// Scoped to one parent, one set of supplies and one hero gesture. Capture
+// before automatic settlement; a failed target request has already drawn RNG.
+struct AutomaticFork {
+    scheduler: BattleState,
+    boundary: BattleState,
+    move_destination: Option<u32>,
+}
+
+impl AutomaticFork {
+    fn resume(&self, game: &GameData, targets: &[ActorKey])
+        -> Result<(BattleState, Vec<crate::dots::Tick>, Option<String>), GrowError>
+    {
+        let with_targets = |start: &BattleState| {
+            let mut state = start.clone();
+            state.input_context.planned_monster_targets.extend(targets.iter().copied());
+            state
+        };
+        let mut state = with_targets(&self.scheduler);
+        let mut dots = Vec::new();
+        match crate::advance::to_hero_with_policy(&mut state, game, &mut Vec::new(),
+            &mut dots, &mut Vec::new(), true)
+        {
+            Ok(None) if self.move_destination.is_none() && crate::resolve::has_pending_resolves(&state) =>
+                Ok((with_targets(&self.boundary), Vec::new(), Some("无法预测: pending resolve Timeline has not reached the next decision".into()))),
+            Ok(Some(reason)) if self.move_destination.is_none() && reason == crate::stall::REINFORCEMENTS_DISABLED => Err(reason.into()),
+            Ok(stop) => Ok((state, dots, stop)),
+            Err(_) if !state.input_context.pending_monster_targets.is_empty() =>
+                Err(GrowError::NeedsMonsterTarget(state.input_context.pending_monster_targets)),
+            Err(reason) if reason == crate::stall::REINFORCEMENTS_DISABLED => Err(reason.into()),
+            Err(reason) => Ok((with_targets(&self.boundary), Vec::new(), Some(reason))),
+        }
+    }
+}
+
+fn grow_prepared(
+    route: &Route,
+    choice: Choice,
+    matrix: &crate::legal_actions::QualificationMatrix,
+    game: &GameData,
+    resolver: &Resolver<'_>,
+    boss: bool,
+    settings: &Settings,
+    only_move_or_pass: bool,
+    supplies: &[supplies::Supply],
+    monster_targets: &[ActorKey],
+    prepared: Option<&PreparedSupplies>,
+    details: bool,
+    mut fork: Option<&mut Option<AutomaticFork>>,
+) -> Result<Route, GrowError> {
+    let base = prepared.map_or(route.state().as_ref(), |p| &p.state);
+    let targeted;
+    let before = if monster_targets.is_empty() || fork.as_deref().is_some_and(Option::is_some) { base } else {
+        let mut state = base.clone();
+        state.input_context.planned_monster_targets.extend(monster_targets.iter().copied());
+        targeted = state;
+        &targeted
+    };
+    let mut steps = prepared.map_or_else(Vec::new, |p| p.steps.clone());
     let choice = match choice {
         Choice::Skill(id, target, _, unique) if !supplies.is_empty() => Choice::Skill(id, target, false, unique),
         choice => choice,
@@ -462,14 +592,19 @@ fn grow_with_monster_targets(
     let current = before.current_actor()?;
     let round = before.context.round;
     let mut after;
-    let mut first;
+    let mut first = Json::Null;
     let monsters;
     let dots;
     let mut stop = None;
     let mut incomplete_action = false;
     let mut move_destination = None;
-    match &choice {
-        Choice::Skill(id, target, keep, _) => {
+    match (fork.as_deref().and_then(Option::as_ref), &choice) {
+        (Some(saved), _) => {
+            (after, dots, stop) = saved.resume(game, monster_targets)?;
+            move_destination = saved.move_destination;
+            monsters = Vec::new();
+        }
+        (None, Choice::Skill(id, target, keep, _)) => {
             let selection = if before.context.phase == 30 {
                 if *keep { SkillSelection::TargetSelectedSkill } else { SkillSelection::SwitchSelectedSkill }
             } else if *keep {
@@ -487,8 +622,20 @@ fn grow_with_monster_targets(
                 targets: vec![*target],
                 selection,
             };
-            let result = action::execute_route_skill(before, game, &action, matrix);
+            let mut scheduler = None;
+            let result = if fork.is_some() && monster_targets.is_empty() {
+                action::execute_route_skill_checkpoint(before, game, &action, matrix, &mut scheduler)
+            } else if !details {
+                action::execute_search_skill(before, game, &action, matrix)
+            } else {
+                action::execute_route_skill(before, game, &action, matrix)
+            };
             if !result.partial_state.input_context.pending_monster_targets.is_empty() {
+                if let (Some(slot), Some(scheduler), Some(boundary)) =
+                    (fork.take(), scheduler, result.route_boundary)
+                {
+                    *slot = Some(AutomaticFork { scheduler, boundary, move_destination: None });
+                }
                 return Err(GrowError::NeedsMonsterTarget(result.partial_state.input_context.pending_monster_targets));
             }
             if !result.complete_decision {
@@ -520,27 +667,29 @@ fn grow_with_monster_targets(
                 monsters = result.monster_turns;
                 dots = result.dot_changes;
             }
-            first = step(
-                current,
-                round,
-                "skill",
-                id,
-                skill_targets(
-                    before,
-                    &after,
-                    *target,
-                    &result.targets,
-                    &result.damage_changes,
-                    &result.healing,
-                    &result.effects,
-                ),
-            );
-            first["aim"] = unit_target(before, &after, *target);
-            if let Some(seeds) = result.selected_seeds {
-                first["selected_seeds"] = json!(seeds);
+            if details {
+                first = step(
+                    current,
+                    round,
+                    "skill",
+                    id,
+                    skill_targets(
+                        before,
+                        &after,
+                        *target,
+                        &result.targets,
+                        &result.damage_changes,
+                        &result.healing,
+                        &result.effects,
+                    ),
+                );
+                first["aim"] = unit_target(before, &after, *target);
+                if let Some(seeds) = result.selected_seeds {
+                    first["selected_seeds"] = json!(seeds);
+                }
             }
         }
-        Choice::Move(_) | Choice::Pass => {
+        (None, Choice::Move(_) | Choice::Pass) => {
             after = before.clone();
             let destination = match choice {
                 Choice::Move(key) => slot(actor(before, key).ok_or("换位目标已离场")?) - 1,
@@ -553,7 +702,7 @@ fn grow_with_monster_targets(
             let mut dot_changes = Vec::new();
             let mut monster_turns = Vec::new();
             let boundary = after.clone();
-            let pass_target = if choice == Choice::Pass {
+            let pass_target = if details && choice == Choice::Pass {
                 let mut target = unit_target(before, &boundary, current.key);
                 if let Some(survivor) = actor(&boundary, current.key) {
                     let stress = boundary.properties.float(&survivor.document, &format!("{}/m_Stress", survivor.path))?
@@ -579,6 +728,9 @@ fn grow_with_monster_targets(
                     Ok(None) => {}
                     Err(reason) => {
                         if !after.input_context.pending_monster_targets.is_empty() {
+                            if monster_targets.is_empty() && let Some(slot) = fork.take() {
+                                *slot = Some(AutomaticFork { scheduler: boundary.clone(), boundary, move_destination });
+                            }
                             return Err(GrowError::NeedsMonsterTarget(after.input_context.pending_monster_targets));
                         }
                         if reason == crate::stall::REINFORCEMENTS_DISABLED {
@@ -591,23 +743,27 @@ fn grow_with_monster_targets(
                     }
                 }
             }
-            let targets = match choice {
-                Choice::Move(key) => vec![unit_target(before, &after, key)],
-                _ => pass_target.into_iter().collect(),
-            };
-            first = step(current, round, kind, kind, targets);
+            if details {
+                let targets = match choice {
+                    Choice::Move(key) => vec![unit_target(before, &after, key)],
+                    _ => pass_target.into_iter().collect(),
+                };
+                first = step(current, round, kind, kind, targets);
+            }
             monsters = monster_turns;
             dots = dot_changes;
         }
     }
-    if incomplete_action {
+    if details && incomplete_action {
         first["preview_only"] = json!(true);
     }
-    steps.push(first);
+    if details { steps.push(first); }
     if stop.is_none() && !after.input_context.planned_monster_targets.is_empty() {
         return Err("路线包含当前局面未触发的额外目标选择".into());
     }
-    steps.extend(automatic_steps(before, &after, &monsters, &dots, &route.summary));
+    if details {
+        steps.extend(automatic_steps(before, &after, &monsters, &dots, &route.summary));
+    }
     let teleported = after.input_context.combat_teleport_destination.is_some();
     let ended = (after.context.phase == 0 || crate::farm_wave::boss_search_defeated(&after))
         && !after.party.heroes.is_empty() && !teleported && !incomplete_action;
@@ -630,7 +786,11 @@ fn grow_with_monster_targets(
     let deathblow_checks = route.deathblow_checks + after.input_context.deathblow_checks
         .saturating_sub(before.input_context.deathblow_checks);
     let mut next = Route {
-        state: Arc::new(after),
+        farm_boss_won: crate::farm_wave::boss_search_defeated(&after),
+        active: Some(Arc::new(after)),
+        setup_trial: route.setup_trial.clone(),
+        played_anchor: route.played_anchor,
+        loot_inventory: route.loot_inventory.clone(),
         summary,
         stop,
         ended: ended && !stop_on_death,
@@ -672,23 +832,29 @@ fn grow_with_monster_targets(
     } else if !ended || next.harm() != route.harm() {
         next.tail = None;
     }
-    if next.ended && next.state.context.phase == 0 && settings.loot_preview && next.state.route_loot_error.is_none() {
-        next.loot = loot(&next.state).ok();
+    if next.ended && next.state().context.phase == 0 && settings.loot_preview && next.state().route_loot_error.is_none() {
+        next.loot = loot(next.state()).ok();
+        if next.loot.is_some() {
+            next.loot_inventory = Some(Arc::new(loot_priority::Inventory::capture(next.state())));
+        }
     }
     next.legs.push(Arc::new(Leg {
         actor: current.key,
         round,
         cursor: before.context.cursor,
-        steps,
+        supplies: supplies.into(),
+        monster_targets: monster_targets.into(),
+        details: if details {
+            std::sync::OnceLock::from(Arc::new(LegDetails { steps, after: Arc::clone(next.state()) }))
+        } else { Default::default() },
         move_destination,
         optional_pass: matches!(&choice, Choice::Pass)
             && (before.steam_qualification.is_none() || !only_move_or_pass),
         choice,
         terminal: next
             .ended
-            .then(|| terminal_party(&next.state))
+            .then(|| terminal_party(next.state()))
             .transpose()?,
-        after: Arc::clone(&next.state),
         harm: next.harm(),
     }));
     Ok(next)
@@ -733,8 +899,10 @@ fn retain(
     preserve_opening: bool,
     preserve_delayed: bool,
     boss_pressure: bool,
+    track_setups: bool,
     rng: &mut PruningRng,
 ) -> Vec<Route> {
+    if width == 0 { return Vec::new(); }
     if frontier.len() <= width {
         return frontier;
     }
@@ -743,7 +911,7 @@ fn retain(
             r.harm(),
             r.summary.teleport_threat,
             r.supply_count(),
-            std::cmp::Reverse(r.state.input_context.monster_death_class_changes),
+            std::cmp::Reverse(r.state().input_context.monster_death_class_changes),
             r.summary.enemies,
             r.summary.enemy_hp,
             r.summary.battle_loss(),
@@ -795,11 +963,12 @@ fn retain(
             reserved.push(route);
         }
         let mut remainder = Vec::with_capacity(tickets.len());
-        for (ticket, index, route) in tickets {
+        for (ticket, index, mut route) in tickets {
             let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
             if reserved.len() < width / 4 && index >= lower_half && route.harm() == leading_harm
                 && diversity.is_some_and(|leg| openings.insert((leg.actor, leg.choice.clone())))
             {
+                if track_setups { route.protect_setup(None); }
                 reserved.push(route);
             } else {
                 remainder.push((ticket, index, route));
@@ -829,13 +998,13 @@ fn retain(
         }
     }
     tickets.truncate(width - reserved.len());
-    tickets.into_iter().map(|(_, _, r)| r).chain(reserved).collect()
+    tickets.into_iter().map(|(_, _, route)| route).chain(reserved).collect()
 }
 
 fn save_partial(partial: &mut Vec<Route>, mut route: Route, reason: &str) {
     if !route.legs.is_empty() && !route.has_pass() && route.skipped_finish.is_none() {
         route.stop = Some(reason.into());
-        partial.push(route);
+        partial.push(route.archived());
     }
 }
 

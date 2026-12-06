@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 mod expansion;
+mod long_fight;
 use expansion::{MEMORY_LIMIT_REASON, MemoryBudget, Search};
 
 #[derive(PartialEq, Eq)]
@@ -27,7 +28,7 @@ impl<'a> Outcome<'a> {
                 .map(|h| (h.key, (h.hp_tenths, h.stress, h.remaining_dot_tenths, &h.lasting)))
                 .collect(),
             loot: route.loot.as_ref().map(|loot|
-                newly_earned_loot(loot, &route.state.input_context.transferred_loot)),
+                newly_earned_loot(loot, &route.loot_inventory.as_ref().unwrap().transferred)),
         }
     }
 
@@ -53,8 +54,10 @@ impl<'a> Outcome<'a> {
     }
 }
 
-fn completed_order(routes: &[Route], loot_ordered: bool) -> Vec<usize> {
-    let outcomes = routes.iter().map(Outcome::of).collect::<Vec<_>>();
+fn completed_order<'a>(
+    routes: impl IntoIterator<Item = &'a Route>, loot_ordered: bool,
+) -> Vec<usize> {
+    let outcomes = routes.into_iter().map(Outcome::of).collect::<Vec<_>>();
     let frontier = outcomes
         .iter()
         .enumerate()
@@ -110,6 +113,29 @@ fn eligible_loot_route(route: &Route) -> bool {
         && route.summary.heroes.iter().all(|hero| !hero.door)
 }
 
+fn fully_recovered_loot(route: &Route, initial: &Summary) -> bool {
+    if !eligible_loot_route(route) || route.supply_count() != 0 || route.summary.exposed()
+        || initial.heroes.is_empty() || route.summary.heroes.len() != initial.heroes.len() {
+        return false;
+    }
+    initial.heroes.iter().all(|before| route.summary.heroes.iter()
+        .find(|after| after.key == before.key)
+        .is_some_and(|after| after.stress == 0 && before.view.hp_max.zip(after.view.hp_max)
+            .is_some_and(|(start, end)| f64::from(after.hp_tenths) >= (start.max(end) * 10.0).round())))
+}
+
+fn preserves_reference(route: &Route, reference: &Route, loot_preview: bool) -> bool {
+    let a = route.harm();
+    let b = reference.harm();
+    if a.0 > b.0 || a.1 > b.1 || a.2 > b.2 || a.3 > b.3 || a.4 > b.4
+        || route.supply_count() > reference.supply_count() || !route.summary.preserves_heroes(&reference.summary) {
+        return false;
+    }
+    if !loot_preview { return true; }
+    Outcome::of(route).loot.as_deref().zip(Outcome::of(reference).loot.as_deref())
+        .is_some_and(|(own, old)| old.iter().all(|(item, amount)| own.get(item).copied().unwrap_or(0) >= *amount))
+}
+
 fn order_by_loot_bands(
     order: &mut [usize],
     routes: &[Route],
@@ -160,8 +186,8 @@ fn route_tags(route: &Route, safest: &Route, index: usize) -> Vec<&'static str> 
         tags.push("faster");
     }
     if let (Some(own), Some(first)) = (&route.loot, &safest.loot)
-        && newly_earned_loot(own, &route.state.input_context.transferred_loot)
-            != newly_earned_loot(first, &safest.state.input_context.transferred_loot)
+        && newly_earned_loot(own, &route.loot_inventory.as_ref().unwrap().transferred)
+            != newly_earned_loot(first, &safest.loot_inventory.as_ref().unwrap().transferred)
     {
         tags.push("loot_tradeoff");
     }
@@ -444,19 +470,19 @@ pub(crate) fn has_teleport_threat(state: &BattleState, game: &GameData) -> bool 
 }
 
 fn add_farm_outcome(row: &mut Json, route: &Route) {
-    if route.ended && crate::farm_wave::boss_search_defeated(&route.state)
-        && let Some(scope) = &route.state.input_context.farm_boss_search
+    if route.ended && crate::farm_wave::boss_search_defeated(route.state())
+        && let Some(scope) = &route.state().input_context.farm_boss_search
     {
         row["farm_boss_defeated"] = json!(true);
         row["farm_boss_guids"] = json!(scope.target_guids().collect::<Vec<_>>());
     }
-    if let (Some(wave), Some(heroes)) = (crate::farm_wave::checkpoint(&route.state),
+    if let (Some(wave), Some(heroes)) = (crate::farm_wave::checkpoint(route.state()),
         route.legs.last().and_then(|leg| leg.terminal.as_ref()))
-        && route.state.context.phase == 0
+        && route.state().context.phase == 0
     {
         row["farm_terminal"] = json!({"heroes":heroes, "kills":wave["kills"]["Uint32"],
             "area_kills":wave["area_kills"]["Uint32"],"complete":wave["completed"],
-            "rng":route.state.rng.snapshot()});
+            "rng":route.state().rng.snapshot()});
     }
 }
 
@@ -509,7 +535,7 @@ impl Session {
             let initial = summary(state, &resolver, None)?;
             let boss = is_boss(state, game) || has_teleport_threat(state, game);
             let mut route = Route::start(state, &initial, boss, settings.loot_preview);
-            Arc::make_mut(&mut route.state).avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
+            Arc::make_mut(route.active.as_mut().unwrap()).avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
             let keep_selected = matches!(&choice, Choice::Skill(_, _, true, _));
             let monster_targets = expected["steps"].as_array().into_iter().flatten()
                 .filter_map(|step| step.get("player_target_guid"))
@@ -527,7 +553,7 @@ impl Session {
                     }
                 }
             }
-            let mut observed_steps = leg.steps.clone();
+            let mut observed_steps = leg.playback().steps.clone();
             for step in &mut observed_steps {
                 if let Some(fields) = step.as_object_mut() {
                     fields.remove("selected_seeds");
@@ -537,8 +563,8 @@ impl Session {
                 return Err("已选操作的结算与原路线不同".into());
             }
             proof["replayed"] = json!({"keep_selected":keep_selected,
-                "selected_seeds":leg.steps[0]["selected_seeds"], "selection_phase":state.context.phase});
-            view::execution_checkpoint(&leg.after).playback
+                "selected_seeds":leg.playback().steps[0]["selected_seeds"], "selection_phase":state.context.phase});
+            view::execution_checkpoint(&leg.playback().after).playback
         };
         if expected["after"] != outcome {
             return Err("已选操作后的战斗状态或随机数与原路线不同".into());
@@ -803,7 +829,7 @@ impl Session {
             match choices(state, &capture.game, true, !boss) {
                 Ok(Choices { actions: current_choices, .. }) => {
                     continued.retain_mut(|r| {
-                        let Some(leg) = r.legs.first_mut() else { return false };
+                        let Some(leg) = r.legs.first() else { return false };
                         if state.steam_qualification.is_some() && state.context.phase == 30 {
                             // A click can change which skill button is already selected
                             // while leaving the recommended skill and target valid.
@@ -821,7 +847,11 @@ impl Session {
                             {
                                 return false;
                             }
-                            Arc::make_mut(leg).choice = choice.clone();
+                            if leg.choice != *choice {
+                                let mut updated = (**leg).clone();
+                                updated.choice = choice.clone();
+                                r.legs.replace_first(Some(Arc::new(updated)));
+                            }
                             return true;
                         }
                         current_choices.iter().any(|choice| choice.same_gesture(&leg.choice))
@@ -832,7 +862,7 @@ impl Session {
         }
         // A verified Steam continuation already has its next action, even
         // when the cached route ends at a later search or safety boundary.
-        let reuse_available = continued.iter().any(|route| route.state.input_context.combat_teleport_destination.is_none())
+        let reuse_available = continued.iter().any(|route| route.state().input_context.combat_teleport_destination.is_none())
             && (state.steam_qualification.is_some() || check["last"].is_null());
         let (mut finished, mut partial): (Vec<_>, Vec<_>) =
             continued.into_iter().partition(|r| r.ended);
@@ -841,7 +871,7 @@ impl Session {
         let mut merged = 0;
         let mut farm_checkpoints = 0;
         let farm = state.input_context.farm_wave.is_some();
-        let mut width_used = settings.search_width.get();
+        let mut width_used = if search_more { 1 } else { settings.search_width.get() };
         #[cfg(feature = "long-combat-benchmark")]
         let adaptive_search = !self.frozen_search_policy;
         #[cfg(not(feature = "long-combat-benchmark"))]
@@ -861,12 +891,12 @@ impl Session {
             else { Duration::from_secs(2) };
         let make_root = || {
             let mut root = Route::start(state, &initial, boss, settings.loot_preview);
-            Arc::make_mut(&mut root.state).avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
+            Arc::make_mut(root.active.as_mut().unwrap()).avoid_stall_reinforcements = settings.avoid_stall_reinforcements;
             root
         };
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
         let stable_boss_search = boss && state.steam_qualification.is_some();
-        let memory = MemoryBudget::default();
+        let memory = MemoryBudget::for_battle(farm);
         let search = Search {
             memory: &memory,
             game: &capture.game,
@@ -874,12 +904,45 @@ impl Session {
             settings: &settings,
             boss,
             stable_boss_search,
+            generic_loot: !targeted_tail,
             boss_pressure: false,
+            recovery_death_limit: None,
+            completion_targets: None,
+            track_setups: false,
+            anchor: None,
             adaptive_search,
             widening: false,
+            first_win_only: false,
+            avoid_new_harm: false,
             start,
             budget: if loot_tail { budget - tail_budget } else { budget },
             scale: Scale::Extended(settings.search_width),
+        };
+        // Only kept routes need action descriptions and past combat states.
+        // Shared legs cache reconstruction across alternatives and loot prefixes.
+        let hydrate = |route: &Route| -> Result<(), String> {
+            if route.legs.last().is_none_or(|leg| leg.details.get().is_some()) { return Ok(()); }
+            let mut cursor = make_root();
+            for leg in route.legs.ordered() {
+                ensure_current()?;
+                if let Some(details) = leg.details.get() {
+                    cursor.summary = summary(&details.after, &resolver, Some(&cursor.summary))?;
+                    cursor.active = Some(Arc::clone(&details.after));
+                    cursor.legs.push(Arc::clone(leg));
+                } else {
+                    let matrix = crate::route_qualification::for_route_state(cursor.state(), &capture.game)?;
+                    let mut next = grow_with_monster_targets(&cursor, leg.choice.clone(), &matrix, &capture.game,
+                        &resolver, boss, &settings, !leg.optional_pass, &leg.supplies, &leg.monster_targets)
+                        .map_err(GrowError::reason)?;
+                    let last = next.legs.last().expect("replay produced a leg");
+                    let playback = Arc::clone(last.details.get().expect("detailed replay"));
+                    let _ = leg.details.set(playback);
+                    next.legs = cursor.legs;
+                    next.legs.push(Arc::clone(leg));
+                    cursor = next;
+                }
+            }
+            Ok(())
         };
         let execution_root = state.steam_qualification.as_ref().map(|_| super::view::execution_checkpoint(state));
         let farm_reward = farm.then(|| capture.game.farm_completion_reward(&state.context.quest_id).ok()).flatten();
@@ -899,6 +962,11 @@ impl Session {
             }
             plan
         };
+        let mut setup_cuts = 0;
+        let mut memory_trims = 0;
+        let mut repair_windows = Vec::new();
+        let mut incumbent = None;
+        let mut reward_complete=false;
         if search_more {
             let seed = if stable_boss_search {
                 // The probe sequence changes on a manual recalculation. Seed
@@ -925,6 +993,7 @@ impl Session {
                 if let Some(limit) = settings.round_limit {
                     plan["solve"]["round_limit"] = json!(limit);
                 }
+                hydrate(route)?;
                 let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref());
                 add_farm_outcome(&mut row, route);
                 plan["routes"] = json!([row]);
@@ -933,8 +1002,15 @@ impl Session {
                 first_finish_published = true;
                 Ok(())
             };
-            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut first_farm_finish)? {
+            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut incumbent, &mut first_farm_finish)? {
+                reward_complete |= phase.reward_complete;
                 attempts += phase.attempts;
+                setup_cuts += phase.setup_cuts;
+                memory_trims += phase.memory_trims;
+                if let Some((start, action)) = phase.repair_window {
+                    repair_windows.push(json!({"from_round": start, "action_round": action,
+                        "complete_candidates": phase.finished.len()}));
+                }
                 merged += phase.merged;
                 farm_checkpoints += phase.farm_checkpoints;
                 if let Scale::Extended(width) = phase.scale {
@@ -942,6 +1018,12 @@ impl Session {
                 }
                 finished.extend(phase.finished);
                 partial.extend(phase.partial);
+                if phase.widening_memory_limited {
+                    limits.insert("预计自动加宽会超出内存余量，保留当前搜索宽度");
+                }
+                if phase.recovery_limited {
+                    limits.insert("已找到恢复良好的完整路线，缩减后续搜索");
+                }
                 if phase.pruned {
                     limits.insert("按预算随机保留部分分支");
                 }
@@ -966,17 +1048,20 @@ impl Session {
             let mut candidates: Vec<_> = finished.iter().filter(|route| eligible_loot_route(route)
                 && (live_targeted_tail || route.legs.len() >= 2)).collect();
             candidates.sort_by_cached_key(|route| rank(route));
+            if targeted_tail && !live_targeted_tail {
+                for route in candidates.iter().take(8) { hydrate(route)?; }
+            }
             let targeted = if live_targeted_tail {
                 candidates.first().map(|route| (*route, 0))
             } else if targeted_tail {
                 candidates.iter().take(8).find_map(|route| {
                     let min_round = route.summary.round.saturating_sub(1);
-                    route.legs.iter().take(route.legs.len() - 1).position(|leg| {
-                        leg.after.context.round >= min_round
+                    route.legs.ordered().into_iter().take(route.legs.len() - 1).position(|leg| {
+                        leg.playback().after.context.round >= min_round
                             && (courtyard_tail
-                                && crate::loot::has_courtyard_set_draw(&leg.after, &capture.game, true).unwrap_or(false)
+                                && crate::loot::has_courtyard_set_draw(&leg.playback().after, &capture.game, true).unwrap_or(false)
                                 || courtier_tail
-                                && crate::loot::has_courtier_draw(&leg.after, &capture.game, true).unwrap_or(false))
+                                && crate::loot::has_courtier_draw(&leg.playback().after, &capture.game, true).unwrap_or(false))
                     }).map(|index| (*route, index + 1))
                 })
             } else {
@@ -993,6 +1078,7 @@ impl Session {
                 if !tail.timed_out() {
                     progress(SearchProgress::LootSearch)?;
                 }
+                if prefix != Some(0) { hydrate(best)?; }
                 let (routes, tail_attempts) = tail.loot_endings(
                     best, workers, prefix, make_root, &cancelled,
                 )?;
@@ -1022,7 +1108,7 @@ impl Session {
         let loot_ranking_error = loot_rules.as_ref().and_then(|rules| rules.as_ref().err()).cloned();
         let loot_rules = loot_rules.and_then(Result::ok);
         let loot_score = |route: &Route| {
-            Some(loot_rules.as_ref()?.evaluate(&route.state, route.loot.as_ref()?, &settings))
+            Some(loot_rules.as_ref()?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
         };
         if loot_rules.is_some() {
             finished.sort_by_cached_key(|route| {
@@ -1049,7 +1135,7 @@ impl Session {
             )
         });
         let mut order = completed_order(&finished, loot_rules.is_some());
-        let first_loot_band = if loot_rules.is_some() {
+        let mut first_loot_band = if loot_rules.is_some() {
             order_by_loot_bands(&mut order, &finished, loot_score)
         } else {
             0
@@ -1070,7 +1156,7 @@ impl Session {
                 r.summary
                     .heroes
                     .iter()
-                    .map(|h| h.view.to_string())
+                    .map(|h| serde_json::to_string(&h.view).expect("serializable Hero view"))
                     .collect::<Vec<_>>(),
                 first.choice.clone(),
             );
@@ -1083,10 +1169,68 @@ impl Session {
                 repeated.push(r);
             }
         }
-        let distinct = alternatives.len() + repeated.len();
+        let same_line = |a: &Route, b: &Route| a.legs.last().zip(b.legs.last())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        let uncounted_win = incumbent.as_ref().is_some_and(|(win, _, _)|
+            !alternatives.iter().any(|r| same_line(r, win)));
+        let distinct = alternatives.len() + repeated.len() + usize::from(uncounted_win);
         alternatives.extend(repeated);
         let max_routes = settings.max_routes.clamp(1, 10);
+        let mut reward_slots=0u16;
+        if loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
+            && alternatives.len()>max_routes && alternatives[..max_routes].iter().all(|r|r.safe_ending() && r.loot.is_some())
+            && fully_recovered_loot(&alternatives[0],&initial) {
+            let covers=|idx:usize| (0..max_routes).fold(0u16,|mask,old| {
+                if idx==old || preserves_reference(&alternatives[idx],&alternatives[old],true) {mask | (1u16<<old)} else {mask}
+            });
+            let required=(1u16<<max_routes)-1;
+            let mut chosen=(0..max_routes).collect::<Vec<_>>();
+            let mut masks=(0..max_routes).map(covers).collect::<Vec<_>>();
+            for idx in max_routes..alternatives.len().min(max_routes+256) {
+                let candidate=&alternatives[idx];
+                if !fully_recovered_loot(candidate,&initial)
+                    || chosen.iter().any(|&j|preserves_reference(&alternatives[j],candidate,true)) {continue;}
+                let new_mask=covers(idx);
+                let available=(1..max_routes).rev().find(|&slot|reward_slots & (1u16<<slot)==0
+                    && masks.iter().enumerate().filter(|(i,_)|*i!=slot)
+                       .fold(new_mask,|all,(_,part)|all|part)==required);
+                if let Some(slot)=available {
+                    chosen[slot]=idx;
+                    masks[slot]=new_mask;
+                    reward_slots|=1u16<<slot;
+                }
+            }
+            for (slot,idx) in chosen.into_iter().enumerate() {
+                if idx!=slot {alternatives.swap(slot,idx);}
+            }
+        }
         alternatives.truncate(max_routes);
+        let mut pinned_slot = None;
+        if let Some((win, _, _)) = &incumbent {
+            // Retain the exact scout route even when ordinary ranking removes
+            // it as a near duplicate. With one slot, allow only a verified upgrade.
+            if let Some(index) = alternatives.iter().position(|r| same_line(r, win)) {
+                pinned_slot = Some(index);
+            } else if max_routes > 1 || alternatives.first().is_none_or(|r|
+                !r.ended || !preserves_reference(r, win, settings.loot_preview)) {
+                let index = alternatives.iter().take_while(|r| r.ended).count().min(max_routes - 1);
+                alternatives.truncate(max_routes - 1);
+                alternatives.insert(index, win.clone());
+                first_loot_band = first_loot_band.min(index);
+                reward_slots &= (1u16 << index) - 1;
+                pinned_slot = Some(index);
+            }
+            if let Some(index) = pinned_slot && index > 0
+                && preserves_reference(win, &alternatives[0], settings.loot_preview)
+                && !preserves_reference(&alternatives[0], win, settings.loot_preview)
+            {
+                alternatives[..=index].rotate_right(1);
+                pinned_slot = Some(0);
+                first_loot_band = 0;
+                reward_slots = 0;
+            }
+        }
+        for route in &alternatives { hydrate(route)?; }
         let reused = alternatives.iter().any(|r| r.reused);
         let status = if alternatives.first().is_some_and(|r| r.ended) {
             "ready"
@@ -1118,6 +1262,14 @@ impl Session {
         plan["status_reason"] = json!(reason);
         plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),"timelines":attempts,
             "distinct_routes":distinct,"shown":alternatives.len(),"reused":reused,"limits":limits});
+        if let Some((_, elapsed, width)) = incumbent {
+            plan["solve"]["narrow_win"] = json!({"seconds": elapsed.as_secs_f64(),
+                "next_width": width, "kept_at_rank": pinned_slot.map(|i| i + 1)});
+        }
+        if reward_complete {plan["solve"]["pressure_policy"]=json!("sampled_reward_frontier");}
+        if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
+        if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
+        if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
         plan["unknown_actions"] = json!(refusals);
         plan["routes"] = json!(alternatives.iter().enumerate().map(|(i, route)| {
                 let score = loot_score(route);
@@ -1131,7 +1283,7 @@ impl Session {
                 let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref());
                 add_farm_outcome(&mut row, route);
                 if i > 0 && alternatives[0].ended {
-                    row["rank_reason"] = json!(if i < first_loot_band && eligible_loot_route(route) {
+                    row["rank_reason"] = json!(if reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
                         loot_band_rank_reason(score, first_loot_score)
                     } else if first_loot_band > 1 && eligible_loot_route(route) {
                         "按掉血与压力分组，首选所在组优先"
@@ -1261,12 +1413,15 @@ impl Session {
         if capture.state.steam_qualification.is_some() {
             let actual_checkpoint = super::view::execution_checkpoint(&capture.state).playback;
             for (index, route) in prior.routes.iter().enumerate() {
-                let leg = &route.legs[0];
-                let consumed = leg.steps.iter().take_while(|step| step["kind"] == "item")
+                let leg = route.legs.first().unwrap();
+                let consumed = leg.playback().steps.iter().take_while(|step| step["kind"] == "item")
                     .position(|step| step["after_checkpoint"].as_str() == Some(&actual_checkpoint));
                 if let Some(consumed) = consumed {
                     let mut continuation = route.clone();
-                    Arc::make_mut(&mut continuation.legs[0]).steps.drain(..=consumed);
+                    let mut updated = (**leg).clone();
+                    Arc::make_mut(updated.details.get_mut().unwrap()).steps.drain(..=consumed);
+                    updated.supplies = updated.supplies[consumed + 1..].into();
+                    continuation.legs.replace_first(Some(Arc::new(updated)));
                     continuation.reused = true;
                     continuation.continued_from = Some(index + 1);
                     remaining.push(continuation);
@@ -1282,7 +1437,7 @@ impl Session {
         let mut diff = None;
         let mut interval = None;
         for (index, r) in prior.routes.iter().enumerate() {
-            let leg = &r.legs[0];
+            let leg = r.legs.first().unwrap();
             if action_observed {
                 if !observed_move.is_some_and(|m| m.matches(&leg.choice, leg.move_destination))
                     && !observed_skill.is_some_and(|s| s.matches(&leg.choice))
@@ -1293,7 +1448,7 @@ impl Session {
             }
             // A partial leg may end before the next decision. Its checkpoint
             // is for display only and cannot be compared to phase 29.
-            let expected = checkpoint(&leg.after);
+            let expected = checkpoint(&leg.playback().after);
             if expected["phase"].as_u64() != Some(29) {
                 continue;
             }
@@ -1303,7 +1458,7 @@ impl Session {
                     let mut continuation = r.clone();
                     continuation.reused = true;
                     continuation.continued_from = Some(index + 1);
-                    continuation.legs.remove(0);
+                    continuation.legs.replace_first(None);
                     continuation.lasting = continuation.lasting.saturating_sub(leg.harm.1);
                     continuation.doors = continuation.doors.saturating_sub(leg.harm.2);
                     continuation.deathblow_checks = continuation.deathblow_checks.saturating_sub(leg.harm.3);
@@ -1332,12 +1487,12 @@ impl Session {
                         "unit_difference": difference(Some(&expected["units"]), Some(&actual["units"]), "/units"),
                         "expected_battle_history": expected["battle_history"],
                         "actual_battle_history": actual["battle_history"],
-                        "modeled_outcomes": leg.steps.iter().take(8).map(|step| {
+                        "modeled_outcomes": leg.playback().steps.iter().take(8).map(|step| {
                             (&step["id"], step["targets"].as_array().into_iter().flatten().take(4)
                                 .map(|target| (&target["guid"], &target["result"], &target["hp"], &target["stress"]))
                                 .collect::<Vec<_>>())
                         }).collect::<Vec<_>>(),
-                        "expected_steps": leg.steps.iter().take(16)
+                        "expected_steps": leg.playback().steps.iter().take(16)
                             .map(|step| (&step["round"], &step["id"], &step["actor_guid"]))
                             .collect::<Vec<_>>(),
                         "observed_uses": capture.native_history.as_ref().and_then(|history| history.skill_uses.as_ref())

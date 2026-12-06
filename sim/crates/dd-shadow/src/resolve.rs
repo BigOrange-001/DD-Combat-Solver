@@ -38,16 +38,14 @@ pub(crate) fn has_pending_resolves(state: &BattleState) -> bool {
     state.input_context.pending_virtue.is_some() || !state.input_context.queued_resolves.is_empty()
 }
 
-pub(crate) fn limit_pending_affliction_pressure(
+pub(crate) fn limit_pending_resolve_pressure(
     state: &BattleState,
     hero: crate::battle_state::ActorKey,
     stress: f32,
 ) -> f32 {
-    // Steam 481465 caps a pending affliction at the resolve threshold
-    // while the remaining pressure callbacks in the Timeline land.
+    // Steam checks both pending trait IDs before clamping further pressure.
     if stress.is_finite() && state.steam_qualification.is_some() && state.route_loot.is_some()
-        && state.input_context.pending_virtue.iter().chain(&state.input_context.queued_resolves)
-            .any(|pending| pending.hero == hero && pending.affliction)
+        && has_pending(state, hero)
     {
         stress.min(100.0)
     } else {
@@ -104,7 +102,7 @@ pub(crate) fn add_pressure(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>, hero: &Actor, amount: f32,
 ) -> Result<(), String> {
     let before = state.properties.float(&hero.document, &format!("{}/m_Stress", hero.path))?;
-    let after = limit_pending_affliction_pressure(state, hero.key, before + amount);
+    let after = limit_pending_resolve_pressure(state, hero.key, before + amount);
     if !after.is_finite() || amount < 0.0 {
         return Err("无法预测: invalid Hero pressure".into());
     }
@@ -617,6 +615,11 @@ fn queue_virtue(
         state.input_context.queued_resolves.push(pending);
     } else {
         state.input_context.pending_virtue = Some(pending);
+    }
+    if state.steam_qualification.is_some() && state.route_loot.is_some() {
+        // The native pressure callback clamps after choosing and queuing
+        // either trait, before any earlier Resolve can relieve this Hero.
+        set_stress(state, hero, 100.0)?;
     }
     Ok(())
 }

@@ -13,6 +13,11 @@ const INLINE_COMBAT_STATS: [&str; 10] = [
     "attack_rating", "crit_chance", "max_hp", "riposte_on_hit_chance", "riposte_on_miss_chance",
 ];
 
+pub(crate) fn inline_combat_stat_field(field: &str) -> bool {
+    field.strip_suffix("_add").or_else(|| field.strip_suffix("_multiply"))
+        .is_some_and(|stat| INLINE_COMBAT_STATS.contains(&stat))
+}
+
 fn inline_stat_rows(
     raw: &Record, duration: i32, duration_type: &str, clear: bool,
 ) -> Result<Vec<crate::native_tree::Node>, String> {
@@ -482,9 +487,11 @@ pub fn apply(
         && dd_data::combat::text(raw, "target")? == "target" && !values.is_empty()
         && values.iter().all(|&value| value >= 0.0) && values.iter().any(|&value| value > 0.0)
         && dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative");
-    let tag = state.input_context.stop_at_settlement && raw.param("tag").is_some()
-        && performer.key.side == Side::Monsters && target.key.side == Side::Heroes;
     let steam = state.steam_qualification.is_some();
+    let tag = raw.param("tag").is_some()
+        && (steam && performer.key.side != target.key.side
+            || state.input_context.stop_at_settlement
+                && performer.key.side == Side::Monsters && target.key.side == Side::Heroes);
     let stress = (state.input_context.stop_at_settlement || steam) && raw.param("stress").is_some()
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes;
     let legacy_hostile = state.input_context.stop_at_settlement
@@ -502,9 +509,7 @@ pub fn apply(
                 // Effect's Steam inline-stat loader registers .speed_rating_add
                 // and .crit_chance_add, which are distinct from these asset tokens.
                 && !(state.input_context.boss_rules() && matches!(v.name.as_str(), "speed_rating" | "critical_rating"))
-                && !stats
-                    .iter()
-                    .any(|s| v.name == format!("{s}_add") || v.name == format!("{s}_multiply"))
+                && !inline_combat_stat_field(&v.name)
         })
     {
         return Err("无法预测: nonordinary hostile stat Buff".into());
@@ -544,9 +549,13 @@ pub fn apply(
     //4af13a applies resistance only across sides;4af1e9 uses strict>
     //for the ordinary self path.4b10a1 shifts the roll before either path.
     let accepted = if unresisted {threshold>roll}else{threshold >= roll};
-    if tag {
-        crate::status_effect::apply(state, game, skill, p, performer, target)?;
-    }
+    // The native mark runs before the stat attachment. It uses the same
+    // cached effect roll, with its own chance and tag-block check.
+    let mark = if tag {
+        Some(crate::status_effect::apply(state, game, skill, p, performer, target)?)
+    } else {
+        None
+    };
     let pressure = if stress {
         Some(crate::stress_effect::apply(state, game, skill, p, performer, target)?)
     } else {
@@ -575,9 +584,10 @@ pub fn apply(
         target: target.key,
         cached_roll: p.roll,
         threshold,
-        accepted: accepted || pressure.as_ref().is_some_and(|effect| effect.accepted),
+        accepted: accepted || mark.as_ref().is_some_and(|effect| effect.accepted)
+            || pressure.as_ref().is_some_and(|effect| effect.accepted),
         stress_before: pressure.as_ref().and_then(|effect| effect.stress_before),
         stress_after: pressure.as_ref().and_then(|effect| effect.stress_after),
-        buff,
+        buff: buff.or_else(|| mark.and_then(|effect| effect.buff)),
     })
 }

@@ -102,13 +102,13 @@ fn same_future(a: &BattleState, b: &BattleState) -> bool {
 }
 
 pub(super) fn merge(routes: Vec<Route>) -> Vec<Route> {
-    if routes.len() < 2 || routes[0].state.steam_qualification.is_none() {
+    if routes.len() < 2 || routes[0].state().steam_qualification.is_none() {
         return routes;
     }
     let mut unique: Vec<Route> = Vec::with_capacity(routes.len());
     let mut buckets = BTreeMap::<_, Vec<usize>>::new();
     for route in routes {
-        let state = &route.state;
+        let state = route.state();
         // Cheap candidate bucket only. Equality covers every stream and
         // state input, plus the route bookkeeping that controls continuation.
         let key = (
@@ -123,11 +123,12 @@ pub(super) fn merge(routes: Vec<Route>) -> Vec<Route> {
             let prior = &unique[index];
             route.legs.len() == prior.legs.len()
                 && route.summary == prior.summary
+                && route.played_anchor == prior.played_anchor
                 && route.tail == prior.tail
                 && route.skipped_finish == prior.skipped_finish
                 && route.has_pass() == prior.has_pass()
                 && route.loot == prior.loot
-                && same_future(state, &prior.state)
+                && same_future(state, prior.state())
         }) {
             if rank(&route) < rank(&unique[index]) {
                 unique[index] = route;

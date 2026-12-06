@@ -826,6 +826,16 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             }
         }
     }
+    let ordinary_hag_group = state.input_context.steam_boss_rules
+        && performer.definition.mechanics.family == "hag" && skill.id == "hag_tenderize";
+    let single_hp_reaction = results.targets.len() == 1 || ordinary_hag_group;
+    if state.steam_qualification.is_some() {
+        // Steam's attack callback applies damage and its HP reactions before
+        // the next callback can test the defender's Riposte eligibility.
+        for (target, before) in hp_reactions.drain(..) {
+            effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, single_hp_reaction)?);
+        }
+    }
     let ripostes = crate::riposte::build_counterattacks(state, game, &results)?;
     if controlled_hero {
         effects.extend(crate::critical::party_relief_for_actor(state, game, skill, &results.targets, performer.key)?);
@@ -960,13 +970,9 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
         }
     }
-    // ApplyHit ed9990 calls ApplyHealthDamage before returning to the
-    // critical-stress stage. Its d56910 wrapper runs the HP reaction inline.
-    let ordinary_hag_group = state.input_context.steam_boss_rules
-        && performer.definition.mechanics.family == "hag" && skill.id == "hag_tenderize";
-    for (target,before) in hp_reactions {
+    for (target, before) in hp_reactions {
         effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before,
-            (results.targets.len() == 1 || ordinary_hag_group) && ripostes.is_empty())?);
+            single_hp_reaction && ripostes.is_empty())?);
     }
     let mut pending_timeline: Vec<_> = result_phase.deferred.into_iter().map(DeferredEffect::Skill).collect();
     let mut self_comment = false;

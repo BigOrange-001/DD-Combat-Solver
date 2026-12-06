@@ -150,7 +150,7 @@ pub fn execute_skill_components(
     game: &GameData,
     action: &SkillAction,
 ) -> Progress {
-    execute(state, game, action, true, false, None, false)
+    execute(state, game, action, true, false, None, false, RouteCheckpoints::Keep)
 }
 /// Isolated player body for differential component tests. It stops before
 /// an NPC turn and never grants a complete-decision result at that boundary.
@@ -159,7 +159,7 @@ pub fn execute_player_skill_components(
     game: &GameData,
     action: &SkillAction,
 ) -> Progress {
-    execute(state, game, action, false, false, None, false)
+    execute(state, game, action, false, false, None, false, RouteCheckpoints::Keep)
 }
 
 /// Stop after applying the automatic counterattack damage in the parent
@@ -169,7 +169,7 @@ pub fn execute_monster_reaction(
     game: &GameData,
     action: &SkillAction,
 ) -> Progress {
-    execute(state, game, action, false, true, None, false)
+    execute(state, game, action, false, true, None, false, RouteCheckpoints::Keep)
 }
 fn reopen_after_extra_action(next: &mut BattleState, actor: ActorKey, skill: &dd_data::combat::Skill) -> Result<(), String> {
     // The native selection reset clears an unavailable skill
@@ -202,11 +202,56 @@ fn reopen_after_extra_action(next: &mut BattleState, actor: ActorKey, skill: &dd
 }
 
 pub(crate) fn execute_route_skill(state: &BattleState, game: &GameData, action: &SkillAction, matrix: &crate::legal_actions::QualificationMatrix) -> Progress {
-    execute(state, game, action, true, false, Some(matrix), false)
+    execute(state, game, action, true, false, Some(matrix), false, RouteCheckpoints::Keep)
+}
+
+/// A speculative success only consumes the final state. Keep the settling
+/// state uniquely owned; recreate its failure boundary only when needed.
+pub(crate) fn execute_search_skill(state: &BattleState, game: &GameData, action: &SkillAction,
+    matrix: &crate::legal_actions::QualificationMatrix) -> Progress {
+    let mut reached = false;
+    let result = execute(state, game, action, true, false, Some(matrix), false,
+        RouteCheckpoints::OnFailure(&mut reached));
+    if reached && !result.complete_decision && result.route_boundary.is_none()
+        && result.partial_state.input_context.pending_monster_targets.is_empty()
+        && result.reason.as_deref() != Some(crate::stall::REINFORCEMENTS_DISABLED)
+    {
+        drop(result);
+        return execute_route_skill(state, game, action, matrix);
+    }
+    result
+}
+
+enum RouteCheckpoints<'a> {
+    Keep,
+    Scheduler(&'a mut Option<BattleState>),
+    OnFailure(&'a mut bool),
+}
+
+impl RouteCheckpoints<'_> {
+    fn save_boundary(&mut self, state: &BattleState, boundary: &mut Option<BattleState>) {
+        match self {
+            Self::OnFailure(reached) => **reached = true,
+            _ => *boundary = Some(state.clone()),
+        }
+    }
+
+    fn save_scheduler(&mut self, state: &BattleState) {
+        if let Self::Scheduler(slot) = self { **slot = Some(state.clone()); }
+    }
+}
+
+/// Save the scheduler entry only for an action with player-directed enemy
+/// targets. Each possible choice starts after the same settled hero action.
+pub(crate) fn execute_route_skill_checkpoint(
+    state: &BattleState, game: &GameData, action: &SkillAction,
+    matrix: &crate::legal_actions::QualificationMatrix, checkpoint: &mut Option<BattleState>,
+) -> Progress {
+    execute(state, game, action, true, false, Some(matrix), false, RouteCheckpoints::Scheduler(checkpoint))
 }
 
 pub(crate) fn execute_random_command(state: &BattleState, game: &GameData, action: &SkillAction, matrix: &crate::legal_actions::QualificationMatrix) -> Progress {
-    execute(state, game, action, true, false, Some(matrix), true)
+    execute(state, game, action, true, false, Some(matrix), true, RouteCheckpoints::Keep)
 }
 
 pub(crate) fn supports_steam_random_attack(skill: &dd_data::combat::Skill) -> bool {
@@ -271,6 +316,7 @@ fn execute(
     stop_at_reaction: bool,
     route_matrix: Option<&crate::legal_actions::QualificationMatrix>,
     return_to_scheduler: bool,
+    mut checkpoints: RouteCheckpoints<'_>,
 ) -> Progress {
     let route = route_matrix.is_some();
     // Every sibling is evaluated against the same immutable parent decision.
@@ -897,7 +943,7 @@ fn execute(
                 return Ok(());
             }
             healing.extend(crate::trinket_events::turn_end(&mut next, game, actor, &selected_targets)?);
-            if route { route_boundary = Some(next.clone()); }
+            if route { checkpoints.save_boundary(&next, &mut route_boundary); }
             duration_changes = crate::turns::finish_actor(&mut next, game, actor.key)?;
             if return_to_scheduler || next.input_context.stop_at_settlement {
                 complete_decision = true;
@@ -906,6 +952,7 @@ fn execute(
             if !advance_monsters && next.current_actor()?.key.side == Side::Monsters {
                 return Err("无法预测: isolated player component stops before Monster turn".into());
             }
+            checkpoints.save_scheduler(&next);
             if let Some(reason) = crate::advance::to_hero_with_policy(
                 &mut next,
                 game,
@@ -1040,7 +1087,7 @@ fn execute(
         let monster_counter = does_damage && skill.tactical.can_be_riposted
             && results.iter().any(|result| next.actors.iter().any(|target| {
                 target.key == result.target && (crate::riposte::steam_monster_counter(&next, target)
-                    || controlled_battle && target.hero.is_some() && crate::riposte::class_skill(target).is_some())
+                    || controlled_battle && target.hero.is_some() && crate::riposte::has_class_entry(target))
             }));
         // A defeated full captor returns its prisoner to the original Party
         // vector before the post-skill critical relief iterates it (Steam 5bd4d6).
@@ -1650,7 +1697,7 @@ fn execute(
             return Ok(());
         }
         healing.extend(crate::trinket_events::turn_end(&mut next, game, actor, &selected_targets)?);
-        if route { route_boundary = Some(next.clone()); }
+        if route { checkpoints.save_boundary(&next, &mut route_boundary); }
         if next.input_context.steam_boss_rules {
             next.input_context.attack_damage_families = results.iter()
                 .filter(|row| row.result.damage > 0.0)
@@ -1668,6 +1715,7 @@ fn execute(
         if !advance_monsters && next.current_actor()?.key.side == Side::Monsters {
             return Err("无法预测: isolated player component stops before Monster turn".into());
         }
+        checkpoints.save_scheduler(&next);
         if let Some(reason) = crate::advance::to_hero_with_policy(
             &mut next,
             game,
