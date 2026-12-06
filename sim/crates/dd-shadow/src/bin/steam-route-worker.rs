@@ -79,25 +79,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(reason) => return Err(reason),
             };
+            let checkpoint_miss = |reason: String| json!({
+                "status": "snapshot_checkpoint_miss",
+                "sequence": decision.sequence,
+                "reason": reason,
+                "actual": Session::playback_checkpoint(&capture),
+            });
+            let interval = decision.playback_interval.as_ref();
+            let mut proof = None;
+            if decision.verify_only && !cancel.exists()
+                && let Some(skill_interval) = interval.filter(|row| row["steps"][0]["kind"] == "skill")
+            {
+                // The checkpoint can agree while the route's predicted
+                // settlement differs from replaying the dispatch from live input.
+                match Session::replay_playback_interval(&capture, skill_interval, &decision.settings) {
+                    Ok(replayed) => proof = Some(replayed),
+                    Err(reason) => return Ok(checkpoint_miss(reason)),
+                }
+            }
             if !cancel.exists() && !decision.expected_checkpoints.is_empty()
-                && let Some(checkpoint) = routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
+                && let Some(mut checkpoint) = routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
                     &decision.settings, &model, decision.previous_published.as_deref())?
             {
+                if let Some(proof) = proof {
+                    checkpoint["replayed"] = proof["replayed"].clone();
+                }
                 return Ok(json!({"status":"snapshot_checkpoint", "sequence":decision.sequence,
                     "checkpoint":checkpoint}));
             }
             if decision.verify_only {
-                let mut reason = "当前行动点与所选路线的核对点不同".to_owned();
-                if !cancel.exists() && decision.expected_checkpoints.is_empty()
-                    && let Some(interval) = &decision.playback_interval {
-                    match Session::replay_playback_interval(&capture, interval, &decision.settings) {
-                        Ok(proof) => return Ok(json!({"status":"snapshot_checkpoint",
-                            "sequence":decision.sequence, "checkpoint":proof})),
-                        Err(error) => reason = error,
-                    }
+                if !cancel.exists() && let Some(interval) = interval {
+                    let confirmation = match proof {
+                        Some(verified) => Ok(verified),
+                        None => Session::replay_playback_interval(&capture, interval, &decision.settings),
+                    };
+                    return Ok(match confirmation {
+                        Ok(checkpoint) => json!({"status":"snapshot_checkpoint",
+                            "sequence":decision.sequence, "checkpoint":checkpoint}),
+                        Err(reason) => checkpoint_miss(reason),
+                    });
                 }
-                return Ok(json!({"status":"snapshot_checkpoint_miss", "sequence":decision.sequence,
-                    "reason":reason, "actual":Session::playback_checkpoint(&capture)}));
+                return Ok(checkpoint_miss("当前行动点与所选路线的核对点不同".into()));
             }
             let (identity, mut plan) = routes.solve_with_progress(
                 &capture,
