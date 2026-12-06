@@ -1,6 +1,7 @@
 use super::*;
-use super::long_fight::{Anchor, completion_frontier, expire_setups, repair_start};
+use super::long_fight::{Anchor, completion_frontier, expire_setups, first_win_frontier, repair_start};
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -9,6 +10,8 @@ use std::sync::{
 
 const FARM_SEGMENT_STEPS: usize = 20;
 pub(super) const MEMORY_LIMIT_REASON: &str = "达到搜索内存预算";
+#[cfg(feature = "long-combat-benchmark")]
+pub(super) const DEEP_SCOUT_ONLY: &str = "DD_ROUTE_BENCHMARK_DEEP_SCOUT_ONLY";
 
 #[cfg(windows)]
 const DEFAULT_SEARCH_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -258,6 +261,7 @@ pub(super) struct Search<'a> {
     pub postpone_risky: bool,
     pub adaptive_risk: bool,
     pub completion_targets: Option<&'a [ActorKey]>,
+    pub diverse_width: Option<usize>,
     pub track_setups: bool,
     pub anchor: Option<&'a Anchor>,
     pub boss_pressure: bool,
@@ -672,6 +676,13 @@ fn widening_budget(
         .then(|| (NonZeroU8::new(wider).unwrap(), elapsed.saturating_add(estimate)))
 }
 
+fn completion_targets(root: &Route) -> Vec<ActorKey> {
+    root.state().actors.iter()
+        .filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none() && !actor.is_corpse())
+        .map(|actor| actor.key)
+        .collect()
+}
+
 fn first_choices(routes: &[Route]) -> BTreeSet<Choice> {
     routes.iter().filter_map(|route| route.legs.first().map(|leg| leg.choice.clone())).collect()
 }
@@ -875,18 +886,30 @@ impl Search<'_> {
         }
         let one = NonZeroU8::MIN;
         let farm = root.state().input_context.farm_wave.is_some();
+        let deep_scout = !farm && self.stable_boss_search && root.summary.enemy_hp > root.summary.hp();
         let scout = Search {
             scale: if farm { Scale::Farm(one) } else { Scale::Extended(one) },
             budget: self.budget / 4,
             first_win_only: true,
             ..*self
         };
-        let first = scout.explore_with_progress(
-            vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
-        )?;
+        let first = if deep_scout {
+            scout.diverse_first_win(&root, workers, seed, 16, self.budget / 2, cancelled)?
+        } else {
+            scout.explore_with_progress(
+                vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+            )?
+        };
+        #[cfg(feature = "long-combat-benchmark")]
+        if std::env::var_os(DEEP_SCOUT_ONLY).is_some() {
+            if !deep_scout {
+                return Err("The frozen state did not qualify for the requested deep scout.".into());
+            }
+            return Ok(vec![first]);
+        }
         let mut phases = vec![first];
         let mut measured_width = one;
-        if phases[0].finished.is_empty() && self.stable_boss_search && !scout.timed_out() {
+        if !deep_scout && phases[0].finished.is_empty() && self.stable_boss_search && !scout.timed_out() {
             if farm {
                 measured_width = NonZeroU8::new(2).unwrap();
                 let pressure = Search { scale: Scale::Farm(measured_width), boss_pressure: true, ..scout };
@@ -942,8 +965,46 @@ impl Search<'_> {
             phases.push(pass);
             if improved || self.timed_out() { return Ok(phases); }
         }
-        phases.extend(wide.pressure_passes(root, workers, seed, cancelled, first_farm_finish)?);
+        phases.extend(wide.pressure_passes(root.clone(), workers, seed, cancelled, first_farm_finish)?);
+        if deep_scout {
+            // The ordinary phases can exhaust their frontier or sub-budget
+            // long before the user's deadline. Spend the spare time trying
+            // wider versions of the depth-first search, while it still has
+            // an unresolved first victory.
+            for width in [24, 32] {
+                if self.timed_out() || phases.iter().any(|pass| !pass.finished.is_empty()) {
+                    break;
+                }
+                phases.push(scout.diverse_first_win(&root, workers, seed, width, self.budget, cancelled)?);
+            }
+        }
         Ok(phases)
+    }
+
+    fn diverse_first_win(
+        &self, root: &Route, workers: usize, seed: PruningRng, width: usize,
+        budget: Duration, cancelled: &impl Fn() -> bool,
+    ) -> Result<Explored, String> {
+        let targets = completion_targets(root);
+        let deep = Search {
+            completion_targets: Some(&targets),
+            diverse_width: Some(width),
+            budget,
+            ..*self
+        };
+        let pass = deep.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+        #[cfg(feature = "long-combat-benchmark")]
+        if std::env::var_os("DD_ROUTE_BENCHMARK_FIRST_WIN").is_some() {
+            eprintln!("DD_ROUTE_DEEP_SCOUT {}", serde_json::json!({
+                "width": width,
+                "seconds": self.start.elapsed().as_secs_f64(),
+                "timelines": pass.attempts,
+                "max_partial_round": pass.partial.iter().map(|r| r.summary.round).max(),
+                "finished": pass.finished.len(),
+                "timed_out": pass.timed_out,
+            }));
+        }
+        Ok(pass)
     }
 
     fn pressure_passes(
@@ -1206,8 +1267,7 @@ impl Search<'_> {
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), String> {
-        let targets: Vec<_> = root.state().actors.iter().filter(|actor| actor.key.side == Side::Monsters
-            && actor.hero.is_none() && !actor.is_corpse()).map(|actor| actor.key).collect();
+        let targets = completion_targets(root);
         let elapsed = self.start.elapsed();
         let completion = Search { completion_targets: Some(&targets), track_setups: true,
             budget: elapsed + self.budget.saturating_sub(elapsed) / 3, ..*self };
@@ -1304,6 +1364,10 @@ impl Search<'_> {
         let mut first_win_at = None;
         let mut partial = Vec::new();
         let mut deferred = Vec::new();
+        // Save exact sibling states in layer order. A stalled deep beam can
+        // revisit an earlier choice without re-simulating the shared prefix.
+        let mut deep_alternatives = VecDeque::new();
+        let mut deep_retries = 0;
         let mut refusals = BTreeSet::new();
         let opening_end = frontier.first().map_or(0, |route| route.state().source_runtime.round.saturating_add(2));
         let steam = self.adaptive_search
@@ -1431,6 +1495,21 @@ impl Search<'_> {
                     }
                     if child.ended && child.stop.is_none() {
                         if farm || capped || child.finish_allowed(settings.loot_preview) {
+                            #[cfg(feature = "long-combat-benchmark")]
+                            if finished.is_empty() && std::env::var_os("DD_ROUTE_BENCHMARK_FIRST_WIN").is_some() {
+                                eprintln!("DD_ROUTE_FIRST_WIN {}", serde_json::json!({
+                                    "seconds": self.start.elapsed().as_secs_f64(),
+                                    "diverse_deep_width": self.diverse_width,
+                                    "round": child.summary.round,
+                                    "decisions": child.legs.len(),
+                                    "deaths": child.summary.dead(),
+                                    "deaths_door": child.doors,
+                                    "deathblow_checks": child.deathblow_checks,
+                                    "afflictions": child.afflictions,
+                                    "hp_tenths_end": child.summary.hp(),
+                                    "stress_tenths_end": child.summary.stress(),
+                                }));
+                            }
                             if farm && !farm_finish_reported {
                                 first_farm_finish(&child, attempts)?;
                                 farm_finish_reported = true;
@@ -1550,12 +1629,41 @@ impl Search<'_> {
                 }
                 let round = next.iter().map(|r| r.summary.round).min().unwrap_or(first_round);
                 let setup = self.anchor.is_some_and(|a| round <= a.round);
-                let width = if setup { 64 } else { 32 };
+                let width = self.diverse_width.unwrap_or(if setup { 64 } else { 32 });
                 let affordable = self.memory.affordable_width(width);
                 if affordable < width { memory_trims += 1; }
-                let width = affordable;
-                pruned |= next.len() > width;
-                frontier = completion_frontier(next, targets, width, setup);
+                pruned |= next.len() > affordable;
+                frontier = if self.diverse_width.is_some() {
+                    let keep_reserve = affordable == width
+                        && self.memory.affordable_width(2 * width) == 2 * width;
+                    if !keep_reserve {
+                        deep_alternatives.clear();
+                    }
+                    let capacity = if keep_reserve { 2 * width } else { affordable };
+                    let mut selected = first_win_frontier(next, targets, capacity);
+                    if selected.len() > width {
+                        if deep_alternatives.len() == 24 {
+                            deep_alternatives.pop_front();
+                        }
+                        deep_alternatives.push_back(selected.split_off(width));
+                    }
+                    if selected.is_empty() && !self.timed_out() {
+                        // Alternate revisiting an earlier setup and working
+                        // back from the closest discarded continuation.
+                        let saved = if deep_retries % 3 == 0 {
+                            deep_alternatives.pop_front()
+                        } else {
+                            deep_alternatives.pop_back()
+                        };
+                        if let Some(saved) = saved {
+                            deep_retries += 1;
+                            selected = saved;
+                        }
+                    }
+                    selected
+                } else {
+                    completion_frontier(next, targets, affordable, setup)
+                };
                 continue;
             }
             let (early, mut tail): (Vec<_>, Vec<_>) =

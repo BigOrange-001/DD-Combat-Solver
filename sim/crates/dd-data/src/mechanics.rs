@@ -677,6 +677,8 @@ impl TraitDef {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StressRules {
+    #[serde(default = "default_virtue_can_lose_from_stress", skip_serializing_if = "virtue_can_lose_from_stress_is_default")]
+    pub virtue_can_lose_from_stress: bool,
     pub affliction_base_onset_chance: f64,
     pub affliction_min_chance: f64,
     pub affliction_max_chance: f64,
@@ -702,6 +704,14 @@ pub struct StressRules {
     pub stress_dmg_buff_min: f64,
     #[serde(default = "default_stress_dmg_buff_max", skip_serializing_if = "uses_default_stress_dmg_buff_max")]
     pub stress_dmg_buff_max: f64,
+}
+
+fn default_virtue_can_lose_from_stress() -> bool {
+    true
+}
+
+fn virtue_can_lose_from_stress_is_default(enabled: &bool) -> bool {
+    *enabled == default_virtue_can_lose_from_stress()
 }
 
 fn default_stress_dmg_buff_max() -> f64 {
