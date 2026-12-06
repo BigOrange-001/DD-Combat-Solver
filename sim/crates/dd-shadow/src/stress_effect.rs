@@ -205,7 +205,7 @@ pub(crate) fn apply_record(
         if !amount.is_finite() || amount < 0.0 {
             return Err("无法预测: stress attack amount outside native range".into());
         }
-        after = crate::resolve::limit_pending_affliction_pressure(state, target.key, before + amount);
+        after = crate::resolve::limit_pending_resolve_pressure(state, target.key, before + amount);
         let affliction = state.properties.value(
             &target.document,
             &format!("{}/affliction_type_id", target.path),
@@ -267,6 +267,7 @@ pub(crate) fn apply_record(
         //onset/severity draw. Heart attacks and other traits still refuse.
         if onset {
             crate::resolve::begin_pending_with(state, game, skill, target)?;
+            after = state.properties.float(&target.document, &path)?;
         }
     }
     Ok(Applied {

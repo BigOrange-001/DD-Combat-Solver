@@ -50,7 +50,8 @@ pub(crate) fn apply_record(
         && crate::effects::flag(raw, "queue")?;
     // The combat-stat handler validates every inline stat before invoking the
     // tag suboperation with the same cached roll.
-    let compound_tag = (steam_self_mark || state.input_context.stop_at_settlement
+    let steam_hostile_mark = state.steam_qualification.is_some() && actor.key.side != target.key.side;
+    let compound_tag = (steam_self_mark || steam_hostile_mark || state.input_context.stop_at_settlement
         || crate::stat_effect::steam_monster_ally_buff(state, actor, target))
         && raw.param("combat_stat_buff").is_some() && raw.param("tag").is_some();
     let ordinary_hero_attack = actor.key.side == Side::Heroes && target.key.side == Side::Monsters
@@ -95,7 +96,8 @@ pub(crate) fn apply_record(
             .iter()
             .any(|v| !allowed.contains(&v.name.as_str()) &&
                 !(steam_target && raw.param("tag").is_some() && v.name == "apply_with_result") &&
-                !(compound_tag && ["combat_stat_buff", "defense_rating_add", "protection_rating_add"].contains(&v.name.as_str())))
+                !(compound_tag && (v.name == "combat_stat_buff"
+                    || crate::stat_effect::inline_combat_stat_field(&v.name))))
         || [
             raw.param("tag").is_some(),
             raw.param("stun").is_some(),
