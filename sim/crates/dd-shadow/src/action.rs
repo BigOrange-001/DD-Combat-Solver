@@ -192,6 +192,10 @@ fn reopen_after_extra_action(next: &mut BattleState, actor: ActorKey, skill: &dd
             crate::skill_buffs::clear_retained_skill(next, actor);
         }
     }
+    reopen_hero_selection(next)
+}
+
+fn reopen_hero_selection(next: &mut BattleState) -> Result<(), String> {
     let seed = next.rng.snapshot()["Battle"];
     next.properties.set(
         "battle-heroes", "/base_root/battle/seed",
@@ -648,7 +652,9 @@ fn execute(
             }
         }
         crate::action_context::selected(&mut next, actor.key, skill);
-        crate::action_context::record_skill(&mut next, actor.key, skill);
+        if !skill.target.friendly || state.steam_qualification.is_none() {
+            crate::action_context::record_skill(&mut next, actor.key, skill);
+        }
         if !return_to_scheduler && !matches!(
             action.selection,
             SkillSelection::SelectSkillAfterAutomaticSelection { .. }
@@ -734,6 +740,11 @@ fn execute(
                 }
             }
             let skill_targets = accepted_targets;
+            let all_refused = next.steam_qualification.is_some() && !return_to_scheduler
+                && !refusals.is_empty() && skill_targets.is_empty();
+            if next.steam_qualification.is_some() && !all_refused {
+                crate::action_context::record_skill(&mut next, actor.key, skill);
+            }
             // 5a3186 calls the integer wrapper even for equal bounds, once
             // for the whole target vector, before the effect Timeline.
             raw_heal = Some(
@@ -752,6 +763,22 @@ fn execute(
                     effects.push(applied);
                     refusal_effect = true;
                 }
+            }
+            // Steam 28385 schedules the skill-use history callback only for a
+            // nonempty accepted target list. 5c2f80 reopens selection for the
+            // same hero after the refusal Timeline, without after-turn effects.
+            if all_refused {
+                if crate::resolve::has_pending_resolves(&next) {
+                    let resolves = crate::resolve::prepare_timeline(&mut next, game)?;
+                    effects.extend(crate::resolve::finish_timeline_with(&mut next, game, None, resolves)?);
+                }
+                if crate::lifecycle::has_fallen_heroes(&next)? {
+                    return Err("无法预测: Hero death during friendly skill refusal".into());
+                }
+                crate::skill_buffs::clear_retained_skill(&mut next, actor.key);
+                reopen_hero_selection(&mut next)?;
+                complete_decision = true;
+                return Ok(());
             }
             // Native friendly callback5a3560/ae1440 does not call HP healing
             // unless either skill bound is positive. The range draw above is

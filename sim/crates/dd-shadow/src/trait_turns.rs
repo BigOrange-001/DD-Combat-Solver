@@ -304,6 +304,8 @@ pub(crate) fn friendly_skill_refusal(
         };
         if let Some(effect) = pick_reaction(state, game, target, actor, kind)? {
             state.input_context.attack_comment_history = Some(vec![Some(kind)]);
+            state.input_context.friendly_target_refusals.entry(target.key).or_default()
+                .insert(requirement as i32);
             return Ok(Some(effect));
         }
     }

@@ -104,6 +104,8 @@ pub struct InputContext {
     /// Steam captures the exact reaction here. Legacy attack-comment inputs
     /// use a `None` element for any marker outside the attack comments.
     pub(crate) attack_comment_history: Option<Vec<Option<dd_data::mechanics::ReactionKind>>>,
+    /// Actor+10b0 keys inserted by successful friendly target reactions on this initiative.
+    pub(crate) friendly_target_refusals: BTreeMap<ActorKey, BTreeSet<i32>>,
     /// Only when the complete target sequence matches accepted prior skills
     /// and the last selector precedes that Hero's last accepted target.
     pub(crate) retained_skills: BTreeMap<ActorKey, String>,
@@ -415,6 +417,7 @@ pub fn import(capture: &mut Capture, path: &Path) -> Result<Value, String> {
         last_combat_actout: capture.state.input_context.last_combat_actout,
         random_command: false,
         attack_comment_history: None,
+        friendly_target_refusals: BTreeMap::new(),
         retained_skills: retained,
         active_monster_skill: None,
         monster_damage_written: BTreeMap::new(),

@@ -747,7 +747,7 @@ pub(super) fn checkpoint(state: &BattleState) -> Json {
             (name, json!(value))
         }).collect::<BTreeMap<_, _>>()
     });
-    json!({"actor":active,
+    let mut checkpoint = json!({"actor":active,
         "round":state.context.round,"cursor":state.context.cursor,"phase":phase,
         "battle_history":battle_history,
         "last_combat_actout":if steam {state.input_context.last_combat_actout} else {None},
@@ -771,7 +771,18 @@ pub(super) fn checkpoint(state: &BattleState) -> Json {
                 && !state.detached_actors.iter().any(|hero| hero.key == **key))
             .collect::<Vec<_>>(),
         "prior_uses":state.input_context.hero_skill_uses.as_ref().map(|rows|rows.iter().map(|u|
-            (u.round,u.cursor,u.actor,u.skill_hash,u.invalidating)).collect::<Vec<_>>())})
+            (u.round,u.cursor,u.actor,u.skill_hash,u.invalidating)).collect::<Vec<_>>())});
+    if let Some(bound) = &state.steam_qualification {
+        let mut statuses: Vec<_> = state.actors.iter().filter_map(|actor| {
+            let keys = bound.friendly_target_status_keys(state, actor.key)?;
+            (!keys.is_empty()).then_some((actor.key, keys))
+        }).collect();
+        if !statuses.is_empty() {
+            statuses.sort_unstable_by_key(|(actor, _)| *actor);
+            checkpoint["friendly_target_status_keys"] = json!(statuses);
+        }
+    }
+    checkpoint
 }
 
 #[derive(Clone)]

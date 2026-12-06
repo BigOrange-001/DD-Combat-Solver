@@ -606,7 +606,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         elif phase and server.stall_rule is None:
                             server.reset_stall_rule(True)
                     if phase in (SELECT_SKILL_PHASE, SELECT_TARGET_PHASE):
-                        if playback is not None or visible is not None:
+                        if playback is not None:
+                            hero_turn = playback.read_turn(memory, root, phase)
+                        elif visible is not None:
                             hero_turn = read_hero_turn(memory, root, phase)
                         if server is not None and visible is not None:
                             turn = preview_next_turn(visible, hero_turn)
@@ -628,6 +630,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             if playback is not None or start_request is not None:
                                 if selected["phase"] != phase:
                                     raise ValueError("采集时英雄行动点还未就绪。")
+                                observed_turn = hero_turn
                                 hero_turn = {
                                     "round": sample[2]["battle"]["round"],
                                     "cursor": sample[2]["battle"]["cursor"],
@@ -635,6 +638,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                     "selected_skill": selected["selected_skill"],
                                     "skill_use_count": captured_skill_use_count(sample[1]),
                                 }
+                                if (playback is not None and playback.same_turn(observed_turn, hero_turn)
+                                        and observed_turn.get("friendly_refusal")):
+                                    hero_turn["friendly_refusal"] = True
                                 if playback is not None and needs_pass:
                                     button = sample[2]["pass_button"]
                                     if not button or not button["enabled"] or button["selected_index"] != -1:
