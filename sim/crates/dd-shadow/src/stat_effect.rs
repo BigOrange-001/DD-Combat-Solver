@@ -468,26 +468,28 @@ pub fn apply(
     ];
     let stats = INLINE_COMBAT_STATS;
     let number = |name: &str| crate::native_number::darkest(dd_data::combat::text(raw, name)?);
-    let self_target = state.steam_qualification.is_some() && performer.key == target.key
+    let steam = state.steam_qualification.is_some();
+    let curio_result = dd_data::combat::text(raw, "curio_result_type").ok();
+    let self_target = steam && performer.key == target.key
         && dd_data::combat::text(raw, "target")? == "target";
     let self_debuff = self_target || performer.key == target.key
         && (performer.key.side == Side::Heroes || state.input_context.stop_at_settlement
-            || state.steam_qualification.is_some())
+            || steam)
         && dd_data::combat::text(raw, "target")? == "performer";
-    // Original combat Buff application does not read the curio presentation
-    // string. Do not invent "negative" as its default; admit only the new
-    // all-negative inline scope when that optional string was omitted.
+    // The native combat path treats opposing all-negative inline stats as
+    // debuffs even when the presentation string is "positive".
     let values=stats.iter().flat_map(|stat|[format!("{stat}_add"),format!("{stat}_multiply")])
         .filter(|key|raw.param(key).is_some()).map(|key|number(&key)).collect::<Result<Vec<_>,_>>()?;
     let only_negative = !values.is_empty() && values.iter().all(|n| n.is_finite() && *n <= 0.0)
         && values.iter().any(|n| *n < 0.0);
     let omitted_negative = raw.param("curio_result_type").is_none() && only_negative;
+    let steam_hostile_debuff = steam && performer.key.side != target.key.side
+        && only_negative && curio_result == Some("positive");
     let allied_debuff = only_negative && steam_hero_positive_stats(state, performer, target, raw)?;
-    let hostile_positive = state.steam_qualification.is_some() && raw.param("debuff").is_none()
+    let hostile_positive = steam && raw.param("debuff").is_none()
         && dd_data::combat::text(raw, "target")? == "target" && !values.is_empty()
         && values.iter().all(|&value| value >= 0.0) && values.iter().any(|&value| value > 0.0)
-        && dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative");
-    let steam = state.steam_qualification.is_some();
+        && curio_result != Some("negative");
     let tag = raw.param("tag").is_some()
         && (steam && performer.key.side != target.key.side
             || state.input_context.stop_at_settlement
@@ -496,12 +498,12 @@ pub fn apply(
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes;
     let legacy_hostile = state.input_context.stop_at_settlement
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes
-        && dd_data::combat::text(raw, "curio_result_type").ok() == Some("positive")
+        && curio_result == Some("positive")
         && number("defense_rating_add").is_ok_and(|amount| amount < 0.0);
     if (!self_debuff && !allied_debuff && (performer.key.side == target.key.side
         || dd_data::combat::text(raw,"target")?!="target"))
-        || dd_data::combat::text(raw, "curio_result_type").ok() != Some("negative")
-            && !omitted_negative && !legacy_hostile && !hostile_positive
+        || curio_result != Some("negative")
+            && !omitted_negative && !steam_hostile_debuff && !legacy_hostile && !hostile_positive
         || number("combat_stat_buff")? != 1.0
         || raw.params.iter().any(|v| {
             !allowed.contains(&v.name.as_str()) && !(tag && v.name == "tag")

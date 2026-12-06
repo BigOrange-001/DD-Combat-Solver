@@ -799,6 +799,10 @@ impl<'a> Resolver<'a> {
                     && !(state.steam_qualification.is_some()
                         && actor.key.side == Side::Heroes
                         && b.rule == "virtued")
+                    // Room/corridor rules read the raid area, without a
+                    // skill or target in the Death's Door pressure context.
+                    && !(matches!(b.rule.as_str(), "in_room" | "in_corridor")
+                        && state.input_context.combat_area_kind.is_some())
                     && !(b.rule == "walking_backwards"
                         && state.input_context.combat_party_walking_backwards.is_some())
                     && !(state.steam_qualification.is_some()

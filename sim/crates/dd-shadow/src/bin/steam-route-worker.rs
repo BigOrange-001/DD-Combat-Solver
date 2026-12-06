@@ -2,6 +2,10 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(windows)]
+#[path = "steam_route_worker/mapped_reply.rs"]
+mod mapped_reply;
+
 use dd_shadow::{
     route_search::{SearchProgress, Session, Settings},
     steam_battle::{Importer, SAVE_BEHIND_FARM_TRANSFORMATION, SAVE_IN_PROGRESS},
@@ -48,8 +52,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut importer = Importer::for_live_prediction(root);
     let mut routes = Session::default();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    for line in io::stdin().lock().lines() {
+    let mut input = io::stdin().lock().lines();
+    #[cfg(windows)]
+    let mut mapped = std::env::var_os("DD_ROUTE_REPLY_MAP")
+        .map(|name| mapped_reply::Mapping::open(&name)).transpose()?;
+    while let Some(line) = input.next() {
         let request = line?;
+        let mut send = |reply: &serde_json::Value| -> io::Result<()> {
+            #[cfg(windows)]
+            if let Some(mapping) = &mut mapped
+                && reply.get("plan").is_some()
+            {
+                return mapping.send(reply, &mut stdout, &mut input);
+            }
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()
+        };
         if let Ok(hint) = serde_json::from_str::<Prewarm>(&request) {
             // One-way hint. The authoritative request always rechecks the current profile.
             let _ = importer.prewarm(&hint.prewarm_profile);
@@ -137,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         SearchProgress::FarmFirstRoute(plan) =>
                             json!({"status":"snapshot_farm_first_route", "sequence":decision.sequence, "plan":plan}),
                     };
-                    writeln!(stdout, "{progress}").and_then(|()| stdout.flush())
+                    send(&progress)
                         .map_err(|error| error.to_string())
                 },
             )?;
@@ -148,8 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })();
         let response =
             result.unwrap_or_else(|reason| json!({"status":"unavailable","reason":reason}));
-        writeln!(stdout, "{response}")?;
-        stdout.flush()?;
+        send(&response)?;
     }
     Ok(())
 }
