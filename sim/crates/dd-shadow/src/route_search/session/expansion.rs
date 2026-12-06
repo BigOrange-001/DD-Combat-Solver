@@ -844,6 +844,9 @@ impl Search<'_> {
                     }
                 }
             }
+            if self.timed_out() {
+                break;
+            }
             next = crate::route_search::equivalence::merge(next);
             next.sort_by_cached_key(rank);
             // Prefer different Rules states without discarding combat states

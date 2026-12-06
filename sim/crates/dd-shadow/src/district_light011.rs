@@ -6,12 +6,53 @@ use crate::{native_dson::Document, capture004::utf16_hex};
 use dd_data::{combat::GameData, lighting::{Darkness,Lighting}};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,fs,path::Path,sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet},fs,path::Path,sync::Arc};
 
 #[derive(Debug,Clone)]
 pub struct Definition { pub id:String, pub darkness:Darkness, pub loot:Value }
 #[derive(Debug,Clone,Default)]
-pub struct Context { pub active:Option<Arc<Definition>> }
+pub struct Context {
+    pub active: Option<Arc<Definition>>,
+    pub(crate) stack_bonuses: Option<Vec<String>>,
+}
+
+fn active_stack_bonuses(game: &GameData, town: &Document) -> Result<Vec<String>, String> {
+    let definitions = game.overlay.cached("district-stack-bonus-definitions", &[], || {
+        let mut definitions = BTreeMap::<String, BTreeSet<String>>::new();
+        for path in game.overlay.paths.keys().filter(|path| source_path(path)) {
+            for bytes in game.overlay.read_town_versions(path)? {
+                let file: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                for building in file["buildings"].as_array().ok_or("missing district buildings")? {
+                    let id = building["name"].as_str().ok_or("missing district name")?;
+                    let mut bonuses = BTreeSet::new();
+                    for buff in building["buff_list"].as_array().ok_or("missing district Buff list")? {
+                        if buff["type"] == "DistrictStackingBuffData" {
+                            bonuses.insert(buff["extra_stack_limit_id"].as_str()
+                                .ok_or("missing district stack bonus id")?.to_owned());
+                        }
+                    }
+                    if definitions.get(id).is_some_and(|prior| *prior != bonuses) {
+                        return Err(format!("conflicting district stack bonuses: {id}"));
+                    }
+                    definitions.insert(id.to_owned(), bonuses);
+                }
+            }
+        }
+        Ok(definitions)
+    })?;
+    let mut active = Vec::new();
+    for (id, bonuses) in definitions.iter().filter(|(_, bonuses)| !bonuses.is_empty()) {
+        let path = format!("/base_root/districts/buildings/{id}");
+        if town.fields.iter().any(|field| field.path == path) {
+            match town.byte(&format!("{path}/built"))? {
+                0 => {}
+                1 => active.extend(bonuses.iter().cloned()),
+                _ => return Err("non-boolean district built flag".into()),
+            }
+        }
+    }
+    Ok(active)
+}
 
 pub(crate) fn source_path(path:&str)->bool {
     path.starts_with("campaign/town/districts/")&&path.ends_with(".json")
@@ -104,7 +145,7 @@ impl Context {
         let Some((sha,size))=expected else {
             // Original ea20b0, before any optional SaveData load. This is a
             // complete native file-absence proof, not an uncaptured field.
-            return Ok((Self::default(),serde_json::json!({"relative_path":relative,"native_complete_inventory_absent":true,"original_constructor_built":false})))
+            return Ok((Self { stack_bonuses: Some(Vec::new()), ..Self::default() },serde_json::json!({"relative_path":relative,"native_complete_inventory_absent":true,"original_constructor_built":false})))
         };
         let sidecar=upgrades.with_file_name("town.source");
         let path=if sidecar.is_file(){sidecar}else{upgrades.with_file_name("persist.town.json")};
@@ -131,7 +172,7 @@ impl Context {
                 active=Some(Arc::new(definition.clone()));
             }
         }
-        Ok(Self{active})
+        Ok(Self { active, stack_bonuses: active_stack_bonuses(game, &town).ok() })
     }
 }
 

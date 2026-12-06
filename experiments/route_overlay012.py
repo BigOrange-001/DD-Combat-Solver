@@ -17,17 +17,19 @@ ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).r
 SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
-DEFAULTS = {"loot_preview": False, "courtyard_loot_tail": True, "prefer_blood": False, "max_routes": 3, "search_width": 1,
+DEFAULTS = {"loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
             "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
 
 
 def read_settings(value):
-    if not isinstance(value, dict) or set(value) - DEFAULTS.keys():
+    if not isinstance(value, dict) or set(value) - DEFAULTS.keys() - {"courtyard_loot_tail"}:
         raise ValueError("设置字段无效")
     value = dict(DEFAULTS, **value)
-    if (type(value["loot_preview"]) is not bool or type(value["courtyard_loot_tail"]) is not bool
+    # Accept profiles saved before courtyard drops joined the common search.
+    value.pop("courtyard_loot_tail", None)
+    if (type(value["loot_preview"]) is not bool
             or type(value["prefer_blood"]) is not bool
             or type(value["default_reinforcements"]) is not bool
             or type(value["farm_segmented_search"]) is not bool
@@ -346,6 +348,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
                 self.end_headers()
                 return
+            if self.headers.get("X-DD-Route-Version") == str(plan["route_version"]):
+                plan = {key: value for key, value in plan.items() if key != "routes"}
             return self.send_data(json.dumps(plan, ensure_ascii=False).encode(),
                                   "application/json; charset=utf-8", etag)
         if endpoint and endpoint.startswith("game/") and endpoint.lower().endswith(".png"):

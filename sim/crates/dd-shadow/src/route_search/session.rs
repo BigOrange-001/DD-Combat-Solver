@@ -392,6 +392,7 @@ struct Prior {
     trinket_ownership: Option<BTreeMap<u32, u32>>,
     identity: crate::preview006::DecisionIdentity,
     routes: Vec<Route>,
+    selected_rank: Option<usize>,
     settings: Settings,
     root: Json,
     source_root: u64,
@@ -589,6 +590,24 @@ impl Session {
         Ok(proof)
     }
 
+    /// A selected display rank belongs to the published snapshot that offered it.
+    /// Keep that route while retries and subsequent live checkpoints settle.
+    pub fn select_playback_route(&mut self, source: &str, rank: usize) {
+        self.acknowledge(Some(source));
+        let Some(prior) = self.published.as_mut().filter(|prior| prior.identity.snapshot_key == source)
+        else { return; };
+        if prior.selected_rank == Some(rank) {
+            return;
+        }
+        if prior.selected_rank.is_none()
+            && let Some(index) = rank.checked_sub(1).filter(|&index| index < prior.routes.len())
+        {
+            let selected = prior.routes.swap_remove(index);
+            prior.routes = vec![selected];
+            prior.selected_rank = Some(rank);
+        }
+    }
+
     pub fn advance_playback_checkpoint(
         &mut self, capture: &Capture, expected: &[String], settings: &Settings,
         model: &str, previous_published: Option<&str>,
@@ -614,7 +633,8 @@ impl Session {
             } else {
                 None
             },
-            identity, routes, settings, root: checkpoint(state), source_root: state.source_runtime.root,
+            identity, routes, selected_rank: None, settings, root: checkpoint(state),
+            source_root: state.source_runtime.root,
         });
     }
 
@@ -894,7 +914,7 @@ impl Session {
         let mut refusals = BTreeSet::new();
         let loot_tail = !farm && settings.loot_preview
             && state.steam_qualification.is_some();
-        let courtyard_tail = loot_tail && settings.courtyard_loot_tail && state.context.dungeon == "courtyard"
+        let courtyard_tail = loot_tail && state.context.dungeon == "courtyard"
             && crate::loot::has_courtyard_set_draw(state, &capture.game, false).unwrap_or(false);
         let courtier_tail = loot_tail
             && crate::loot::has_courtier_draw(state, &capture.game, false).unwrap_or(false)
@@ -1071,6 +1091,7 @@ impl Session {
             }
         }
         let mut courtyard_tail_attempts = 0;
+        let mut loot_search_time = None;
         let mut loot_choices = finished.iter().any(|route| route.loot_choice);
         if loot_tail && search_more {
             // Prefer a known safe victory. A safe prefix of another confirmed win
@@ -1094,8 +1115,12 @@ impl Session {
                 }
                 ensure_current()?;
                 progress(SearchProgress::LootSearch)?;
-                let tail = Search { budget: start.elapsed() + Duration::from_secs(settings.loot_seconds), ..search };
+                let loot_start = start.elapsed();
+                let tail = Search { budget: loot_start + Duration::from_secs(settings.loot_seconds), ..search };
                 let (routes, tail_attempts) = tail.loot_endings(best, workers, prefix, &finished, make_root, &cancelled)?;
+                loot_search_time = Some(start.elapsed() - loot_start);
+                ensure_current()?;
+                progress(SearchProgress::LootResults)?;
                 attempts += tail_attempts;
                 if courtyard_tail { courtyard_tail_attempts = tail_attempts; }
                 finished = routes;
@@ -1117,12 +1142,14 @@ impl Session {
             finished.retain(|route| settings.allows_round(initial.round, route.summary.round));
             partial.clear();
         }
-        let loot_rules = (!farm && settings.loot_preview && finished.iter().any(|route| route.loot.is_some()))
+        let filter_rules = (settings.loot_preview && finished.iter().any(|route| route.loot.is_some()))
             .then(|| loot_priority::Rules::load(&capture.game, state));
-        let loot_ranking_error = loot_rules.as_ref().and_then(|rules| rules.as_ref().err()).cloned();
-        let loot_rules = loot_rules.and_then(Result::ok);
+        let loot_ranking_error = filter_rules.as_ref().and_then(|rules| rules.as_ref().err()).cloned();
+        let filter_rules = filter_rules.and_then(Result::ok);
+        let loot_rules = filter_rules.as_ref().filter(|_| !farm);
+        let cash_bag = filter_rules.as_ref().and_then(|rules| rules.cash_bag(&capture.game, state));
         let loot_score = |route: &Route| {
-            Some(loot_rules.as_ref()?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
+            Some(loot_rules?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
         };
         if loot_rules.is_some() {
             finished.sort_by_cached_key(|route| {
@@ -1292,8 +1319,20 @@ impl Session {
         if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
         if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
         if loot_choices { plan["solve"]["loot_choices"] = json!(true); }
+        if let Some(time) = loot_search_time {
+            plan["solve"]["loot_search_seconds"] = json!(number(time.as_secs_f32()));
+        }
         plan["unknown_actions"] = json!(refusals);
         let mut checkpoints = BTreeMap::new();
+        let trinket_entries = if settings.loot_preview && alternatives.iter().any(|route| {
+            route.loot.as_ref().is_some_and(|loot| loot.keys().any(|(kind, _)| kind == "trinket"))
+        }) {
+            dd_data::library::json_library_arc(
+                &capture.game.overlay, "trinkets/", ".entries.trinkets.json", "entries",
+            ).ok()
+        } else {
+            None
+        };
         plan["routes"] = Json::Array(alternatives.iter().enumerate().map(|(i, route)| {
                 let score = loot_score(route);
                 let mut tags = route_tags(route, &alternatives[0], i);
@@ -1305,6 +1344,12 @@ impl Session {
                 }
                 let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref(), &mut checkpoints);
                 add_farm_outcome(&mut row, route);
+                if settings.loot_preview && route.ended && let Some(loot) = &route.loot {
+                    row["loot_filter"] = json!(loot_priority::filter_score(
+                        loot, &route.state().input_context.transferred_loot, trinket_entries.as_deref(),
+                        filter_rules.as_ref(), cash_bag.as_ref(),
+                    ));
+                }
                 if i > 0 && alternatives[0].ended {
                     row["rank_reason"] = json!(if i < max_routes && reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
                         loot_band_rank_reason(score, first_loot_score)
@@ -1418,7 +1463,7 @@ impl Session {
             let mut routes = prior.routes.clone();
             for (index, route) in routes.iter_mut().enumerate() {
                 route.reused = true;
-                route.continued_from = Some(index + 1);
+                route.continued_from = Some(prior.selected_rank.unwrap_or(index + 1));
             }
             return (none, routes);
         }
@@ -1446,7 +1491,7 @@ impl Session {
                     updated.supplies = updated.supplies[consumed + 1..].into();
                     continuation.legs.replace_first(Some(Arc::new(updated)));
                     continuation.reused = true;
-                    continuation.continued_from = Some(index + 1);
+                    continuation.continued_from = Some(prior.selected_rank.unwrap_or(index + 1));
                     remaining.push(continuation);
                 }
             }
@@ -1480,7 +1525,7 @@ impl Session {
                 if r.legs.len() > 1 {
                     let mut continuation = r.clone();
                     continuation.reused = true;
-                    continuation.continued_from = Some(index + 1);
+                    continuation.continued_from = Some(prior.selected_rank.unwrap_or(index + 1));
                     continuation.legs.replace_first(None);
                     continuation.lasting = continuation.lasting.saturating_sub(leg.harm.1);
                     continuation.doors = continuation.doors.saturating_sub(leg.harm.2);

@@ -27,6 +27,7 @@ use view::*;
 
 pub enum SearchProgress {
     LootSearch,
+    LootResults,
     FarmFirstRoute(Json),
 }
 
@@ -35,7 +36,9 @@ pub enum SearchProgress {
 pub struct Settings {
     pub loot_preview: bool,
     pub prefer_blood: bool,
-    pub courtyard_loot_tail: bool,
+    // Old worker requests and replay settings may still contain this field.
+    #[serde(rename = "courtyard_loot_tail", skip_serializing, deserialize_with = "ignore_legacy_loot_setting")]
+    _legacy_loot_setting: (),
     #[serde(skip_serializing_if = "farm_segmented_search_is_default")]
     pub farm_segmented_search: bool,
     pub avoid_stall_reinforcements: bool,
@@ -51,6 +54,10 @@ pub struct Settings {
     pub supply_policy: BTreeMap<String, SupplyPolicy>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub heirloom_priority: BTreeSet<Heirloom>,
+}
+
+fn ignore_legacy_loot_setting<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(input).map(drop)
 }
 
 // Preserve the existing plan format for searches at the default width.
@@ -132,7 +139,7 @@ impl Default for Settings {
         Self {
             loot_preview: false,
             prefer_blood: false,
-            courtyard_loot_tail: true,
+            _legacy_loot_setting: (),
             farm_segmented_search: true,
             avoid_stall_reinforcements: false,
             max_routes: 3,
