@@ -58,6 +58,26 @@ pub(super) struct Summary {
     pub round: u32,
 }
 impl Summary {
+    pub(super) fn preserves_heroes(&self, old: &Self) -> bool {
+        self.heroes.len() == old.heroes.len() && old.heroes.iter().all(|before| self.heroes.iter()
+            .find(|after| after.key == before.key).is_some_and(|after|
+                after.hp_tenths >= before.hp_tenths && after.stress <= before.stress
+                && after.remaining_dot_tenths <= before.remaining_dot_tenths
+                && after.lasting.is_subset(&before.lasting)
+                && (!after.dead || before.dead) && (!after.door || before.door)
+                && (!after.affliction || before.affliction)
+                && (!after.view.controlled || before.view.controlled)
+                && (!after.view.captured || before.view.captured)))
+    }
+
+    // Summary uses tenths for both HP and stress. A prisoner or a critically
+    // injured hero takes precedence over a seemingly healthy party total.
+    pub fn exposed(&self) -> bool {
+        self.heroes.iter().any(|h| h.dead || h.door || h.affliction || h.view.captured
+            || h.view.controlled || h.stress >= 850 || h.view.hp_max.is_none_or(|max|
+                f64::from(h.hp_tenths) <= max * 10.0 / 3.0))
+    }
+
     pub fn stress(&self) -> i32 {
         self.heroes.iter().map(|h| h.stress).sum()
     }

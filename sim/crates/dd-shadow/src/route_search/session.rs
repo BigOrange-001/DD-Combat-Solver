@@ -113,6 +113,29 @@ fn eligible_loot_route(route: &Route) -> bool {
         && route.summary.heroes.iter().all(|hero| !hero.door)
 }
 
+fn fully_recovered_loot(route: &Route, initial: &Summary) -> bool {
+    if !eligible_loot_route(route) || route.supply_count() != 0 || route.summary.exposed()
+        || initial.heroes.is_empty() || route.summary.heroes.len() != initial.heroes.len() {
+        return false;
+    }
+    initial.heroes.iter().all(|before| route.summary.heroes.iter()
+        .find(|after| after.key == before.key)
+        .is_some_and(|after| after.stress == 0 && before.view.hp_max.zip(after.view.hp_max)
+            .is_some_and(|(start, end)| f64::from(after.hp_tenths) >= (start.max(end) * 10.0).round())))
+}
+
+fn preserves_reference(route: &Route, reference: &Route, loot_preview: bool) -> bool {
+    let a = route.harm();
+    let b = reference.harm();
+    if a.0 > b.0 || a.1 > b.1 || a.2 > b.2 || a.3 > b.3 || a.4 > b.4
+        || route.supply_count() > reference.supply_count() || !route.summary.preserves_heroes(&reference.summary) {
+        return false;
+    }
+    if !loot_preview { return true; }
+    Outcome::of(route).loot.as_deref().zip(Outcome::of(reference).loot.as_deref())
+        .is_some_and(|(own, old)| old.iter().all(|(item, amount)| own.get(item).copied().unwrap_or(0) >= *amount))
+}
+
 fn order_by_loot_bands(
     order: &mut [usize],
     routes: &[Route],
@@ -848,7 +871,7 @@ impl Session {
         let mut merged = 0;
         let mut farm_checkpoints = 0;
         let farm = state.input_context.farm_wave.is_some();
-        let mut width_used = settings.search_width.get();
+        let mut width_used = if search_more { 1 } else { settings.search_width.get() };
         #[cfg(feature = "long-combat-benchmark")]
         let adaptive_search = !self.frozen_search_policy;
         #[cfg(not(feature = "long-combat-benchmark"))]
@@ -873,7 +896,7 @@ impl Session {
         };
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
         let stable_boss_search = boss && state.steam_qualification.is_some();
-        let memory = MemoryBudget::default();
+        let memory = MemoryBudget::for_battle(farm);
         let search = Search {
             memory: &memory,
             game: &capture.game,
@@ -881,6 +904,7 @@ impl Session {
             settings: &settings,
             boss,
             stable_boss_search,
+            generic_loot: !targeted_tail,
             boss_pressure: false,
             recovery_death_limit: None,
             completion_targets: None,
@@ -888,6 +912,8 @@ impl Session {
             anchor: None,
             adaptive_search,
             widening: false,
+            first_win_only: false,
+            avoid_new_harm: false,
             start,
             budget: if loot_tail { budget - tail_budget } else { budget },
             scale: Scale::Extended(settings.search_width),
@@ -939,6 +965,8 @@ impl Session {
         let mut setup_cuts = 0;
         let mut memory_trims = 0;
         let mut repair_windows = Vec::new();
+        let mut incumbent = None;
+        let mut reward_complete=false;
         if search_more {
             let seed = if stable_boss_search {
                 // The probe sequence changes on a manual recalculation. Seed
@@ -974,7 +1002,8 @@ impl Session {
                 first_finish_published = true;
                 Ok(())
             };
-            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut first_farm_finish)? {
+            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut incumbent, &mut first_farm_finish)? {
+                reward_complete |= phase.reward_complete;
                 attempts += phase.attempts;
                 setup_cuts += phase.setup_cuts;
                 memory_trims += phase.memory_trims;
@@ -1106,7 +1135,7 @@ impl Session {
             )
         });
         let mut order = completed_order(&finished, loot_rules.is_some());
-        let first_loot_band = if loot_rules.is_some() {
+        let mut first_loot_band = if loot_rules.is_some() {
             order_by_loot_bands(&mut order, &finished, loot_score)
         } else {
             0
@@ -1140,10 +1169,67 @@ impl Session {
                 repeated.push(r);
             }
         }
-        let distinct = alternatives.len() + repeated.len();
+        let same_line = |a: &Route, b: &Route| a.legs.last().zip(b.legs.last())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        let uncounted_win = incumbent.as_ref().is_some_and(|(win, _, _)|
+            !alternatives.iter().any(|r| same_line(r, win)));
+        let distinct = alternatives.len() + repeated.len() + usize::from(uncounted_win);
         alternatives.extend(repeated);
         let max_routes = settings.max_routes.clamp(1, 10);
+        let mut reward_slots=0u16;
+        if loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
+            && alternatives.len()>max_routes && alternatives[..max_routes].iter().all(|r|r.safe_ending() && r.loot.is_some())
+            && fully_recovered_loot(&alternatives[0],&initial) {
+            let covers=|idx:usize| (0..max_routes).fold(0u16,|mask,old| {
+                if idx==old || preserves_reference(&alternatives[idx],&alternatives[old],true) {mask | (1u16<<old)} else {mask}
+            });
+            let required=(1u16<<max_routes)-1;
+            let mut chosen=(0..max_routes).collect::<Vec<_>>();
+            let mut masks=(0..max_routes).map(covers).collect::<Vec<_>>();
+            for idx in max_routes..alternatives.len().min(max_routes+256) {
+                let candidate=&alternatives[idx];
+                if !fully_recovered_loot(candidate,&initial)
+                    || chosen.iter().any(|&j|preserves_reference(&alternatives[j],candidate,true)) {continue;}
+                let new_mask=covers(idx);
+                let available=(1..max_routes).rev().find(|&slot|reward_slots & (1u16<<slot)==0
+                    && masks.iter().enumerate().filter(|(i,_)|*i!=slot)
+                       .fold(new_mask,|all,(_,part)|all|part)==required);
+                if let Some(slot)=available {
+                    chosen[slot]=idx;
+                    masks[slot]=new_mask;
+                    reward_slots|=1u16<<slot;
+                }
+            }
+            for (slot,idx) in chosen.into_iter().enumerate() {
+                if idx!=slot {alternatives.swap(slot,idx);}
+            }
+        }
         alternatives.truncate(max_routes);
+        let mut pinned_slot = None;
+        if let Some((win, _, _)) = &incumbent {
+            // Retain the exact scout route even when ordinary ranking removes
+            // it as a near duplicate. With one slot, allow only a verified upgrade.
+            if let Some(index) = alternatives.iter().position(|r| same_line(r, win)) {
+                pinned_slot = Some(index);
+            } else if max_routes > 1 || alternatives.first().is_none_or(|r|
+                !r.ended || !preserves_reference(r, win, settings.loot_preview)) {
+                let index = alternatives.iter().take_while(|r| r.ended).count().min(max_routes - 1);
+                alternatives.truncate(max_routes - 1);
+                alternatives.insert(index, win.clone());
+                first_loot_band = first_loot_band.min(index);
+                reward_slots &= (1u16 << index) - 1;
+                pinned_slot = Some(index);
+            }
+            if let Some(index) = pinned_slot && index > 0
+                && preserves_reference(win, &alternatives[0], settings.loot_preview)
+                && !preserves_reference(&alternatives[0], win, settings.loot_preview)
+            {
+                alternatives[..=index].rotate_right(1);
+                pinned_slot = Some(0);
+                first_loot_band = 0;
+                reward_slots = 0;
+            }
+        }
         for route in &alternatives { hydrate(route)?; }
         let reused = alternatives.iter().any(|r| r.reused);
         let status = if alternatives.first().is_some_and(|r| r.ended) {
@@ -1176,6 +1262,11 @@ impl Session {
         plan["status_reason"] = json!(reason);
         plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),"timelines":attempts,
             "distinct_routes":distinct,"shown":alternatives.len(),"reused":reused,"limits":limits});
+        if let Some((_, elapsed, width)) = incumbent {
+            plan["solve"]["narrow_win"] = json!({"seconds": elapsed.as_secs_f64(),
+                "next_width": width, "kept_at_rank": pinned_slot.map(|i| i + 1)});
+        }
+        if reward_complete {plan["solve"]["pressure_policy"]=json!("sampled_reward_frontier");}
         if memory_trims > 0 { plan["solve"]["frontier_reductions"] = json!(memory_trims); }
         if setup_cuts > 0 { plan["solve"]["expired_setups"] = json!(setup_cuts); }
         if !repair_windows.is_empty() { plan["solve"]["setup_windows"] = json!(repair_windows); }
@@ -1192,7 +1283,7 @@ impl Session {
                 let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref());
                 add_farm_outcome(&mut row, route);
                 if i > 0 && alternatives[0].ended {
-                    row["rank_reason"] = json!(if i < first_loot_band && eligible_loot_route(route) {
+                    row["rank_reason"] = json!(if reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
                         loot_band_rank_reason(score, first_loot_score)
                     } else if first_loot_band > 1 && eligible_loot_route(route) {
                         "按掉血与压力分组，首选所在组优先"

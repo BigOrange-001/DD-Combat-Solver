@@ -14,6 +14,7 @@ pub(super) const MEMORY_LIMIT_REASON: &str = "达到搜索内存预算";
 const DEFAULT_SEARCH_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 pub(super) struct MemoryBudget {
+    farm: bool,
     reached: AtomicBool,
     #[cfg(windows)]
     next_sample_ms: std::sync::atomic::AtomicU64,
@@ -28,6 +29,7 @@ pub(super) struct MemoryBudget {
 impl Default for MemoryBudget {
     fn default() -> Self {
         Self {
+            farm: false,
             reached: AtomicBool::new(false),
             #[cfg(windows)]
             next_sample_ms: std::sync::atomic::AtomicU64::new(0),
@@ -44,6 +46,7 @@ impl Default for MemoryBudget {
 }
 
 impl MemoryBudget {
+    pub(super) fn for_battle(farm:bool)->Self { Self{farm,..Self::default()} }
     fn reached(&self, _elapsed: Duration) -> bool {
         #[cfg(windows)]
         if !self.reached.load(Ordering::Relaxed) {
@@ -54,7 +57,7 @@ impl MemoryBudget {
             {
                 let private = private_memory_bytes();
                 self.peak_private.fetch_max(private, Ordering::Relaxed);
-                if private >= self.search_bytes || (self.system_reserve_bytes > 0
+                if private >= self.search_bytes.saturating_sub(self.farm_reserve()) || (self.system_reserve_bytes > 0
                     && available_system_bytes().is_some_and(|bytes| bytes <= self.system_reserve_bytes))
                 {
                     self.reached.store(true, Ordering::Relaxed);
@@ -98,6 +101,43 @@ impl MemoryBudget {
         }
         #[cfg(not(windows))]
         { width }
+    }
+
+    pub(super) fn allows_cold_opening(&self, _parents: usize) -> bool {
+        #[cfg(windows)] {
+            // Measured cold search peaked near 2.4 MiB per opening slot.
+            // Reserve room for two such layers and for in-flight allocations.
+            let needed = _parents.saturating_mul(5 << 20).saturating_add(128 << 20);
+            let private = private_memory_bytes();
+            return self.search_bytes.saturating_sub(private) >= needed
+                && (self.system_reserve_bytes == 0 || available_system_bytes().is_some_and(|a|
+                    a.saturating_sub(self.system_reserve_bytes) >= needed as u64));
+        }
+        #[cfg(not(windows))] { false }
+    }
+
+    #[cfg(windows)]
+    fn farm_reserve(&self) -> usize {
+        if self.farm {(self.search_bytes/6).min(256 << 20)} else {0}
+    }
+
+    fn farm_width(&self, requested: usize, _cost: usize) -> usize {
+        #[cfg(windows)]
+        {
+            let mut room=self.search_bytes.saturating_sub(private_memory_bytes());
+            if self.system_reserve_bytes>0 {
+                room=room.min(available_system_bytes().unwrap_or(0).saturating_sub(self.system_reserve_bytes) as usize);
+            }
+            let parents=room.saturating_sub(self.farm_reserve())/_cost.max(1);
+            requested.min(parents.max(1))
+        }
+        #[cfg(not(windows))]
+        {requested}
+    }
+
+    fn current_private(&self) -> usize {
+        #[cfg(windows)] {private_memory_bytes()}
+        #[cfg(not(windows))] {0}
     }
 
     fn hit_limit(&self) -> bool {
@@ -210,6 +250,7 @@ pub(super) struct Search<'a> {
     pub settings: &'a Settings,
     pub boss: bool,
     pub stable_boss_search: bool,
+    pub generic_loot: bool,
     pub recovery_death_limit: Option<usize>,
     pub completion_targets: Option<&'a [ActorKey]>,
     pub track_setups: bool,
@@ -217,6 +258,8 @@ pub(super) struct Search<'a> {
     pub boss_pressure: bool,
     pub adaptive_search: bool,
     pub widening: bool,
+    pub first_win_only: bool,
+    pub avoid_new_harm: bool,
     pub start: Instant,
     pub budget: Duration,
     pub scale: Scale,
@@ -530,6 +573,7 @@ impl Search<'_> {
 pub(super) struct Explored {
     pub scale: Scale,
     pub finished: Vec<Route>,
+    pub first_win_at: Option<Duration>,
     pub partial: Vec<Route>,
     pub boundary: Vec<Route>,
     pub time_reason: &'static str,
@@ -541,6 +585,8 @@ pub(super) struct Explored {
     pub pruned: bool,
     pub setup_cuts: usize,
     pub memory_trims: usize,
+    pub reward_complete: bool,
+    pub repair_stalled: bool,
     pub repair_window: Option<(u32, u32)>,
     pub recovery_limited: bool,
     pub widening_memory_limited: bool,
@@ -736,6 +782,91 @@ impl Search<'_> {
         workers: usize,
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
+        incumbent: &mut Option<(Route, Duration, u8)>,
+        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+    ) -> Result<Vec<Explored>, String> {
+        let requested = self.settings.search_width;
+        if !self.adaptive_search || self.settings.round_limit.is_some()
+            || root.state().steam_qualification.is_none() || requested.get() == 1
+        {
+            return self.search_passes(root, workers, seed, cancelled, first_farm_finish);
+        }
+        let one = NonZeroU8::MIN;
+        let farm = root.state().input_context.farm_wave.is_some();
+        let scout = Search {
+            scale: if farm { Scale::Farm(one) } else { Scale::Extended(one) },
+            budget: self.budget / 4,
+            first_win_only: true,
+            ..*self
+        };
+        let first = scout.explore_with_progress(
+            vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+        )?;
+        let mut phases = vec![first];
+        let mut measured_width = one;
+        if phases[0].finished.is_empty() && self.stable_boss_search && !scout.timed_out() {
+            if farm {
+                measured_width = NonZeroU8::new(2).unwrap();
+                let pressure = Search { scale: Scale::Farm(measured_width), boss_pressure: true, ..scout };
+                phases.push(pressure.explore_with_progress(
+                    vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+                )?);
+            } else {
+                scout.complete_long_fight(&root, &[], &mut phases, workers, seed, cancelled)?;
+            }
+        }
+        let mut width = requested;
+        if let Some((win, found_at)) = phases.iter().find_map(|phase|
+            Some((phase.finished.first()?.clone(), phase.first_win_at?))) {
+            // The shared action history is sufficient to reconstruct the incumbent.
+            // Discard unfinished states before estimating what the wider pass can use.
+            for phase in &mut phases {
+                phase.partial.clear();
+                phase.boundary.clear();
+            }
+            // A repair uses its own fixed-size frontier, so its peak does not
+            // scale with the scout multiplier. Size a fresh opening from free memory.
+            let repair = !farm && phases.iter().any(|p| p.repair_window.is_some());
+            let fits = |w| if repair && cfg!(windows) {
+                self.memory.allows_cold_opening(Scale::Extended(w).width(1, false))
+            } else {
+                self.memory.allows_widening(measured_width, w)
+            };
+            while width > measured_width && !fits(width) {
+                width = NonZeroU8::new(width.get() - 1).unwrap();
+            }
+            let can_widen = width > measured_width && !self.timed_out();
+            *incumbent = Some((win, found_at, if can_widen { width.get() } else { 0 }));
+            if !can_widen {
+                phases[0].widening_memory_limited = width == measured_width && width < requested;
+                return Ok(phases);
+            }
+        }
+        if self.timed_out() { return Ok(phases); }
+        let mut settings = self.settings.clone();
+        settings.search_width = width;
+        let wide = Search { settings: &settings, scale: Scale::Extended(width), ..*self };
+        if !farm && self.stable_boss_search
+            && incumbent.as_ref().is_some_and(|(win, _, _)| !win.safe_ending())
+        {
+            let elapsed = self.start.elapsed();
+            let safe = Search { avoid_new_harm: true, track_setups: true,
+                budget: elapsed + self.budget.saturating_sub(elapsed) / 2, ..wide };
+            let pass = safe.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+            let improved = pass.finished.iter().any(Route::safe_ending);
+            phases.push(pass);
+            if improved || self.timed_out() { return Ok(phases); }
+        }
+        phases.extend(wide.search_passes(root, workers, seed, cancelled, first_farm_finish)?);
+        Ok(phases)
+    }
+
+    fn search_passes(
+        &self,
+        root: Route,
+        workers: usize,
+        seed: PruningRng,
+        cancelled: &impl Fn() -> bool,
         first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
         if root.state().input_context.farm_wave.is_some() {
@@ -791,6 +922,9 @@ impl Search<'_> {
         let long_fight = needs_completion && self.settings.search_width.get() > 1;
         if long_fight && !self.timed_out() {
             self.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled)?;
+            if phases.iter().any(|pass|pass.repair_stalled) {
+                return Ok(phases);
+            }
         }
         let mut extra_seed = seed;
         if !boundary.is_empty() && !self.memory.hit_limit() {
@@ -803,6 +937,13 @@ impl Search<'_> {
             }
             let resumed = Search { track_setups: long_fight, recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..*self };
             phases.push(resumed.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
+        }
+        if widen && steam && self.generic_loot && self.settings.loot_preview
+            && !root.summary.exposed() && root.summary.heroes.iter().all(|h|h.stress==0
+                && h.view.hp_max.is_some_and(|max|f64::from(h.hp_tenths)>=(10.0*max).round()))
+            && phases.iter().all(|p|!p.timed_out) && self.sampled_rewards(&phases,&root) {
+            phases[0].reward_complete=true;
+            return Ok(phases);
         }
         if widen && !self.memory.hit_limit() {
             let limit = recovery_limit(&phases, false).map(|(deaths, _)| deaths);
@@ -866,6 +1007,32 @@ impl Search<'_> {
         Ok(phases)
     }
 
+    fn sampled_rewards(&self, phases:&[Explored], root:&Route)->bool {
+        let mut full=BTreeSet::new();
+        let mut counts=BTreeMap::<Loot,u8>::new();
+        let mut other=BTreeMap::<Loot,Vec<&Route>>::new();
+        for r in phases.iter().flat_map(|p|&p.finished).filter(|r|r.safe_ending()) {
+            let (Some(items),Some(inv))=(&r.loot,&r.loot_inventory) else {return false};
+            let net=newly_earned_loot(items,&inv.transferred).into_owned();
+            let count=counts.entry(net.clone()).or_default();
+            *count=count.saturating_add(1);
+            if fully_recovered_loot(r,&root.summary) {full.insert(net);}
+            else {other.entry(net).or_default().push(r);}
+        }
+        let goal=2*self.settings.max_routes.clamp(1,10);
+        let covers=|a:&Loot,b:&Loot|b.iter().all(|(k,v)|a.get(k).copied().unwrap_or(0)>=*v);
+        if counts.values().filter(|&&n|n<4).take(2).count()>1 {return false;}
+        if full.len()<goal || full.iter().filter(|old|!full.iter().any(|got|got!=*old && covers(got,old))).take(goal).count()<goal {
+            return false;
+        }
+        other.retain(|old,_|!full.iter().any(|got|covers(got,old)));
+        if other.is_empty() {return true;}
+        if other.len()!=1 {return false;}
+        let Ok(rules)=loot_priority::Rules::load(self.game,root.state()) else {return false};
+        other.into_values().flatten().all(|r|rules.evaluate(r.loot_inventory.as_ref().unwrap(),
+            r.loot.as_ref().unwrap(),self.settings)==loot_priority::Score::default())
+    }
+
     fn complete_long_fight(
         &self,
         root: &Route,
@@ -883,6 +1050,9 @@ impl Search<'_> {
         phases.push(completion.explore(vec![root.clone()], workers, seed, false, cancelled)?);
         let elapsed = self.start.elapsed();
         let repair_deadline = elapsed + self.budget.saturating_sub(elapsed) / 3;
+        let tight_boss = self.stable_boss_search && self.generic_loot
+            && root.summary.enemies == 1 && root.summary.enemy_hp > root.summary.hp()
+            && !self.memory.allows_cold_opening(self.scale.width(1,false).saturating_mul(2));
         let mut tried = Vec::new();
         while tried.len() < 3 && self.start.elapsed() < repair_deadline && !self.memory.hit_limit() {
             let incumbent = phases.iter().flat_map(|p| &p.finished).min_by_key(|r| rank(r));
@@ -892,9 +1062,27 @@ impl Search<'_> {
             }));
             let Some(route) = promising else { break };
             let Some((prefix, anchor)) = repair_start(self, root, route, &targets, &tried, cancelled)? else { break };
+            let previous = incumbent.map(|route|route.harm());
             let repair = Search { anchor: Some(&anchor), budget: repair_deadline, ..completion };
             phases.push(repair.explore(vec![prefix], workers, seed, false, cancelled)?);
             tried.push(anchor);
+            // Stop spending reserve when a full local repair of a costly win
+            // produces only strictly worse irreversible outcomes.
+            if tight_boss && let Some(best) = previous
+                && best.0 == 0 && best != (0,0,0,0,0)
+                && phases.iter().flat_map(|p|&p.finished).any(|r|r.harm()==best
+                    && (!self.settings.loot_preview || r.loot.is_some()))
+                && let Some(pass)=phases.last_mut()
+                && !pass.timed_out && pass.memory_trims==0
+                && pass.repair_window.is_some_and(|(a,b)|b.saturating_sub(a)>=SETUP_ROUNDS)
+                && !pass.finished.is_empty() && pass.finished.iter().all(|r|{
+                    let h=r.harm();
+                    h!=best && h.0>=best.0 && h.1>=best.1 && h.2>=best.2
+                        && h.3>=best.3 && h.4>=best.4
+                }) {
+                pass.repair_stalled=true;
+                break;
+            }
         }
         Ok(())
     }
@@ -944,6 +1132,7 @@ impl Search<'_> {
         let mut finished = Vec::new();
         let mut best_earlier_finish: Option<Route> = None;
         let mut farm_finish_reported = false;
+        let mut first_win_at = None;
         let mut partial = Vec::new();
         let mut deferred = Vec::new();
         let mut refusals = BTreeSet::new();
@@ -951,15 +1140,27 @@ impl Search<'_> {
         let steam = self.adaptive_search
             && frontier.first().is_some_and(|route| route.state().steam_qualification.is_some());
         let regulate_width = steam && !farm && !capped;
+        let regulate_farm=steam && farm && !capped;
+        // Reserve two simultaneous expansions for each slot. Update the
+        // estimate from the largest observed per-parent allocation in this pass.
+        let mut farm_parent_cost=1usize<<20;
         let mut attempts = 0;
         let mut merged = 0;
         let mut opening_pruned = BTreeSet::new();
         let mut pruned = false;
         let mut depth_limited = false;
         let mut timed_out = false;
-        while !frontier.is_empty() {
+        'layers: while !frontier.is_empty() {
             let mut next = Vec::new();
-            for (route, expansion) in self.layer(frontier, workers, cancelled)? {
+            let parents=frontier.len();
+            let before=if regulate_farm {self.memory.current_private()} else {0};
+            let expanded=self.layer(frontier,workers,cancelled)?;
+            if regulate_farm {
+                let bytes=self.memory.current_private().saturating_sub(before);
+                let burst=bytes.div_ceil(parents.max(1)).saturating_mul(2);
+                farm_parent_cost=farm_parent_cost.max(burst);
+            }
+            for (route, expansion) in expanded {
                 let (children, reasons) = match expansion {
                     Expansion::RecoveryLimit | Expansion::RoundLimit => continue,
                     Expansion::DepthLimit => {
@@ -1027,6 +1228,9 @@ impl Search<'_> {
                     .map(|r| (r.summary.round, r.summary.battle_loss()))
                     .min_by_key(|&(round, loss)| (loss, round));
                 for mut child in children {
+                    if self.avoid_new_harm && child.harm() > route.harm() {
+                        continue;
+                    }
                     if let Some(anchor) = self.anchor {
                         let last = child.legs.last().expect("expanded child has a leg");
                         child.played_anchor |= last.round == anchor.round && last.actor == anchor.actor
@@ -1046,6 +1250,11 @@ impl Search<'_> {
                             }
                             safe_ending_found |= child.safe_ending();
                             finished.push(child.archived());
+                            if self.first_win_only {
+                                first_win_at = Some(self.start.elapsed());
+                                pruned = true;
+                                break 'layers;
+                            }
                         }
                         continue;
                     }
@@ -1076,6 +1285,15 @@ impl Search<'_> {
             }
             // Delayed high-risk alternatives otherwise accumulate full battle states
             // across every layer. Keep a bounded reserve for unresolved long fights.
+            if regulate_farm && deferred.len()>deferred_width {
+                let cap=self.memory.farm_width(deferred_width*4,farm_parent_cost);
+                if cap<deferred_width*4 && deferred.len()>2*cap {
+                    let pending=std::mem::take(&mut deferred);
+                    deferred=retain(pending,cap,true,false,steam,self.boss_pressure,self.track_setups,&mut reserve_rng);
+                    memory_trims+=1;
+                    pruned=true;
+                }
+            }
             if regulate_width && deferred.len() > 2 * deferred_width {
                 let reserve = self.memory.affordable_width(deferred_width * 8);
                 if reserve < deferred_width * 8 && deferred.len() > 2 * reserve {
@@ -1145,7 +1363,7 @@ impl Search<'_> {
                 next.into_iter().partition(|r| r.tail.is_none());
             let depth = early.first().map_or(0, |r| r.legs.len());
             let requested_width = self.scale.width(depth, !boss && finished.is_empty());
-            let width = if regulate_width { self.memory.affordable_width(requested_width) } else { requested_width };
+            let width = if regulate_farm { self.memory.farm_width(requested_width,farm_parent_cost) } else if regulate_width { self.memory.affordable_width(requested_width) } else {requested_width};
             if width < requested_width { memory_trims += 1; }
             let requested_tail = self.scale.recovery_width(early.is_empty());
             let tail_width = if regulate_width { self.memory.affordable_width(requested_tail) } else { requested_tail };
@@ -1197,7 +1415,7 @@ impl Search<'_> {
                 frontier = retain(candidates, deferred_width, false, false, steam, self.boss_pressure, self.track_setups, &mut rng);
             }
         }
-        if !deferred.is_empty() && !safe_ending_found {
+        if !deferred.is_empty() && !safe_ending_found && !(self.first_win_only && !finished.is_empty()) {
             timed_out = true;
             for route in deferred {
                 save_partial(&mut partial, route, self.time_reason());
@@ -1207,6 +1425,7 @@ impl Search<'_> {
             finished.push(ending);
         }
         Ok(Explored {
+            first_win_at,
             scale: self.scale,
             finished,
             partial,
@@ -1220,6 +1439,8 @@ impl Search<'_> {
             pruned,
             setup_cuts,
             memory_trims,
+            reward_complete: false,
+            repair_stalled: false,
             repair_window,
             recovery_limited: self.recovery_death_limit.is_some(),
             widening_memory_limited: false,
