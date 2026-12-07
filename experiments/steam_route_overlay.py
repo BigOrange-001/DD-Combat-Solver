@@ -34,7 +34,7 @@ from steam_live_snapshot import (
     K, SoloMemory, captured_skill_use_count, read_decision, read_hero_turn,
     route_search_snapshot_key, running_darkest_images,
 )
-from steam_save_observer import copy_in_memory, find_steam_game, read_saved_fields, select_folder, steam_install
+from steam_save_observer import copy_in_memory, file_id, find_steam_game, read_saved_fields, select_folder, steam_install
 
 BUNDLED = getattr(sys, "frozen", False)
 DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DD Combat Solver" if BUNDLED else ROOT
@@ -207,16 +207,24 @@ def record_playback_capture(path, witnessed, pid, sequence, playback, phase, tur
             reason=reason, phase=phase, stage=playback.stage, step=playback.index + 1, turn=turn)
 
 
-def playback_profile(profile):
+def playback_profile(profile, cache=None):
     if profile is None:
         return {}
     names = ("game", "raid", "roster", "map", "upgrades", "town")
     paths = [profile / f"persist.{name}.json" for name in names]
     try:
-        present = [path for path in paths if path.is_file()]
-        identities = [(p.stat().st_mtime_ns, p.stat().st_size) for p in present]
-        result = {p.name: copy_in_memory(p) for p in present}
-        if identities == [(p.stat().st_mtime_ns, p.stat().st_size) for p in present]:
+        def identities():
+            return {path: file_id(path) for path in paths if path.is_file()}
+
+        before = identities()
+        result = {}
+        for path, identity in before.items():
+            prior = cache.get(path) if cache is not None else None
+            result[path.name] = prior[1] if prior and prior[0] == identity else copy_in_memory(path)
+        if before == identities():
+            if cache is not None:
+                cache.clear()
+                cache.update((path, (identity, result[path.name])) for path, identity in before.items())
             return result
     except (OSError, ValueError):
         pass
@@ -542,6 +550,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
             deadline = time.monotonic() + capture_timeout
             profile = explicit_profile
             profile_root = None
+            profile_cache = {}
             warmed = None
             next_profile_scan = 0
             reported_hud = False
@@ -592,6 +601,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                 if (probe or verify_window) and now >= deadline:
                     raise RuntimeError(f"未在 {capture_timeout} 秒内获得当前实机决策的求解结果。")
                 decision = sample = None
+                awaiting_verification = False
                 hero_turn = None
                 root, phase = None, None
                 try:
@@ -634,7 +644,20 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                     else loot_progress or "planning",
                                     live_turn=preview_turn,
                                     search_request=sequence if pending is not None and not requested_playback else None))
-                        if playback is None or start_request is not None or not playback.wait_for_native_action(hero_turn):
+                        # A pending verifier owns its snapshot. The completion callback wakes us;
+                        # capture again before consuming its answer or dispatching another action.
+                        awaiting_verification = (playback is not None and server.settings["fast_finish"]
+                            and pending is not None and not pending.done() and requested_playback is playback
+                            and requested_position == (playback.index, playback.stage)
+                            and requested.generation == generation and root == playback.root
+                            and hero_turn is not None and not hero_turn.get("friendly_refusal")
+                            and hero_turn["round"] == requested_sample[2]["battle"]["round"]
+                            and hero_turn["cursor"] == requested_sample[2]["battle"]["cursor"]
+                            and hero_turn["actor_guid"] == requested_sample[2]["selection"]["actor_guid"]
+                            and phase == requested_sample[2]["selection"]["phase"]
+                            and hero_turn["selected_skill"] == requested_sample[2]["selection"]["selected_skill"])
+                        if not awaiting_verification and (playback is None or start_request is not None
+                                or not playback.wait_for_native_action(hero_turn)):
                             needs_pass = playback is None or playback.needs_pass_button()
                             sample = read_decision(memory, pass_button=needs_pass)
                             if struct.unpack_from("<Q", sample[0], 40)[0] != battle_root:
@@ -718,7 +741,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         except (OSError, ValueError):
                             pass
                 observed_at = time.monotonic()
-                if decision != candidate:
+                if not awaiting_verification and decision != candidate:
                     candidate, candidate_since = decision, observed_at
                 if start_request is not None:
                     expected, route, requested_root = start_request
@@ -732,7 +755,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 raise ValueError("当前行动已更换，请重新选择路线。")
                             playback = Playback(route, root, decision.settings["search_seconds"],
                                                 decision.settings["supply_policy"],
-                                                profile_snapshot=lambda: playback_profile(profile),
+                                                profile_snapshot=lambda: playback_profile(profile, profile_cache),
                                                 source_decision=source)
                             visible = dict(visible, routes=[route], solve=dict(visible["solve"], shown=1))
                             server.publish(visible["status"], data=visible)

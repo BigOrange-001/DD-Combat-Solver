@@ -534,7 +534,7 @@ impl Session {
                 .ok_or("所选补给当前不可用")?;
             let mut after = state.clone();
             supply.apply(&mut after, game)?;
-            view::execution_checkpoint(&after).playback
+            view::playback_hash(&after)
         } else {
             let target = if kind == "skill" { &step["aim"] } else { &step["targets"][0] };
             let same_target = |key: &ActorKey| {
@@ -579,7 +579,7 @@ impl Session {
             }
             proof["replayed"] = json!({"keep_selected":keep_selected,
                 "selected_seeds":leg.playback().steps[0]["selected_seeds"], "selection_phase":state.context.phase});
-            view::execution_checkpoint(&leg.playback().after).playback
+            view::playback_hash(&leg.playback().after)
         };
         if expected["after"] != outcome {
             return Err("已选操作后的战斗状态或随机数与原路线不同".into());
@@ -612,9 +612,27 @@ impl Session {
         &mut self, capture: &Capture, expected: &[String], settings: &Settings,
         model: &str, previous_published: Option<&str>,
     ) -> Result<Option<Json>, String> {
-        let Some(mut verified) = Self::verify_playback_checkpoint(capture, expected) else {
+        let Some(verified) = Self::verify_playback_checkpoint(capture, expected) else {
             return Ok(None);
         };
+        self.advance_verified_playback(capture, verified, settings, model, previous_published).map(Some)
+    }
+
+    /// The worker already verified the entire interval from this exact capture.
+    pub fn advance_replayed_playback(
+        &mut self, capture: &Capture, proof: &Json, expected: &[String], settings: &Settings,
+        model: &str, previous_published: Option<&str>,
+    ) -> Result<Option<Json>, String> {
+        if !expected.iter().any(|id| proof["battle"]["checkpoint"] == id.as_str()) {
+            return Ok(None);
+        }
+        self.advance_verified_playback(capture, proof.clone(), settings, model, previous_published).map(Some)
+    }
+
+    fn advance_verified_playback(
+        &mut self, capture: &Capture, mut verified: Json, settings: &Settings, model: &str,
+        previous_published: Option<&str>,
+    ) -> Result<Json, String> {
         let identity = crate::preview006::identity(capture, &SkillSelection::SelectSkill, model)?;
         self.acknowledge(previous_published);
         let (_, routes) = self.compare(capture, &identity, settings, previous_published, None, None, None);
@@ -622,7 +640,7 @@ impl Session {
             verified["battle"]["decision_id"] = json!(identity.snapshot_key);
             self.remember(capture, identity, settings.clone(), routes);
         }
-        Ok(Some(verified))
+        Ok(verified)
     }
 
     fn remember(&mut self, capture: &Capture, identity: crate::preview006::DecisionIdentity, settings: Settings, routes: Vec<Route>) {
@@ -1585,8 +1603,10 @@ impl Session {
         }
         let mut matched = false;
         let mut remaining = Vec::new();
-        if capture.state.steam_qualification.is_some() {
-            let actual_checkpoint = super::view::execution_checkpoint(&capture.state).playback;
+        if capture.state.steam_qualification.is_some() && prior.routes.iter().any(|route|
+            route.legs.first().and_then(|leg| leg.playback().steps.first()).is_some_and(|step| step["kind"] == "item"))
+        {
+            let actual_checkpoint = view::playback_hash(&capture.state);
             for (index, route) in prior.routes.iter().enumerate() {
                 let leg = route.legs.first().unwrap();
                 let consumed = leg.playback().steps.iter().take_while(|step| step["kind"] == "item")

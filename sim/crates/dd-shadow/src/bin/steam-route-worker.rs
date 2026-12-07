@@ -142,12 +142,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if !cancel.exists() && !decision.expected_checkpoints.is_empty()
-                && let Some(mut checkpoint) = routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
-                    &decision.settings, &model, decision.previous_published.as_deref())?
-            {
-                if let Some(proof) = proof {
-                    checkpoint["replayed"] = proof["replayed"].clone();
+                && let Some(checkpoint) = match &proof {
+                    Some(replayed) => routes.advance_replayed_playback(&capture, replayed, &decision.expected_checkpoints,
+                        &decision.settings, &model, decision.previous_published.as_deref())?,
+                    None => routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
+                        &decision.settings, &model, decision.previous_published.as_deref())?,
                 }
+            {
                 return Ok(json!({"status":"snapshot_checkpoint", "sequence":decision.sequence,
                     "checkpoint":checkpoint}));
             }

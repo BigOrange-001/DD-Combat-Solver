@@ -793,10 +793,11 @@ pub(super) struct ExecutionCheckpoint {
     phase: u32,
 }
 
-pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint {
-    let digest = |value: &Json| format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
-    let mut state = checkpoint(battle);
-    let exact = digest(&state);
+fn digest(value: &Json) -> String {
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+fn normalize_playback_state(battle: &BattleState, state: &mut Json) {
     if battle.steam_qualification.is_some() {
         // Native Buff keys are local allocation IDs. Rebuilding selection
         // Buffs can advance the allocator even after those rows are gone.
@@ -818,6 +819,18 @@ pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint 
             values.insert("buffs".into(), json!(ordered));
         }
     }
+}
+
+pub(super) fn playback_hash(battle: &BattleState) -> String {
+    let mut state = checkpoint(battle);
+    normalize_playback_state(battle, &mut state);
+    digest(&state)
+}
+
+pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint {
+    let mut state = checkpoint(battle);
+    let exact = digest(&state);
+    normalize_playback_state(battle, &mut state);
     let playback = digest(&state);
     let supplies = state.as_object_mut().unwrap().remove("inventory");
     let details = json!({"combat":digest(&state), "supplies":supplies, "rng":state["rng"],

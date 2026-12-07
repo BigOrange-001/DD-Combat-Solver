@@ -475,9 +475,11 @@ class Playback:
 
     def needs_pass_button(self):
         index = self.index + (self.stage == "settling")
-        for _, step, _ in self.actions[index:]:
+        while index < len(self.actions):
+            step = self.actions[index][1]
             if step["kind"] != "item":
                 return step["kind"] == "pass"
+            index += 1
         return False
 
     def expected_checkpoints(self, turn, phase=None):
