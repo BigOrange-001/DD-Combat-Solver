@@ -978,6 +978,10 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                          (hero_turn is None or not playback.settlement_observed(hero_turn)))
                             speed = FAST_INPUT_SPEED if input_phase and not resolving else FAST_EFFECT_SPEED
                         combat_speed.update(speed, root if can_accelerate else None)
+                        if fast_finish:
+                            elapsed = hud.target_duration_ms()
+                            if elapsed is not None:
+                                playback.last_target_ms = elapsed
                         if rejection is not None and settled:
                             difference = playback.checkpoint_difference(
                                 hero_turn, rejection.get("actual"), expected_checkpoints, rejection.get("reason"))
@@ -988,7 +992,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 message = f'{rejection.get("reason") or "当前行动点校验未通过"}，自动执行已暂停。'
                         else:
                             message = None if phase is None else playback.tick(
-                                memory, hud, root, phase, now, sample if decision else None, checkpoint_plan)
+                                memory, hud, root, phase, now, sample if decision else None, checkpoint_plan, fast_finish)
                             # TARGET/PASS is now queued. Accelerate its first animation frame
                             # without waiting another controller poll for a phase transition.
                             if (fast_finish and can_accelerate and speed == FAST_INPUT_SPEED
@@ -1050,7 +1054,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if (fast_finish and playback.stage != "manual_item" and not playback.manual_boss_target
                                 and playback.select_retry_deadline is None):
                             round_no = playback.actions[playback.index][0]["round"]
-                            server.set_auto(True, f"飞速打完 · 第 {round_no} 回合")
+                            timing = (f" · 上次点目标到可出手 {playback.last_target_ms:.1f} ms"
+                                      if playback.last_target_ms is not None else "")
+                            server.set_auto(True, f"飞速打完 · 第 {round_no} 回合{timing}")
                         else:
                             server.set_auto(True, playback.progress(hero_turn))
                 if settlement is not None:

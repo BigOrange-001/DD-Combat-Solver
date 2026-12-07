@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <GL/gl.h>
+#include <intrin.h>
 #include <cstddef>
 #include <cstring>
 #include "file_hash.h"
@@ -192,7 +193,82 @@ bool Execute(const NativeAction& action, ActionResult& failure) {
     return false;
 }
 
-void DispatchNativeAction() {
+struct PresentationWindow {
+    void* caller;
+    BYTE* root;
+    ULONGLONG actor;
+    DWORD round, cursor;
+    LONGLONG start, lastPresent, frequency;
+    unsigned deferred;
+};
+PresentationWindow batch{};
+
+void BeginPresentationWindow(const NativeAction& action, void* caller) {
+    LARGE_INTEGER now{}, frequency{};
+    if (action.kind == 2 && action.side == 1 && action.slot == 1 &&
+        QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&now)) {
+        batch = {caller, reinterpret_cast<BYTE*>(action.root), action.actor, action.round, action.cursor,
+                 now.QuadPart, now.QuadPart, frequency.QuadPart, 0};
+    }
+}
+
+bool DeferPresentation(void* caller) {
+    if (!batch.root) return false;
+    auto base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    LARGE_INTEGER now{};
+    // Only coalesce the normal frame-loop swap. Event polling, deferred object
+    // destruction, clock updates and the next complete game tick still run.
+    if (caller != batch.caller || !Enabled() || GetForegroundWindow() != window ||
+        GetAsyncKeyState(VK_ESCAPE) < 0 || shared->action.targetMicros != -1 ||
+        !QueryPerformanceCounter(&now) || now.QuadPart - batch.start >= batch.frequency) {
+        batch = {};
+        return false;
+    }
+    __try {
+        auto root = Read<BYTE*>(base, 0x118e2c8);
+        if (root != batch.root || !Read<BYTE*>(root, 0x52c0)) {
+            batch = {};
+            return false;
+        }
+        const DWORD phase = Read<DWORD>(root, 0x4b20);
+        if (phase == 29 || phase == 30) {
+            auto hero = Read<BYTE*>(root, 0x438);
+            const DWORD cursor = Read<DWORD>(root, 0x4938);
+            const DWORD round = Read<DWORD>(root, 0x4940);
+            if (hero && (reinterpret_cast<ULONGLONG>(hero) != batch.actor ||
+                         round != batch.round || cursor != batch.cursor) &&
+                hero == Read<BYTE*>(root, 0x4968) && !Read<ULONGLONG>(root, 0x4b24) &&
+                !root[0x4b7a] && PartyContains(root, 8, hero)) {
+                const auto queue = Read<uintptr_t>(root, 0x48b8), end = Read<uintptr_t>(root, 0x48c0);
+                if (queue && end >= queue && end - queue <= 32 * 24 && (end - queue) % 24 == 0 &&
+                    cursor < (end - queue) / 24 && *reinterpret_cast<BYTE**>(queue + cursor * 24) == hero) {
+                    const auto us = (now.QuadPart - batch.start) * 1000000 / batch.frequency;
+                    InterlockedCompareExchange(&shared->action.targetMicros, static_cast<LONG>(us), -1);
+                }
+                batch = {};
+                return false;
+            }
+            // The callback already queued this target, but phase 30 lasts
+            // until the following update. A cleared queue or same-turn refusal
+            // is interactive and must be presented immediately.
+            if (phase != 30 || !hero || reinterpret_cast<ULONGLONG>(hero) != batch.actor ||
+                round != batch.round || cursor != batch.cursor ||
+                Read<BYTE*>(hero, 0x8f0) == Read<BYTE*>(hero, 0x8f8)) return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        batch = {};
+        return false;
+    }
+    if (batch.deferred < 16 && (now.QuadPart - batch.lastPresent) * 1000 < batch.frequency * 40) {
+        ++batch.deferred;
+        return true;
+    }
+    batch.lastPresent = now.QuadPart;
+    batch.deferred = 0;
+    return false;
+}
+
+void DispatchNativeAction(void* caller) {
     if (!shared || !actionMutex || InterlockedCompareExchange(&shared->action.state, 0, 0) != 1) return;
     const DWORD locked = WaitForSingleObject(actionMutex, 0);
     if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) return;
@@ -210,7 +286,11 @@ void DispatchNativeAction() {
             window && GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId() &&
             !cancel && GetTickCount() - shared->frame.tick < 2500) {
             result = Rejected;
-            if (Execute(command, result)) result = Accepted;
+            batch = {};
+            if (Execute(command, result)) {
+                result = Accepted;
+                BeginPresentationWindow(command, caller);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Deny("route HUD: native action raised an exception");

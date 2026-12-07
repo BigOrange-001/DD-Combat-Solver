@@ -8,7 +8,7 @@ struct PointerEvent { LONG serial; int kind, x, y, delta; };
 struct Frame { LONG sequence; int width, height; RECT panel, grip; DWORD tick; };
 struct NativeAction {
     LONG state;
-    DWORD reserved;
+    LONG targetMicros;  // -1 while armed, positive on the next verified hero input.
     ULONGLONG expires, root, actor, target, skill, selected;
     DWORD pid, kind, phase, round, cursor, battleSeed, rulesSeed, torch, slot, side;
 };
@@ -22,7 +22,8 @@ struct Feed {
 };
 static_assert(sizeof(Frame) == 48 && offsetof(Feed, rgba) == 2612);
 static_assert(offsetof(Feed, action) == 3833016 && sizeof(NativeAction) == 96);
-void DispatchNativeAction();
+void DispatchNativeAction(void* caller);
+bool DeferPresentation(void* caller);
 Feed* shared = nullptr;
 HANDLE mapping = nullptr;
 Frame displayed{};
@@ -234,8 +235,14 @@ void Draw() {
 }
 
 void Swap(void* windowArgument) {
-    Draw();
-    original(windowArgument);
-    DispatchNativeAction();
+    void* caller = _ReturnAddress();
+    // Pick up an armed target before a potentially blocking buffer swap.
+    if (shared && shared->action.state == 1 && shared->action.targetMicros == -1)
+        DispatchNativeAction(caller);
+    if (!DeferPresentation(caller)) {
+        Draw();
+        original(windowArgument);
+    }
+    DispatchNativeAction(caller);
 }
 } // namespace route_hud
