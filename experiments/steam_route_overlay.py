@@ -52,6 +52,9 @@ DECISION_SETTLE = .45
 SEARCH_CHANGE_SETTLE = 2.0
 PLAYBACK_SETTLE = .05
 PLAYBACK_POLL = .02
+FAST_INPUT_POLL = .005
+FAST_EFFECT_SPEED = 100
+FAST_INPUT_SPEED = 20
 BOUNDARY_GRACE = .65
 
 
@@ -659,6 +662,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                         raise ValueError("跳过回合按钮暂未通过采集核对。")
                             settings = read_settings(server.settings if server else saved_settings)
                             settings.pop("combat_speed")
+                            settings.pop("fast_finish")
                             default_reinforcements = settings.pop("default_reinforcements")
                             stall_rule = server.stall_rule if server is not None else None
                             avoid_reinforcements = (
@@ -934,11 +938,16 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                 if combat_speed is not None and playback is None:
                     combat_speed.restore()
                 finished_route = None
+                fast_finish = playback is not None and server.settings["fast_finish"]
+                input_phase = phase in (SELECT_SKILL_PHASE, SELECT_TARGET_PHASE)
                 if playback is not None:
                     try:
                         can_accelerate = (phase and root == playback.root
                                           and playback.stage != "manual_item" and not playback.manual_boss_target)
-                        combat_speed.update(server.settings["combat_speed"], root if can_accelerate else None)
+                        speed = server.settings["combat_speed"]
+                        if fast_finish:
+                            speed = FAST_INPUT_SPEED if input_phase else FAST_EFFECT_SPEED
+                        combat_speed.update(speed, root if can_accelerate else None)
                         if rejection is not None and settled:
                             difference = playback.checkpoint_difference(
                                 hero_turn, rejection.get("actual"), expected_checkpoints, rejection.get("reason"))
@@ -1002,7 +1011,12 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                     else:
                         if playback.stage == "manual_item" or playback.manual_boss_target:
                             combat_speed.restore()
-                        server.set_auto(True, playback.progress(hero_turn))
+                        if (fast_finish and playback.stage != "manual_item" and not playback.manual_boss_target
+                                and playback.select_retry_deadline is None):
+                            round_no = playback.actions[playback.index][0]["round"]
+                            server.set_auto(True, f"飞速打完 · 第 {round_no} 回合")
+                        else:
+                            server.set_auto(True, playback.progress(hero_turn))
                 if settlement is not None:
                     try:
                         settlement.observe(memory, root, phase, profile, sample, finished_route, visible, now)
@@ -1016,7 +1030,11 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         output({"renderer_displayed": True, "status": published["status"],
                                 "recommendation_displayed": bool(published.get("routes"))})
                         return 0 if published["status"] == "ready" else 4
-                wake.wait(PLAYBACK_POLL if playback is not None else .15)
+                poll = PLAYBACK_POLL if playback is not None else .15
+                if (fast_finish and input_phase and playback is not None and pending is None
+                        and playback.stage in ("selecting", "targeting") and not playback.manual_boss_target):
+                    poll = FAST_INPUT_POLL
+                wake.wait(poll)
             return (overlay.returncode or 0) if overlay else (0 if hud else 4)
         finally:
             if combat_speed is not None and running(memory):

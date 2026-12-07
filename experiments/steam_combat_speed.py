@@ -69,7 +69,8 @@ class CombatSpeed:
         if self.applied is not None and current != self.applied:
             self.original = self.applied = None
             raise ValueError("游戏已更改时间倍率。")
-        target = struct.pack("<f", speed / min(2.0, max(0.05, rule)))
+        # The next tick validates this same engine-scale bound.
+        target = struct.pack("<f", min(400.0, speed / min(2.0, max(0.05, rule))))
         if current != target:
             if self.original is None:
                 self.original = current

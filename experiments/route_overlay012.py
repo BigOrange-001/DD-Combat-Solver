@@ -18,7 +18,7 @@ SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
 DEFAULTS = {"reverse_targets": None, "reverse_courtyard": False, "loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
-            "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
+            "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None, "fast_finish": False,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
 
@@ -30,6 +30,7 @@ def read_settings(value):
     # Accept profiles saved before courtyard drops joined the common search.
     value.pop("courtyard_loot_tail", None)
     if (type(value["loot_preview"]) is not bool
+            or type(value["fast_finish"]) is not bool
             or type(value["reverse_courtyard"]) is not bool
             or type(value["prefer_blood"]) is not bool
             or type(value["default_reinforcements"]) is not bool

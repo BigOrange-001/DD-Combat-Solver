@@ -382,8 +382,9 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
           <label>搜索耗时上限 <input type="range" id="search-seconds" min="30" max="300" step="1" value="60">
             <output id="search-time" for="search-seconds" class="gold">1 分钟</output></label>
           <label><input type="checkbox" id="farm-segmented-search" checked> 农庄分段搜索</label>
-          <fieldset id="combat-speed-setting" hidden><legend>战斗倍速（仅自动执行）</legend>
-            <label><input type="checkbox" id="combat-speed-enabled"> 自定义</label>
+          <fieldset id="combat-speed-setting" hidden><legend>自动执行速度</legend>
+            <label title="优先快进战斗演出，行动点核对后立即继续"><input type="checkbox" id="fast-finish"> 飞速打完</label>
+            <label><input type="checkbox" id="combat-speed-enabled"> 自定义倍速</label>
             <label><input type="range" id="combat-speed" aria-label="战斗倍速" min="1" max="20" step="1" value="2" disabled>
               <output id="combat-speed-value" for="combat-speed" class="gold">跟随游戏</output></label>
           </fieldset>
@@ -1409,6 +1410,7 @@ async function saveSettings(){
   desired={reverse_targets:wishApplied,reverse_courtyard:reverse,loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
     search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
     farm_segmented_search:$('farm-segmented-search').checked,
+    fast_finish:IN_GAME?$('fast-finish').checked:!!plan?.settings?.fast_finish,
     combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
     supply_policy:Object.fromEntries(supplyPolicy),
     heirloom_priority:heirloomControls.filter(input=>input.checked).map(input=>input.value)};
@@ -1460,9 +1462,12 @@ function updateSearchTime(){
 $('search-seconds').oninput=updateSearchTime;$('search-seconds').onchange=saveSettings;
 function updateCombatSpeed(){
   const enabled=$('combat-speed-enabled').checked,slider=$('combat-speed');
-  slider.disabled=!enabled;
+  const fast=$('fast-finish').checked;
+  $('combat-speed-enabled').disabled=fast;
+  slider.disabled=fast||!enabled;
   $('combat-speed-value').value=enabled?slider.value+' 倍':'跟随游戏';
 }
+$('fast-finish').onchange=()=>{updateCombatSpeed();saveSettings()};
 $('combat-speed-enabled').onchange=()=>{updateCombatSpeed();saveSettings()};
 $('combat-speed').oninput=updateCombatSpeed;
 $('combat-speed').onchange=saveSettings;
@@ -1576,6 +1581,7 @@ async function refresh(){
         $('search-seconds').value=next.settings.search_seconds??60;
         updateSearchTime();
         if(IN_GAME&&!$('combat-speed').matches(':active')){
+          $('fast-finish').checked=!!next.settings.fast_finish;
           const speed=next.settings.combat_speed;
           $('combat-speed-enabled').checked=speed!=null;
           if(speed!=null)$('combat-speed').value=speed;
