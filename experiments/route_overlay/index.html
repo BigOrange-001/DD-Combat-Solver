@@ -355,7 +355,10 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
         <p class="dim" style="font-size:12px;margin:6px 0 0">Boss 战与危险局面会搜索圣水、狗狗饼干、绷带和解毒剂。路线优先避免减员和长期损伤，同等战损时少用补给。</p>
       </div>
       <div class="pane" id="pane-settings" hidden>
-        <label>计算模式 <select id="search-mode"><option value="forward">正推</option><option value="reverse">倒推 · 指定饰品</option></select></label>
+        <span class="grp">计算模式 <span id="search-mode" class="seg" role="group" aria-label="计算模式">
+          <button type="button" data-mode="forward" class="on" aria-pressed="true">正推</button>
+          <button type="button" data-mode="reverse" aria-pressed="false">倒推 · 指定饰品</button>
+        </span></span>
         <section id="wish-book" class="wish-book" aria-label="倒推饰品清单" hidden>
           <div class="wish-tools"><input type="search" id="wish-query" placeholder="查找饰品…" aria-label="查找饰品"><button id="wish-all">全选当前列表</button><button id="wish-none">取消当前列表</button></div>
           <nav id="wish-tabs" class="wish-tabs" aria-label="饰品分类"></nav>
@@ -1357,12 +1360,26 @@ $('wish-apply').onclick=()=>{if(!wishDraft.size||plan?.auto?.running)return;
   const same=plan?.settings?.reverse_courtyard&&JSON.stringify(ids)===JSON.stringify(wishApplied);
   wishApplied=ids;wishDirty=false;wishEditing=false;
   if(same&&plan.controls&&plan.status!=='idle')sendControl('recalculate');else saveSettings()};
-$('search-mode').onchange=()=>{
-  const reverse=$('search-mode').value==='reverse';$('wish-book').hidden=!reverse;
-  wishEditing=reverse;if(reverse){renderWishes();fitPane()}else{wishDirty=false;saveSettings()}
+let selectedSearchMode='forward';
+function showSearchMode(reverse){
+  selectedSearchMode=reverse?'reverse':'forward';
+  $('wish-book').hidden=!reverse;
+  for(const button of $('search-mode').children){
+    const selected=button.dataset.mode===selectedSearchMode;
+    button.classList.toggle('on',selected);
+    button.setAttribute('aria-pressed',String(selected));
+  }
+}
+for(const button of $('search-mode').children)button.onclick=()=>{
+  if(button.dataset.mode===selectedSearchMode)return;
+  const reverse=button.dataset.mode==='reverse';
+  showSearchMode(reverse);
+  wishEditing=reverse;
+  if(reverse){renderWishes();fitPane()}
+  else{wishDirty=false;saveSettings()}
 };
 async function saveSettings(){
-  const reverse=wishEditing?!!plan?.settings?.reverse_courtyard:$('search-mode').value==='reverse';
+  const reverse=wishEditing?!!plan?.settings?.reverse_courtyard:selectedSearchMode==='reverse';
   if(reverse)$('loot').checked=true;
   $('loot').disabled=reverse;
   $('loot-seconds-setting').hidden=reverse||!$('loot').checked;
@@ -1518,8 +1535,7 @@ async function refresh(){
         if(!wishEditing&&!wishDirty){
           wishApplied=next.settings.reverse_targets??null;
           wishDraft=new Set(wishApplied??(next.settings.reverse_courtyard?Object.keys(combatNames.trinkets||{}).filter(id=>combatNames.trinkets[id].rarity==='crimson_court'):[]));
-          $('search-mode').value=next.settings.reverse_courtyard?'reverse':'forward';
-          $('wish-book').hidden=!next.settings.reverse_courtyard;
+          showSearchMode(!!next.settings.reverse_courtyard);
           if(next.settings.reverse_courtyard)renderWishes();
         }
         $('loot').disabled=!!next.settings.reverse_courtyard;
