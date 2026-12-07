@@ -9,6 +9,7 @@ from steam_live_snapshot import (
 )
 
 SELECT, TARGET, MOVE, PASS, ITEM = 1, 2, 3, 4, 5
+FAST_SINGLE_SKILLS = frozenset({"pistol_shot", "thrown_dagger", "smite", "crush", "wicked_slice", "sniper_shot"})
 ACTION_ACCEPTED, SKILL_UI_NOT_READY, SKILL_SLOT_CHANGED = 3, 5, 7
 FRIENDLY_REFUSAL_KEYS = frozenset({1, 2, 3})
 ACTION_FAILURES = {
@@ -156,6 +157,7 @@ class Playback:
         self.rebased_at = None
         self.selection_check_started = False
         self.manual_boss_target = None
+        self.last_target_ms = None
 
     def progress(self, turn=None):
         if self.manual_boss_target:
@@ -212,7 +214,7 @@ class Playback:
                           memory.pid, kind, phase, round_, cursor, battle_seed, rules_seed, torch, slot, side)
         self.pending = True
 
-    def tick(self, memory, hud, root, phase, now, sample, fresh):
+    def tick(self, memory, hud, root, phase, now, sample, fresh, fast_finish=False):
         if escape_pressed_in_game(memory.pid):
             return "已停止自动执行。"
         if self.pending:
@@ -419,8 +421,11 @@ class Playback:
         if targeted:
             if kind == "skill" and self.stage == "selecting" and not decision.get("keep_selected"):
                 return "实机已选中技能，和路线要求的选招步骤不同，自动执行已停止。"
+            batch = (fast_finish and kind == "skill" and self.target_side == 1
+                     and step["id"] in FAST_SINGLE_SKILLS and len(step["targets"]) == 1
+                     and step["targets"][0].get("guid") == target["guid"])
             self.submit(memory, hud, MOVE if kind == "move" else TARGET, runtime, phase,
-                        target=self.target, side=self.target_side)
+                        target=self.target, side=self.target_side, slot=int(batch))
             self.stage, self.deadline = "settling", now + 3
         elif self.stage == "selecting":
             if kind == "skill" and decision.get("keep_selected"):
@@ -475,9 +480,11 @@ class Playback:
 
     def needs_pass_button(self):
         index = self.index + (self.stage == "settling")
-        for _, step, _ in self.actions[index:]:
+        while index < len(self.actions):
+            step = self.actions[index][1]
             if step["kind"] != "item":
                 return step["kind"] == "pass"
+            index += 1
         return False
 
     def expected_checkpoints(self, turn, phase=None):

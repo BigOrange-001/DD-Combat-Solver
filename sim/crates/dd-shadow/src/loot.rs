@@ -408,6 +408,40 @@ pub(crate) fn has_courtyard_set_draw(
     has_battle_draw(state, game, &["A_COURTYARD", "T_CC"], last_enemy_only, false)
 }
 
+/// Probe individual table-entry positions on a private RNG copy. Earlier drops
+/// and death callbacks shift the position, so hits only guide legal action search.
+pub(crate) fn courtyard_positions(
+    state: &BattleState, game: &GameData, targets: &BTreeSet<String>, stop: impl Fn() -> bool,
+) -> Result<(BTreeMap<u32, usize>, Vec<usize>), String> {
+    let mut probe = state.clone();
+    probe.loot_rolls = None;
+    // One possible death order guides the search. Only actual victory confirms the item.
+    let mut codes = Vec::new();
+    for actor in state.actors.iter().rev().filter(|a| a.key.side == Side::Monsters
+        && !a.is_corpse() && a.hero.is_none() && !state.input_context.loot_death_started.contains(&a.key)) {
+        if state.hp(actor.key)? > 0.0 && state.properties.value(&actor.document,
+            &format!("{}/can_spawn_loot", actor.path))? == &Value::Bool(true) {
+            codes.extend(class_codes(game, &actor.class)?);
+        }
+    }
+    if !codes.is_empty() { append_battle_codes(&mut probe.properties, codes)?; }
+    let mut stream = dd_rng_exact::Minstd::from_state(state.rng.state("Rules")?)?;
+    let mut offsets = BTreeMap::new();
+    let mut hits = Vec::new();
+    for offset in 0..4096 {
+        if stop() { break; }
+        let seed = stream.state();
+        offsets.insert(seed, offset);
+        probe.rng.apply_cached_search_draws("Rules", seed, 0)?;
+        let reward = generate(&mut probe, game, &[])?;
+        if reward.items.iter().any(|item| item.kind == "trinket" && targets.contains(&item.id)) {
+            hits.push(offset);
+        }
+        stream.step();
+    }
+    Ok((offsets, hits))
+}
+
 pub(crate) fn has_courtier_draw(
     state: &BattleState, game: &GameData, last_enemy_only: bool,
 ) -> Result<bool, String> {

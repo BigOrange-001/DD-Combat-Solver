@@ -793,10 +793,11 @@ pub(super) struct ExecutionCheckpoint {
     phase: u32,
 }
 
-pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint {
-    let digest = |value: &Json| format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
-    let mut state = checkpoint(battle);
-    let exact = digest(&state);
+fn digest(value: &Json) -> String {
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+fn normalize_playback_state(battle: &BattleState, state: &mut Json) {
     if battle.steam_qualification.is_some() {
         // Native Buff keys are local allocation IDs. Rebuilding selection
         // Buffs can advance the allocator even after those rows are gone.
@@ -818,6 +819,18 @@ pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint 
             values.insert("buffs".into(), json!(ordered));
         }
     }
+}
+
+pub(super) fn playback_hash(battle: &BattleState) -> String {
+    let mut state = checkpoint(battle);
+    normalize_playback_state(battle, &mut state);
+    digest(&state)
+}
+
+pub(super) fn execution_checkpoint(battle: &BattleState) -> ExecutionCheckpoint {
+    let mut state = checkpoint(battle);
+    let exact = digest(&state);
+    normalize_playback_state(battle, &mut state);
     let playback = digest(&state);
     let supplies = state.as_object_mut().unwrap().remove("inventory");
     let details = json!({"combat":digest(&state), "supplies":supplies, "rng":state["rng"],
@@ -971,7 +984,7 @@ pub(super) fn display(
             }
         }
     }
-    json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
+    let mut row = json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
         "continued_from":route.continued_from,
         "assumptions":route.state().input_context.prediction_assumptions,
         "coverage":if route.ended{"complete"}else{"partial"},"loot":loot,"loot_reason":loot_reason,
@@ -984,8 +997,10 @@ pub(super) fn display(
             "hp_lost":number((initial.hp()-route.summary.hp()) as f32/10.0),
             "remaining_dot":route.ended.then(||route.summary.remaining_dot_tenths() as f64 / 10.0),
             "stress":number((route.summary.stress()-initial.stress()) as f32/10.0),"supplies_used":used},
-        "steps":steps,"decision_steps":decision_steps,
-        "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()})
+        "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()});
+    row["steps"] = Json::Array(steps);
+    row["decision_steps"] = Json::Array(decision_steps);
+    row
 }
 
 #[cfg(test)]

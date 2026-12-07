@@ -102,6 +102,10 @@ class GameHud:
     def action_state(self):
         return struct.unpack_from("<I", self.shared, ACTION)[0]
 
+    def target_duration_ms(self):
+        microseconds, = struct.unpack_from("<I", self.shared, ACTION + 4)
+        return microseconds / 1000 if 0 < microseconds < 0xffffffff else None
+
     @contextmanager
     def lock_action(self):
         result = K.WaitForSingleObject(self.action_mutex, 200)
@@ -116,6 +120,7 @@ class GameHud:
 
     def cancel_action(self):
         with self.lock_action():
+            struct.pack_into("<I", self.shared, ACTION + 4, 0)
             if self.action_state() == 1:
                 struct.pack_into("<I", self.shared, ACTION, 0)
 
@@ -123,6 +128,9 @@ class GameHud:
         with self.lock_action():
             if self.action_state() in (1, 2):
                 raise ValueError("已有一项游戏操作等待处理。")
+            # The spare action word also cancels any previous presentation window.
+            armed = data[6] == 2 and data[-2:] == (1, 1)
+            struct.pack_into("<I", self.shared, ACTION + 4, 0xffffffff if armed else 0)
             ACTION_DATA.pack_into(self.shared, ACTION + 8, K.GetTickCount64() + 1500, *data)
             struct.pack_into("<I", self.shared, ACTION, 1)
 

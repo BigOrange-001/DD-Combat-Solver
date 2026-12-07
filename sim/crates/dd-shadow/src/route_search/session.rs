@@ -534,7 +534,7 @@ impl Session {
                 .ok_or("所选补给当前不可用")?;
             let mut after = state.clone();
             supply.apply(&mut after, game)?;
-            view::execution_checkpoint(&after).playback
+            view::playback_hash(&after)
         } else {
             let target = if kind == "skill" { &step["aim"] } else { &step["targets"][0] };
             let same_target = |key: &ActorKey| {
@@ -579,7 +579,7 @@ impl Session {
             }
             proof["replayed"] = json!({"keep_selected":keep_selected,
                 "selected_seeds":leg.playback().steps[0]["selected_seeds"], "selection_phase":state.context.phase});
-            view::execution_checkpoint(&leg.playback().after).playback
+            view::playback_hash(&leg.playback().after)
         };
         if expected["after"] != outcome {
             return Err("已选操作后的战斗状态或随机数与原路线不同".into());
@@ -612,9 +612,27 @@ impl Session {
         &mut self, capture: &Capture, expected: &[String], settings: &Settings,
         model: &str, previous_published: Option<&str>,
     ) -> Result<Option<Json>, String> {
-        let Some(mut verified) = Self::verify_playback_checkpoint(capture, expected) else {
+        let Some(verified) = Self::verify_playback_checkpoint(capture, expected) else {
             return Ok(None);
         };
+        self.advance_verified_playback(capture, verified, settings, model, previous_published).map(Some)
+    }
+
+    /// The worker already verified the entire interval from this exact capture.
+    pub fn advance_replayed_playback(
+        &mut self, capture: &Capture, proof: &Json, expected: &[String], settings: &Settings,
+        model: &str, previous_published: Option<&str>,
+    ) -> Result<Option<Json>, String> {
+        if !expected.iter().any(|id| proof["battle"]["checkpoint"] == id.as_str()) {
+            return Ok(None);
+        }
+        self.advance_verified_playback(capture, proof.clone(), settings, model, previous_published).map(Some)
+    }
+
+    fn advance_verified_playback(
+        &mut self, capture: &Capture, mut verified: Json, settings: &Settings, model: &str,
+        previous_published: Option<&str>,
+    ) -> Result<Json, String> {
         let identity = crate::preview006::identity(capture, &SkillSelection::SelectSkill, model)?;
         self.acknowledge(previous_published);
         let (_, routes) = self.compare(capture, &identity, settings, previous_published, None, None, None);
@@ -622,7 +640,7 @@ impl Session {
             verified["battle"]["decision_id"] = json!(identity.snapshot_key);
             self.remember(capture, identity, settings.clone(), routes);
         }
-        Ok(Some(verified))
+        Ok(verified)
     }
 
     fn remember(&mut self, capture: &Capture, identity: crate::preview006::DecisionIdentity, settings: Settings, routes: Vec<Route>) {
@@ -900,7 +918,8 @@ impl Session {
             && (state.steam_qualification.is_some() || check["last"].is_null());
         let (mut finished, mut partial): (Vec<_>, Vec<_>) =
             continued.into_iter().partition(|r| r.ended);
-        let search_more = finished.is_empty() && !reuse_available;
+        let reverse = settings.reverse_courtyard;
+        let search_more = finished.is_empty() && (!reuse_available || reverse);
         let mut attempts = 0;
         let mut merged = 0;
         let mut farm_checkpoints = 0;
@@ -959,10 +978,24 @@ impl Session {
         };
         // Only kept routes need action descriptions and past combat states.
         // Shared legs cache reconstruction across alternatives and loot prefixes.
-        let hydrate = |route: &Route| -> Result<(), String> {
+        let replay_root = make_root();
+        let hydrate_from = |route: &Route, mut cache: Option<&mut BTreeMap<usize, Summary>>| -> Result<(), String> {
             if route.legs.last().is_none_or(|leg| leg.details.get().is_some()) { return Ok(()); }
-            let mut cursor = make_root();
-            for leg in route.legs.ordered() {
+            let mut cursor = replay_root.clone();
+            let mut forks = Vec::new();
+            if let Some(summaries) = cache.as_ref() {
+                for (depth, id) in route.legs.replay_forks() {
+                    if let Some(saved) = summaries.get(&id) {
+                        cursor.legs = route.legs.prefix(depth);
+                        cursor.active = Some(Arc::clone(&cursor.legs.last().unwrap().playback().after));
+                        cursor.summary = saved.clone();
+                        break;
+                    }
+                    forks.push((depth, id));
+                }
+            }
+            let skip = cursor.legs.len();
+            for leg in route.legs.ordered().into_iter().skip(skip) {
                 ensure_current()?;
                 if let Some(details) = leg.details.get() {
                     cursor.summary = summary(&details.after, &resolver, Some(&cursor.summary))?;
@@ -980,9 +1013,14 @@ impl Session {
                     next.legs.push(Arc::clone(leg));
                     cursor = next;
                 }
+                if forks.last().is_some_and(|(depth, _)| *depth == cursor.legs.len()) {
+                    let (_, id) = forks.pop().unwrap();
+                    cache.as_mut().unwrap().insert(id, cursor.summary.clone());
+                }
             }
             Ok(())
         };
+        let hydrate = |route: &Route| hydrate_from(route, None);
         let execution_root = state.steam_qualification.as_ref().map(|_| super::view::execution_checkpoint(state));
         let farm_reward = farm.then(|| capture.game.farm_completion_reward(&state.context.quest_id).ok()).flatten();
         let base_plan = || {
@@ -1010,7 +1048,61 @@ impl Session {
         let mut repair_windows = Vec::new();
         let mut incumbent = None;
         let mut reward_complete=false;
-        if search_more {
+        if reverse && search_more {
+            partial.clear();
+            let root = make_root();
+            let entries = dd_data::library::json_library_arc(
+                &capture.game.overlay, "trinkets/", ".entries.trinkets.json", "entries",
+            )?;
+            let targets: BTreeSet<_> = entries.0.iter().filter(|(id, row)| settings.reverse_targets.as_ref()
+                .map_or_else(|| row["rarity"] == "crimson_court", |ids| ids.contains(*id)))
+                .map(|(id, _)| id.clone()).collect();
+            let is_target = |r: &Route| r.ended && r.stop.is_none() && r.loot.as_ref().zip(r.loot_inventory.as_ref())
+                .is_some_and(|(loot, inventory)| newly_earned_loot(loot, &inventory.transferred).keys()
+                    .any(|(kind, id)| kind == "trinket" && targets.contains(id)));
+            let scan_end = start.elapsed() + budget / 10;
+            if loot_tail && !targets.is_empty() {
+                let (offsets, hits) = crate::loot::courtyard_positions(root.state(), &capture.game, &targets,
+                    || cancelled() || start.elapsed() >= scan_end || search.timed_out())?;
+                let distance = |r: &Route| r.state().rng.state("Rules").ok()
+                    .and_then(|seed| offsets.get(&seed))
+                    .and_then(|offset| hits.get(hits.partition_point(|hit| hit < offset)).map(|hit| hit-offset))
+                    .unwrap_or(usize::MAX);
+                let mut frontier = vec![root];
+                while !frontier.is_empty() && !search.timed_out() {
+                    ensure_current()?;
+                    let batch = frontier.drain(..frontier.len().min(12)).collect();
+                    for (_, expansion) in search.layer(batch, workers, &cancelled)? {
+                        let expansion::Expansion::Children { children, count, .. } = expansion else { continue };
+                        attempts += count;
+                        for child in children {
+                            if child.stop.is_some() || !settings.allows_round(initial.round, child.summary.round) { continue; }
+                            if !child.ended {
+                                frontier.push(child);
+                            } else if is_target(&child) && finished.first().is_none_or(|old|
+                                (child.harm(), child.summary.battle_loss()) < (old.harm(), old.summary.battle_loss())) {
+                                hydrate(&child)?;
+                                let mut plan = base_plan();
+                                plan["status"] = json!("ready");
+                                plan["solve"] = json!({"seconds":start.elapsed().as_secs_f64(),"timelines":attempts,"shown":1,"distinct_routes":1});
+                                plan["routes"] = json!([display(&child, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new())]);
+                                self.remember(capture, identity.clone(), settings.clone(), vec![child.clone()]);
+                                progress(SearchProgress::FarmFirstRoute(plan))?;
+                                finished = vec![child];
+                            }
+                        }
+                    }
+                    frontier = super::equivalence::merge(frontier);
+                    frontier.sort_by_cached_key(|r| (r.harm(), if finished.is_empty() {0} else {r.summary.battle_loss()},
+                        r.summary.enemies, distance(r), r.summary.enemy_hp, r.legs.len()));
+                    frontier.truncate(96);
+                }
+            }
+            if finished.is_empty() {
+                refusals.insert(if loot_tail && !targets.is_empty() {"本次倒推未找到能赢且掉落所选饰品的路线"}
+                    else {"当前模式或已启用内容中没有可搜索的目标"}.to_owned());
+            }
+        } else if search_more {
             let seed = if stable_boss_search {
                 // The probe sequence changes on a manual recalculation. Seed
                 // pruning from the combat state so an identical position
@@ -1092,8 +1184,9 @@ impl Session {
         }
         let mut courtyard_tail_attempts = 0;
         let mut loot_search_time = None;
+        let mut results_started = None;
         let mut loot_choices = finished.iter().any(|route| route.loot_choice);
-        if loot_tail && search_more {
+        if loot_tail && search_more && !reverse {
             // Prefer a known safe victory. A safe prefix of another confirmed win
             // can still yield a safe final blow even if the original ending failed.
             let anchor = finished.iter().filter(|r| r.loot.is_some())
@@ -1121,6 +1214,7 @@ impl Session {
                 loot_search_time = Some(start.elapsed() - loot_start);
                 ensure_current()?;
                 progress(SearchProgress::LootResults)?;
+                results_started = Some(Instant::now());
                 attempts += tail_attempts;
                 if courtyard_tail { courtyard_tail_attempts = tail_attempts; }
                 finished = routes;
@@ -1272,7 +1366,13 @@ impl Session {
                 reward_slots = 0;
             }
         }
-        for route in &alternatives { hydrate(route)?; }
+        let ranked = Instant::now();
+        // Alternatives own the history links until publication is complete.
+        let mut fork_summaries = BTreeMap::new();
+        for route in &alternatives {
+            hydrate_from(route, Some(&mut fork_summaries))?;
+        }
+        let hydrated = Instant::now();
         let reused = alternatives.iter().any(|r| r.reused);
         let status = if alternatives.first().is_some_and(|r| r.ended) {
             "ready"
@@ -1324,6 +1424,23 @@ impl Session {
         }
         plan["unknown_actions"] = json!(refusals);
         let mut checkpoints = BTreeMap::new();
+        if loot_choices && execution_root.is_some() && alternatives.len() > 1 && workers > 1
+            && let Some(pool) = expansion::pool(workers)
+        {
+            use rayon::prelude::*;
+            let mut seen = BTreeSet::new();
+            let states: Vec<_> = alternatives.iter().flat_map(|route| route.legs.ordered())
+                .map(|leg| &leg.playback().after)
+                .filter(|state| seen.insert(Arc::as_ptr(state)))
+                .collect();
+            for batch in states.chunks(workers.clamp(2, 16) * 2) {
+                ensure_current()?;
+                let values = pool.install(|| batch.par_iter()
+                    .map(|state| super::view::execution_checkpoint(state)).collect::<Vec<_>>());
+                checkpoints.extend(batch.iter().zip(values).map(|(state, cp)| (Arc::as_ptr(state), cp)));
+            }
+        }
+        let checked = Instant::now();
         let trinket_entries = if settings.loot_preview && alternatives.iter().any(|route| {
             route.loot.as_ref().is_some_and(|loot| loot.keys().any(|(kind, _)| kind == "trinket"))
         }) {
@@ -1365,6 +1482,14 @@ impl Session {
                 }
                 row
             }).collect::<Vec<_>>());
+        if let Some(begin) = results_started {
+            plan["solve"]["loot_results_ms"] = json!({
+                "ranking": ranked.duration_since(begin).as_millis() as u64,
+                "replay": hydrated.duration_since(ranked).as_millis() as u64,
+                "checkpoints_and_setup": checked.duration_since(hydrated).as_millis() as u64,
+                "route_rows": checked.elapsed().as_millis() as u64,
+            });
+        }
         if adaptive_search {
             plan["solve"]["merged_branches"] = json!(merged);
             if !farm {
@@ -1478,8 +1603,10 @@ impl Session {
         }
         let mut matched = false;
         let mut remaining = Vec::new();
-        if capture.state.steam_qualification.is_some() {
-            let actual_checkpoint = super::view::execution_checkpoint(&capture.state).playback;
+        if capture.state.steam_qualification.is_some() && prior.routes.iter().any(|route|
+            route.legs.first().and_then(|leg| leg.playback().steps.first()).is_some_and(|step| step["kind"] == "item"))
+        {
+            let actual_checkpoint = view::playback_hash(&capture.state);
             for (index, route) in prior.routes.iter().enumerate() {
                 let leg = route.legs.first().unwrap();
                 let consumed = leg.playback().steps.iter().take_while(|step| step["kind"] == "item")

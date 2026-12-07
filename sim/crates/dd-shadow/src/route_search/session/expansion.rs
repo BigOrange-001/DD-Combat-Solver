@@ -221,7 +221,7 @@ fn private_memory_bytes() -> usize {
     }
 }
 
-fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
+pub(super) fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()

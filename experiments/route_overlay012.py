@@ -17,8 +17,8 @@ ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).r
 SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
-DEFAULTS = {"loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
-            "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None,
+DEFAULTS = {"reverse_targets": None, "reverse_courtyard": False, "loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
+            "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None, "fast_finish": False,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
 
@@ -30,6 +30,8 @@ def read_settings(value):
     # Accept profiles saved before courtyard drops joined the common search.
     value.pop("courtyard_loot_tail", None)
     if (type(value["loot_preview"]) is not bool
+            or type(value["fast_finish"]) is not bool
+            or type(value["reverse_courtyard"]) is not bool
             or type(value["prefer_blood"]) is not bool
             or type(value["default_reinforcements"]) is not bool
             or type(value["farm_segmented_search"]) is not bool
@@ -64,6 +66,14 @@ def read_settings(value):
     # Store only overrides. The version-0 default is auto with no reserve.
     value["supply_policy"] = {item:policy for item,policy in policies.items()
                               if policy != {"mode":"auto", "reserve":0}}
+    targets = value["reverse_targets"]
+    if targets is not None:
+        if (not isinstance(targets, list) or len(targets) > 4096
+                or any(not isinstance(item, str) or not 0 < len(item) <= 200 for item in targets)):
+            raise ValueError("饰品清单无效")
+        value["reverse_targets"] = sorted(set(targets))
+    if value["reverse_courtyard"]:
+        value["loot_preview"] = True
     return value
 
 
@@ -113,6 +123,25 @@ def load_settings(path):
     return read_settings(json.loads(raw))
 
 
+def hud_timeline(route):
+    return {"steps": route.get("steps", []),
+            "decision_steps": [{key: decision[key] for key in ("round", "cursor", "actor_guid", "step")
+                                if key in decision} for decision in route.get("decision_steps", [])]}
+
+
+def hud_routes(routes):
+    # Filters and rankings need all loot rows. Only the selected row needs its timeline.
+    result = []
+    for index, route in enumerate(routes):
+        row = dict(route)
+        if index == 0 or not re.fullmatch(r"r[0-9]+", route.get("id", "")):
+            row.update(hud_timeline(route))
+        else:
+            row.update(steps=[], decision_steps=[], timeline_pending=True)
+        result.append(row)
+    return result
+
+
 class RouteServer(ThreadingHTTPServer):
     daemon_threads = True
     def __init__(self, settings_path, *, game_root=ROOT, confirm_display=False,
@@ -122,8 +151,11 @@ class RouteServer(ThreadingHTTPServer):
         self.applied_mods = ()
         self.mod_roots = ()
         self.mod_labels = {}
+        self.tooltip_terms = {}
+        names = combat_names(game_root, self.tooltip_terms)
+        self.stock_trinkets = names["trinkets"]
         self.combat_names_script = (
-            "globalThis.DD_COMBAT_NAMES = " + json.dumps(combat_names(game_root)) + ";"
+            "globalThis.DD_COMBAT_NAMES = " + json.dumps(names) + ";"
         ).encode("utf-8")
         self.confirm_display = confirm_display
         self.displayed = None
@@ -207,7 +239,7 @@ class RouteServer(ThreadingHTTPServer):
             mods = tuple(tuple(row) for row in data["applied_mods"])
             if mods != self.applied_mods:
                 roots = active_mod_roots(self.game_root, mods)
-                labels = mod_names(roots)
+                labels = mod_names(roots, self.game_root, self.stock_trinkets, self.tooltip_terms)
                 with self.lock:
                     self.mod_roots, self.mod_labels, self.applied_mods = roots, labels, mods
         with self.lock:
@@ -335,6 +367,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(self.server.combat_names_script, "text/javascript; charset=utf-8")
         if endpoint == "ui":
             return self.send_data(json.dumps(self.server.ui).encode(), "application/json; charset=utf-8")
+        timeline = re.fullmatch(r"timeline/(\d+)/(r\d+)", endpoint or "")
+        if timeline:
+            with self.server.revised:
+                plan = self.server.plan
+                routes = plan.get("routes", []) if str(plan["route_version"]) == timeline[1] else []
+                route = next((row for row in routes if row["id"] == timeline[2]), None)
+            if route is None:
+                return self.send_error(404)
+            return self.send_data(json.dumps(hud_timeline(route), ensure_ascii=False, separators=(",", ":")).encode(),
+                                  "application/json; charset=utf-8")
         if endpoint == "plan":
             with self.server.revised:
                 previous = self.headers.get("If-None-Match")
@@ -350,7 +392,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.headers.get("X-DD-Route-Version") == str(plan["route_version"]):
                 plan = {key: value for key, value in plan.items() if key != "routes"}
-            return self.send_data(json.dumps(plan, ensure_ascii=False).encode(),
+            elif self.headers.get("X-DD-HUD") == "1" and "routes" in plan:
+                plan = dict(plan, routes=hud_routes(plan["routes"]))
+            return self.send_data(json.dumps(plan, ensure_ascii=False, separators=(",", ":")).encode(),
                                   "application/json; charset=utf-8", etag)
         if endpoint and endpoint.startswith("game/") and endpoint.lower().endswith(".png"):
             for root in (*reversed(self.server.mod_roots), self.server.game_root):

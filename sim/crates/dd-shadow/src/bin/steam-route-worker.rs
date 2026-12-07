@@ -31,6 +31,8 @@ struct Decision {
     #[serde(default)]
     expected_checkpoints: Vec<String>,
     #[serde(default)]
+    shared_route_prefixes: bool,
+    #[serde(default)]
     verify_only: bool,
     #[serde(default)]
     playback_interval: Option<serde_json::Value>,
@@ -42,6 +44,23 @@ struct Decision {
 #[serde(deny_unknown_fields)]
 struct Prewarm {
     prewarm_profile: PathBuf,
+}
+
+// The first published route is the reference. Equality includes all RNG and
+// playback checkpoint fields, even when two visible actions look identical.
+fn compact_routes(plan: &mut serde_json::Value) {
+    let Some((first, rest)) = plan["routes"].as_array_mut().and_then(|r| r.split_first_mut()) else { return };
+    for route in rest {
+        for field in ["steps", "decision_steps"] {
+            let Some(reference) = first[field].as_array() else { continue };
+            let Some(items) = route[field].as_array_mut() else { continue };
+            let prefix = reference.iter().zip(items.iter()).take_while(|(a, b)| a == b).count();
+            if prefix > 0 {
+                items.drain(..prefix);
+                route["shared_prefix"][field] = json!(prefix);
+            }
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -123,12 +142,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if !cancel.exists() && !decision.expected_checkpoints.is_empty()
-                && let Some(mut checkpoint) = routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
-                    &decision.settings, &model, decision.previous_published.as_deref())?
-            {
-                if let Some(proof) = proof {
-                    checkpoint["replayed"] = proof["replayed"].clone();
+                && let Some(checkpoint) = match &proof {
+                    Some(replayed) => routes.advance_replayed_playback(&capture, replayed, &decision.expected_checkpoints,
+                        &decision.settings, &model, decision.previous_published.as_deref())?,
+                    None => routes.advance_playback_checkpoint(&capture, &decision.expected_checkpoints,
+                        &decision.settings, &model, decision.previous_published.as_deref())?,
                 }
+            {
                 return Ok(json!({"status":"snapshot_checkpoint", "sequence":decision.sequence,
                     "checkpoint":checkpoint}));
             }
@@ -169,9 +189,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             plan["applied_mods"] = json!(importer.applied_mods());
-            Ok(
-                json!({"status":"snapshot_route","sequence":decision.sequence,"identity":identity,"plan":plan}),
-            )
+            if decision.shared_route_prefixes { compact_routes(&mut plan); }
+            let mut reply = json!({"status":"snapshot_route","sequence":decision.sequence,"identity":identity});
+            reply["plan"] = plan;
+            Ok(reply)
         })();
         let response =
             result.unwrap_or_else(|reason| json!({"status":"unavailable","reason":reason}));

@@ -1229,7 +1229,7 @@ def capture_selection(memory, runtime, observation):
     }
 
 
-def read_decision(memory, *, history=True, observation=True, pass_button=True):
+def read_decision(memory, *, history=True, observation=True, pass_button=True, verified_input=None):
     """Bind components to the same solo process and unchanged hero boundary."""
     birth = memory.birth()
 
@@ -1244,11 +1244,23 @@ def read_decision(memory, *, history=True, observation=True, pass_button=True):
 
     sample = read()
     data, captured_history, captured_battle, selection = sample
-    repeat = read()
-    changed = [name for name, before, after in zip(("局面和随机数", "行动历史", "战斗状态", "选招状态"),
-                                                    sample, repeat) if before != after]
-    if changed:
-        raise ValueError(f"读取期间英雄决策点发生变化（{'、'.join(changed)}）。")
+    # On verifier return, the request already contains a coherent double read.
+    # Compare every live component again; only reuse that evidence on exact equality.
+    # The pass button gets its own fresh double read below.
+    matches_request = False
+    if verified_input is not None and history and observation:
+        old_runtime, old_history, old_battle = verified_input
+        if old_battle["process_birth"] == birth and old_runtime == data and old_history == captured_history:
+            comparable = old_battle.copy()
+            for key in ("process_birth", "history_sha256", "pass_button"):
+                comparable.pop(key, None)
+            matches_request = captured_battle == comparable
+    if not matches_request:
+        repeat = read()
+        changed = [name for name, before, after in zip(("局面和随机数", "行动历史", "战斗状态", "选招状态"),
+                                                       sample, repeat) if before != after]
+        if changed:
+            raise ValueError(f"读取期间英雄决策点发生变化（{'、'.join(changed)}）。")
     if captured_battle is not None:
         # The UI rebuilds its button vector independently of battle state.
         # An unstable button leaves pass unqualified, never invalidates the

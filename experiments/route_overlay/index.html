@@ -170,6 +170,20 @@ button.stop{border-color:var(--blood);color:#ffb3aa;background:linear-gradient(#
 .trays:empty{display:none}
 .trays img{width:14px;height:14px}
 .num{font-size:11px;color:var(--dim);display:flex;justify-content:space-between;margin-top:1px}
+.wish-book{border-block:1px solid var(--gold-d);margin:8px 0 12px;padding:6px 0;background:linear-gradient(100deg,#19150f99,transparent)}
+.wish-tools,.wish-tabs,.wish-foot{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.wish-book button{background:none;border:0;color:var(--dim);padding:2px 1px;letter-spacing:1px}
+.wish-book button:hover,.wish-book button:focus-visible,.wish-book button[aria-pressed=true]{color:var(--gold);text-decoration:underline;text-underline-offset:4px}
+.wish-tools input{font:inherit;color:var(--bone);background:transparent;border:0;border-bottom:1px solid var(--gold-d);max-width:160px}
+.wish-tabs{gap:9px;margin:5px 0}
+.wish-spread{display:grid;grid-template-columns:minmax(145px,1fr) minmax(140px,1fr);border-block:1px solid var(--line)}
+.wish-rows,.wish-note{height:146px;overflow:auto;scrollbar-width:thin}
+.wish-rows label{display:flex;align-items:center;gap:7px;padding:2px 6px;cursor:pointer}
+.wish-rows img{width:20px;height:26px;object-fit:contain}
+.wish-rows label:hover,.wish-rows label:focus-within{background:#66502e38;color:var(--gold)}
+.wish-note{border-left:1px solid var(--line);padding:6px 12px;box-sizing:border-box;line-height:1.5;color:var(--bone)}
+.wish-note strong,.wish-foot output{color:var(--gold)}.wish-note small{display:block;color:var(--dim)}
+.wish-foot{justify-content:space-between;margin-top:4px}.wish-foot button{color:var(--gold)}.wish-book button:disabled{opacity:.4}
 .set{display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center}
 .set label,.set .grp{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px}
 .set label[hidden]{display:none}
@@ -341,7 +355,16 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
         <p class="dim" style="font-size:12px;margin:6px 0 0">Boss 战与危险局面会搜索圣水、狗狗饼干、绷带和解毒剂。路线优先避免减员和长期损伤，同等战损时少用补给。</p>
       </div>
       <div class="pane" id="pane-settings" hidden>
-        <div class="set">
+        <span class="grp">计算模式 <span id="search-mode" class="seg" role="group" aria-label="计算模式">
+          <button type="button" data-mode="forward" class="on" aria-pressed="true">正推</button>
+          <button type="button" data-mode="reverse" aria-pressed="false">倒推 · 指定饰品</button>
+        </span></span>
+        <section id="wish-book" class="wish-book" aria-label="倒推饰品清单" hidden>
+          <div class="wish-tools"><input type="search" id="wish-query" placeholder="查找饰品…" aria-label="查找饰品"><button id="wish-all">全选当前列表</button><button id="wish-none">取消当前列表</button></div>
+          <nav id="wish-tabs" class="wish-tabs" aria-label="饰品分类"></nav>
+          <div class="wish-spread"><div class="wish-rows" id="wish-rows" aria-label="饰品列表"></div><aside class="wish-note" id="wish-note" aria-label="饰品效果"></aside></div>
+          <div class="wish-foot"><output id="wish-count"></output><button id="wish-apply">应用目标并倒推 ›</button></div>
+        </section><div class="set">
           <label><input type="checkbox" id="loot" checked> 战利品预览</label>
           <label id="default-reinforcements-setting" hidden><input type="checkbox" id="default-reinforcements" checked> 默认刷增援</label>
           <label id="loot-seconds-setting" hidden>收尾战利品搜索时间
@@ -359,8 +382,9 @@ html.in-game .hud-grip{display:block;position:absolute;left:8px;top:11px;width:1
           <label>搜索耗时上限 <input type="range" id="search-seconds" min="30" max="300" step="1" value="60">
             <output id="search-time" for="search-seconds" class="gold">1 分钟</output></label>
           <label><input type="checkbox" id="farm-segmented-search" checked> 农庄分段搜索</label>
-          <fieldset id="combat-speed-setting" hidden><legend>战斗倍速（仅自动执行）</legend>
-            <label><input type="checkbox" id="combat-speed-enabled"> 自定义</label>
+          <fieldset id="combat-speed-setting" hidden><legend>自动执行速度</legend>
+            <label title="优先快进战斗演出，行动点核对后立即继续"><input type="checkbox" id="fast-finish"> 飞速打完</label>
+            <label><input type="checkbox" id="combat-speed-enabled"> 自定义倍速</label>
             <label><input type="range" id="combat-speed" aria-label="战斗倍速" min="1" max="20" step="1" value="2" disabled>
               <output id="combat-speed-value" for="combat-speed" class="gold">跟随游戏</output></label>
           </fieldset>
@@ -852,6 +876,7 @@ function chip(){
   if(p.battle_progress==='checking')return ['busy','核对当前局面'];
   if(p.battle_progress==='loot_results')return ['busy','正在整理战利品路线'];
   if(p.battle_progress==='loot_search')return ['busy',`正在细搜战利品掉落 <i id="tick-c">${elapsed()}</i>`];
+  if(p.battle_progress==='refining'&&p.settings?.reverse_courtyard)return ['busy','已找到所选饰品 · 正在降低战损'];
   if(p.battle_progress==='refining')return ['busy',`已找到路线 · 继续搜索 <i id="tick-c">${elapsed()}</i>`];
   if(p.battle_progress==='planning')return ['busy',`更新路线 <i id="tick-c">${elapsed()}</i>`];
   if(p.auto?.running)return ['busy','自动执行中'];
@@ -887,6 +912,9 @@ function banners(r){
   else if(check.last==='off_route'){
     const dv=currentDeviation();
     out.push(dv?[dv.cls,dv.title,dv.text]:['warn','走了另一步',esc(check.note||'已按你的操作重新计算。')]);
+  }
+  if(plan.settings?.reverse_courtyard&&r?.coverage==='complete'&&r.totals.deaths>0){
+    out.push(['warn','预计阵亡 '+r.totals.deaths+' 人',isSearching(plan)?'已找到目标饰品，正在寻找更低战损的胜线。':'本次搜索未找到无阵亡的目标胜线。']);
   }
   if(r?.coverage==='partial'&&r.stop?.reason)out.push(['warn','路线到此为止',esc(displayReason(r.stop.reason))]);
   const auto=plan.auto||{},message=controlError||auto.message;
@@ -1055,6 +1083,24 @@ function drawSupplies(){
 
 // ---------- 绘制 ----------
 let routeListKey='',detailKey='',partyKey='',roundMoved=false;
+const loadingTimelines=new WeakSet();
+async function loadTimeline(route,version){
+  if(loadingTimelines.has(route))return;
+  loadingTimelines.add(route);
+  try{
+    const response=await fetch(`timeline/${version}/${encodeURIComponent(route.id)}`,{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const timeline=await response.json();
+    if(plan?.route_version!==version)return;
+    Object.assign(route,timeline,{timeline_pending:false});
+    detailKey='';
+    draw();
+  }catch{
+    setTimeout(()=>{
+      if(plan?.route_version===version&&visibleRoutes(plan)[sel]===route&&route.timeline_pending)draw();
+    },1000);
+  }finally{loadingTimelines.delete(route)}
+}
 function draw(){
   if(!plan)return;
   const on=$('loot').checked&&!!plan.settings?.loot_preview;
@@ -1077,6 +1123,7 @@ function draw(){
   for(const b of document.querySelectorAll('.rest'))if(b.hidden!==!idle)b.hidden=!idle;
   if(sel>=n)sel=0;
   const r=rs[sel],leg=r?legOf(r):null;
+  if(r?.timeline_pending&&eff!=='badge')loadTimeline(r,plan.route_version);
   if(r)noteRoute(r,rs);
   const P={full:'f',strip:'s',mini:'m'}[eff];
   for(const x of ['s','f','m'])if(x!==P){$(x+'-chip').innerHTML='';$(x+'-body').innerHTML='';drawPicker($(x+'-picker'),[],on)}
@@ -1100,7 +1147,7 @@ function draw(){
   else{chipEl.className='chip '+cc;chipEl.innerHTML=ct+(P==='m'?'':tallyHtml())}
   drawPicker($(P+'-picker'),rs,on);
   if(P==='m'){
-    $('m-body').innerHTML=miniHtml(r,leg);
+    $('m-body').innerHTML=r?.timeline_pending?'正在读取路线…':miniHtml(r,leg);
     routeListKey=detailKey=partyKey='';
     return;
   }
@@ -1119,15 +1166,19 @@ function draw(){
     fitPane();
     return;
   }
-  $(P+'-body').innerHTML=nextHtml(r,leg)+lineHtml(leg)+afterHtml(r,leg)+totsHtml(r,on)+banners(r);
+  $(P+'-body').innerHTML=(r.timeline_pending?'正在读取路线…':nextHtml(r,leg)+lineHtml(leg)+afterHtml(r,leg))+totsHtml(r,on)+banners(r);
   for(const b of $('tabs').children){b.disabled=false;b.classList.toggle('on',b.dataset.tab===tab)}
   for(const p of document.querySelectorAll('.pane'))p.hidden=p.id!=='pane-'+tab;
   if(eff==='full'){
     const stops=r?.coverage==='complete'?[]:routeStopReasons(plan,rs);
     $('why').hidden=!stops.length;
     $('why').innerHTML=stops.length?`<span class="gold">搜索中停在</span>　${stops.map(esc).join('；')}`:'';
-    const listKey=JSON.stringify([plan.route_version,n,on,lootFilter,plan.settings?.heirloom_priority,plan.settings?.prefer_blood,sel]);
+    const listKey=JSON.stringify([plan.route_version,n,on,lootFilter,plan.settings?.heirloom_priority,plan.settings?.prefer_blood]);
     if(listKey!==routeListKey){$('list').innerHTML=routesHtml(rs,on);routeListKey=listKey}
+    else if(!$('list').children[sel]?.classList.contains('on')){
+      $('list').querySelector('.rt.on')?.classList.remove('on');
+      $('list').children[sel]?.classList.add('on');
+    }
     const dk=JSON.stringify([plan.route_version,r.id,plan.live_turn,plan.battle?.round]);
     if(tab==='timeline'&&dk!==detailKey){$('rounds').innerHTML=roundsHtml(r,leg);detailKey=dk;roundMoved=true}
     if(tab==='party'&&dk!==partyKey){
@@ -1282,11 +1333,84 @@ for(const {input,output,reset} of roundControls){
   input.onchange=()=>{roundLimit=+input.value;sel=0;draw();saveSettings();};
   reset.onclick=()=>{roundLimit=null;sel=0;draw();saveSettings();};
 }
+const favouriteItems=new Set(['moon_ring','rampart_shield','focus_ring','demons_cauldron','blasphemous_vial','fortifying_garlic']);
+const wishGroups={'全部':()=>true,'常用':(r,id)=>favouriteItems.has(id),'蓝装':r=>(r.visual||r.rarity)==='rare','红装':r=>['very_rare','ancestral','ancestral_shambler','collector','madman','crow','darkest_dungeon'].includes(r.visual||r.rarity),'庭院':r=>r.rarity==='crimson_court','先祖':r=>['ancestral','ancestral_shambler'].includes(r.rarity),'已选':(_,id)=>wishDraft.has(id)};
+let wishDraft=new Set(),wishApplied=null,wishGroup='常用',wishDirty=false,wishEditing=false,wishVisible=[];
+const wishName=id=>lootName({kind:'trinket',item:id});
+function showWish(id){
+  const item=combatNames.trinkets?.[id],note=$('wish-note');
+  note.replaceChildren();
+  if(!item){note.textContent='将鼠标移到饰品名称上查看效果';return}
+  const title=document.createElement('strong');title.textContent=wishName(id);note.append(title);
+  const heroes=(item.heroes||[]).map(hero=>combatNames.heroes?.[hero]||hero);
+  if(heroes.length){const line=document.createElement('small');line.textContent=heroes.join('、');note.append(line)}
+  for(const effect of item.effects.length?item.effects:['没有可显示的效果说明']){
+    const line=document.createElement('div');line.textContent=effect;note.append(line);
+  }
+}
+function wishCount(){
+  $('wish-count').textContent='已选 '+wishDraft.size+' 件 · 命中任意一件';
+  $('wish-apply').disabled=!wishDraft.size||!!plan?.auto?.running;
+}
+function renderWishes(){
+  const catalog=combatNames.trinkets||{},query=$('wish-query').value.trim().toLowerCase();
+  wishVisible=Object.keys(catalog).filter(id=>wishGroups[wishGroup](catalog[id],id)&&
+    (!query||wishName(id).toLowerCase().includes(query)||id.toLowerCase().includes(query)))
+    .sort((a,b)=>wishName(a).localeCompare(wishName(b),'zh-CN'));
+  const rows=$('wish-rows'),frag=document.createDocumentFragment();
+  for(const id of wishVisible){
+    const row=document.createElement('label'),box=document.createElement('input'),img=document.createElement('img');
+    box.type='checkbox';box.checked=wishDraft.has(id);box.dataset.item=id;box.setAttribute('aria-describedby','wish-note');
+    img.alt='';img.loading='lazy';img.src=lootIcon({kind:'trinket',item:id});
+    row.append(box,img,document.createTextNode(wishName(id)));frag.append(row);
+    row.onmouseenter=box.onfocus=()=>showWish(id);
+    box.onchange=()=>{wishDirty=true;if(box.checked)wishDraft.add(id);else wishDraft.delete(id);
+      if(wishGroup==='已选')renderWishes();else wishCount()};
+  }
+  rows.replaceChildren(frag);rows.scrollTop=0;if(!wishVisible.length)rows.textContent='没有匹配的饰品';
+  for(const btn of $('wish-tabs').children)btn.setAttribute('aria-pressed',String(btn.textContent===wishGroup));
+  showWish(wishVisible[0]);wishCount();
+}
+for(const group of Object.keys(wishGroups)){
+  const btn=document.createElement('button');btn.textContent=group;btn.onclick=()=>{wishGroup=group;renderWishes()};$('wish-tabs').append(btn);
+}
+$('wish-query').oninput=renderWishes;
+for(const [id,select] of [['wish-all',true],['wish-none',false]])$(id).onclick=()=>{
+  for(const item of wishVisible){if(select)wishDraft.add(item);else wishDraft.delete(item)}
+  wishDirty=true;renderWishes();
+};
+$('wish-apply').onclick=()=>{if(!wishDraft.size||plan?.auto?.running)return;
+  const ids=[...wishDraft].sort();
+  const same=plan?.settings?.reverse_courtyard&&JSON.stringify(ids)===JSON.stringify(wishApplied);
+  wishApplied=ids;wishDirty=false;wishEditing=false;
+  if(same&&plan.controls&&plan.status!=='idle')sendControl('recalculate');else saveSettings()};
+let selectedSearchMode='forward';
+function showSearchMode(reverse){
+  selectedSearchMode=reverse?'reverse':'forward';
+  $('wish-book').hidden=!reverse;
+  for(const button of $('search-mode').children){
+    const selected=button.dataset.mode===selectedSearchMode;
+    button.classList.toggle('on',selected);
+    button.setAttribute('aria-pressed',String(selected));
+  }
+}
+for(const button of $('search-mode').children)button.onclick=()=>{
+  if(button.dataset.mode===selectedSearchMode)return;
+  const reverse=button.dataset.mode==='reverse';
+  showSearchMode(reverse);
+  wishEditing=reverse;
+  if(reverse){renderWishes();fitPane()}
+  else{wishDirty=false;saveSettings()}
+};
 async function saveSettings(){
-  $('loot-seconds-setting').hidden=!$('loot').checked;
-  desired={loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
+  const reverse=wishEditing?!!plan?.settings?.reverse_courtyard:selectedSearchMode==='reverse';
+  if(reverse)$('loot').checked=true;
+  $('loot').disabled=reverse;
+  $('loot-seconds-setting').hidden=reverse||!$('loot').checked;
+  desired={reverse_targets:wishApplied,reverse_courtyard:reverse,loot_seconds:+$('loot-seconds').value,loot_preview:$('loot').checked,max_routes:+$('cnt').value,
     search_width:searchWidth,search_seconds:+$('search-seconds').value,round_limit:roundLimit,
     farm_segmented_search:$('farm-segmented-search').checked,
+    fast_finish:IN_GAME?$('fast-finish').checked:!!plan?.settings?.fast_finish,
     combat_speed:IN_GAME?($('combat-speed-enabled').checked?+$('combat-speed').value:null):(plan?.settings?.combat_speed??null),
     supply_policy:Object.fromEntries(supplyPolicy),
     heirloom_priority:heirloomControls.filter(input=>input.checked).map(input=>input.value)};
@@ -1338,9 +1462,12 @@ function updateSearchTime(){
 $('search-seconds').oninput=updateSearchTime;$('search-seconds').onchange=saveSettings;
 function updateCombatSpeed(){
   const enabled=$('combat-speed-enabled').checked,slider=$('combat-speed');
-  slider.disabled=!enabled;
+  const fast=$('fast-finish').checked;
+  $('combat-speed-enabled').disabled=fast;
+  slider.disabled=fast||!enabled;
   $('combat-speed-value').value=enabled?slider.value+' 倍':'跟随游戏';
 }
+$('fast-finish').onchange=()=>{updateCombatSpeed();saveSettings()};
 $('combat-speed-enabled').onchange=()=>{updateCombatSpeed();saveSettings()};
 $('combat-speed').oninput=updateCombatSpeed;
 $('combat-speed').onchange=saveSettings;
@@ -1387,6 +1514,7 @@ async function refresh(){
   let retry=0;
   try{
     const headers=planTag===null?{}:{'If-None-Match':planTag,Prefer:'wait=1'};
+    headers['X-DD-HUD']='1';
     if(plan?.route_version!=null)headers['X-DD-Route-Version']=String(plan.route_version);
     const response=await fetch('plan',{cache:'no-store',headers,signal:AbortSignal.timeout(2200)});
     if(response.status===304){disconnectedSince=null;return}
@@ -1396,7 +1524,10 @@ async function refresh(){
     planTag=response.headers.get('ETag');
     disconnectedSince=null;
     if(next.seq!==plan?.seq){
-      if(JSON.stringify(next.mod_labels)!==JSON.stringify(plan?.mod_labels))useModNames(next.mod_labels);
+      if(JSON.stringify(next.mod_labels)!==JSON.stringify(plan?.mod_labels)){
+        useModNames(next.mod_labels);
+        if(!$('wish-book').hidden)renderWishes();
+      }
       const before=plan;
       const settingsChanged=JSON.stringify(before?.settings)!==JSON.stringify(next.settings);
       const routesChanged=before?.route_version!==next.route_version;
@@ -1430,9 +1561,16 @@ async function refresh(){
         roundLimit=next.settings.round_limit??null;
         $('loot').checked=next.settings.loot_preview;
         syncBloodPriority(next.settings.prefer_blood??false);
+        if(!wishEditing&&!wishDirty){
+          wishApplied=next.settings.reverse_targets??null;
+          wishDraft=new Set(wishApplied??(next.settings.reverse_courtyard?Object.keys(combatNames.trinkets||{}).filter(id=>combatNames.trinkets[id].rarity==='crimson_court'):[]));
+          showSearchMode(!!next.settings.reverse_courtyard);
+          if(next.settings.reverse_courtyard)renderWishes();
+        }
+        $('loot').disabled=!!next.settings.reverse_courtyard;
         $('farm-segmented-search').checked=next.settings.farm_segmented_search??true;
         $('default-reinforcements').checked=next.settings.default_reinforcements??true;
-        $('loot-seconds-setting').hidden=!$('loot').checked;
+        $('loot-seconds-setting').hidden=!!next.settings.reverse_courtyard||!$('loot').checked;
         $('loot-seconds').value=next.settings.loot_seconds??5;
         updateLootTime();
         $('cnt').value=next.settings.max_routes;
@@ -1443,6 +1581,7 @@ async function refresh(){
         $('search-seconds').value=next.settings.search_seconds??60;
         updateSearchTime();
         if(IN_GAME&&!$('combat-speed').matches(':active')){
+          $('fast-finish').checked=!!next.settings.fast_finish;
           const speed=next.settings.combat_speed;
           $('combat-speed-enabled').checked=speed!=null;
           if(speed!=null)$('combat-speed').value=speed;
