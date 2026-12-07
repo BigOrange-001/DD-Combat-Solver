@@ -330,7 +330,8 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
     (scratch / "decision.h2").write_bytes(history)
     (scratch / "decision.json").write_text(json.dumps(observation, ensure_ascii=False), encoding="utf-8")
     request = dict(pid=memory.pid, sequence=sequence, snapshot=str(scratch),
-                   profile=str(profile), settings=settings, previous_published=previous_published)
+                   profile=str(profile), settings=settings, previous_published=previous_published,
+                   shared_route_prefixes=True)
     if expected_checkpoints:
         request["expected_checkpoints"] = expected_checkpoints
     if verify_only:
@@ -370,6 +371,11 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
         raise WorkerExited(f"战斗求解进程意外退出（退出码 {worker.returncode}）。")
     if reply["status"] in ("snapshot_route", "snapshot_checkpoint", "snapshot_checkpoint_miss", "snapshot_retry") and reply["sequence"] != sequence:
         raise RuntimeError("求解结果与当前请求不同。")
+    if reply["status"] == "snapshot_route":
+        routes = reply["plan"]["routes"]
+        for route in routes[1:]:
+            for field, count in route.pop("shared_prefix", {}).items():
+                route[field] = routes[0][field][:count] + route[field]
     return reply
 
 

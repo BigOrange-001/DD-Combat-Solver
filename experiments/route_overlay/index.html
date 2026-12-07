@@ -1082,6 +1082,24 @@ function drawSupplies(){
 
 // ---------- 绘制 ----------
 let routeListKey='',detailKey='',partyKey='',roundMoved=false;
+const loadingTimelines=new WeakSet();
+async function loadTimeline(route,version){
+  if(loadingTimelines.has(route))return;
+  loadingTimelines.add(route);
+  try{
+    const response=await fetch(`timeline/${version}/${encodeURIComponent(route.id)}`,{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const timeline=await response.json();
+    if(plan?.route_version!==version)return;
+    Object.assign(route,timeline,{timeline_pending:false});
+    detailKey='';
+    draw();
+  }catch{
+    setTimeout(()=>{
+      if(plan?.route_version===version&&visibleRoutes(plan)[sel]===route&&route.timeline_pending)draw();
+    },1000);
+  }finally{loadingTimelines.delete(route)}
+}
 function draw(){
   if(!plan)return;
   const on=$('loot').checked&&!!plan.settings?.loot_preview;
@@ -1104,6 +1122,7 @@ function draw(){
   for(const b of document.querySelectorAll('.rest'))if(b.hidden!==!idle)b.hidden=!idle;
   if(sel>=n)sel=0;
   const r=rs[sel],leg=r?legOf(r):null;
+  if(r?.timeline_pending&&eff!=='badge')loadTimeline(r,plan.route_version);
   if(r)noteRoute(r,rs);
   const P={full:'f',strip:'s',mini:'m'}[eff];
   for(const x of ['s','f','m'])if(x!==P){$(x+'-chip').innerHTML='';$(x+'-body').innerHTML='';drawPicker($(x+'-picker'),[],on)}
@@ -1127,7 +1146,7 @@ function draw(){
   else{chipEl.className='chip '+cc;chipEl.innerHTML=ct+(P==='m'?'':tallyHtml())}
   drawPicker($(P+'-picker'),rs,on);
   if(P==='m'){
-    $('m-body').innerHTML=miniHtml(r,leg);
+    $('m-body').innerHTML=r?.timeline_pending?'正在读取路线…':miniHtml(r,leg);
     routeListKey=detailKey=partyKey='';
     return;
   }
@@ -1146,15 +1165,19 @@ function draw(){
     fitPane();
     return;
   }
-  $(P+'-body').innerHTML=nextHtml(r,leg)+lineHtml(leg)+afterHtml(r,leg)+totsHtml(r,on)+banners(r);
+  $(P+'-body').innerHTML=(r.timeline_pending?'正在读取路线…':nextHtml(r,leg)+lineHtml(leg)+afterHtml(r,leg))+totsHtml(r,on)+banners(r);
   for(const b of $('tabs').children){b.disabled=false;b.classList.toggle('on',b.dataset.tab===tab)}
   for(const p of document.querySelectorAll('.pane'))p.hidden=p.id!=='pane-'+tab;
   if(eff==='full'){
     const stops=r?.coverage==='complete'?[]:routeStopReasons(plan,rs);
     $('why').hidden=!stops.length;
     $('why').innerHTML=stops.length?`<span class="gold">搜索中停在</span>　${stops.map(esc).join('；')}`:'';
-    const listKey=JSON.stringify([plan.route_version,n,on,lootFilter,plan.settings?.heirloom_priority,plan.settings?.prefer_blood,sel]);
+    const listKey=JSON.stringify([plan.route_version,n,on,lootFilter,plan.settings?.heirloom_priority,plan.settings?.prefer_blood]);
     if(listKey!==routeListKey){$('list').innerHTML=routesHtml(rs,on);routeListKey=listKey}
+    else if(!$('list').children[sel]?.classList.contains('on')){
+      $('list').querySelector('.rt.on')?.classList.remove('on');
+      $('list').children[sel]?.classList.add('on');
+    }
     const dk=JSON.stringify([plan.route_version,r.id,plan.live_turn,plan.battle?.round]);
     if(tab==='timeline'&&dk!==detailKey){$('rounds').innerHTML=roundsHtml(r,leg);detailKey=dk;roundMoved=true}
     if(tab==='party'&&dk!==partyKey){
@@ -1486,6 +1509,7 @@ async function refresh(){
   let retry=0;
   try{
     const headers=planTag===null?{}:{'If-None-Match':planTag,Prefer:'wait=1'};
+    headers['X-DD-HUD']='1';
     if(plan?.route_version!=null)headers['X-DD-Route-Version']=String(plan.route_version);
     const response=await fetch('plan',{cache:'no-store',headers,signal:AbortSignal.timeout(2200)});
     if(response.status===304){disconnectedSince=null;return}

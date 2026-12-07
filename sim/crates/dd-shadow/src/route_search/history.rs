@@ -46,6 +46,13 @@ impl History {
         legs
     }
 
+    /// Deepest first. Link identity includes the entire preceding history.
+    pub fn replay_forks(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        std::iter::successors(self.tail.as_ref(), |link| link.prior.as_ref())
+            .filter(|link| Arc::strong_count(link) > 1)
+            .map(|link| (link.len, Arc::as_ptr(link) as usize))
+    }
+
     pub fn prefix(&self, len: usize) -> Self {
         let mut path = self.clone();
         while path.len() > len {

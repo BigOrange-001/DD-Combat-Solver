@@ -960,10 +960,24 @@ impl Session {
         };
         // Only kept routes need action descriptions and past combat states.
         // Shared legs cache reconstruction across alternatives and loot prefixes.
-        let hydrate = |route: &Route| -> Result<(), String> {
+        let replay_root = make_root();
+        let hydrate_from = |route: &Route, mut cache: Option<&mut BTreeMap<usize, Summary>>| -> Result<(), String> {
             if route.legs.last().is_none_or(|leg| leg.details.get().is_some()) { return Ok(()); }
-            let mut cursor = make_root();
-            for leg in route.legs.ordered() {
+            let mut cursor = replay_root.clone();
+            let mut forks = Vec::new();
+            if let Some(summaries) = cache.as_ref() {
+                for (depth, id) in route.legs.replay_forks() {
+                    if let Some(saved) = summaries.get(&id) {
+                        cursor.legs = route.legs.prefix(depth);
+                        cursor.active = Some(Arc::clone(&cursor.legs.last().unwrap().playback().after));
+                        cursor.summary = saved.clone();
+                        break;
+                    }
+                    forks.push((depth, id));
+                }
+            }
+            let skip = cursor.legs.len();
+            for leg in route.legs.ordered().into_iter().skip(skip) {
                 ensure_current()?;
                 if let Some(details) = leg.details.get() {
                     cursor.summary = summary(&details.after, &resolver, Some(&cursor.summary))?;
@@ -981,9 +995,14 @@ impl Session {
                     next.legs.push(Arc::clone(leg));
                     cursor = next;
                 }
+                if forks.last().is_some_and(|(depth, _)| *depth == cursor.legs.len()) {
+                    let (_, id) = forks.pop().unwrap();
+                    cache.as_mut().unwrap().insert(id, cursor.summary.clone());
+                }
             }
             Ok(())
         };
+        let hydrate = |route: &Route| hydrate_from(route, None);
         let execution_root = state.steam_qualification.as_ref().map(|_| super::view::execution_checkpoint(state));
         let farm_reward = farm.then(|| capture.game.farm_completion_reward(&state.context.quest_id).ok()).flatten();
         let base_plan = || {
@@ -1147,6 +1166,7 @@ impl Session {
         }
         let mut courtyard_tail_attempts = 0;
         let mut loot_search_time = None;
+        let mut results_started = None;
         let mut loot_choices = finished.iter().any(|route| route.loot_choice);
         if loot_tail && search_more && !reverse {
             // Prefer a known safe victory. A safe prefix of another confirmed win
@@ -1176,6 +1196,7 @@ impl Session {
                 loot_search_time = Some(start.elapsed() - loot_start);
                 ensure_current()?;
                 progress(SearchProgress::LootResults)?;
+                results_started = Some(Instant::now());
                 attempts += tail_attempts;
                 if courtyard_tail { courtyard_tail_attempts = tail_attempts; }
                 finished = routes;
@@ -1327,7 +1348,13 @@ impl Session {
                 reward_slots = 0;
             }
         }
-        for route in &alternatives { hydrate(route)?; }
+        let ranked = Instant::now();
+        // Alternatives own the history links until publication is complete.
+        let mut fork_summaries = BTreeMap::new();
+        for route in &alternatives {
+            hydrate_from(route, Some(&mut fork_summaries))?;
+        }
+        let hydrated = Instant::now();
         let reused = alternatives.iter().any(|r| r.reused);
         let status = if alternatives.first().is_some_and(|r| r.ended) {
             "ready"
@@ -1379,6 +1406,23 @@ impl Session {
         }
         plan["unknown_actions"] = json!(refusals);
         let mut checkpoints = BTreeMap::new();
+        if loot_choices && execution_root.is_some() && alternatives.len() > 1 && workers > 1
+            && let Some(pool) = expansion::pool(workers)
+        {
+            use rayon::prelude::*;
+            let mut seen = BTreeSet::new();
+            let states: Vec<_> = alternatives.iter().flat_map(|route| route.legs.ordered())
+                .map(|leg| &leg.playback().after)
+                .filter(|state| seen.insert(Arc::as_ptr(state)))
+                .collect();
+            for batch in states.chunks(workers.clamp(2, 16) * 2) {
+                ensure_current()?;
+                let values = pool.install(|| batch.par_iter()
+                    .map(|state| super::view::execution_checkpoint(state)).collect::<Vec<_>>());
+                checkpoints.extend(batch.iter().zip(values).map(|(state, cp)| (Arc::as_ptr(state), cp)));
+            }
+        }
+        let checked = Instant::now();
         let trinket_entries = if settings.loot_preview && alternatives.iter().any(|route| {
             route.loot.as_ref().is_some_and(|loot| loot.keys().any(|(kind, _)| kind == "trinket"))
         }) {
@@ -1420,6 +1464,14 @@ impl Session {
                 }
                 row
             }).collect::<Vec<_>>());
+        if let Some(begin) = results_started {
+            plan["solve"]["loot_results_ms"] = json!({
+                "ranking": ranked.duration_since(begin).as_millis() as u64,
+                "replay": hydrated.duration_since(ranked).as_millis() as u64,
+                "checkpoints_and_setup": checked.duration_since(hydrated).as_millis() as u64,
+                "route_rows": checked.elapsed().as_millis() as u64,
+            });
+        }
         if adaptive_search {
             plan["solve"]["merged_branches"] = json!(merged);
             if !farm {

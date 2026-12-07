@@ -971,7 +971,7 @@ pub(super) fn display(
             }
         }
     }
-    json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
+    let mut row = json!({"id":format!("r{rank}"),"rank":rank,"tags":tags,
         "continued_from":route.continued_from,
         "assumptions":route.state().input_context.prediction_assumptions,
         "coverage":if route.ended{"complete"}else{"partial"},"loot":loot,"loot_reason":loot_reason,
@@ -984,8 +984,10 @@ pub(super) fn display(
             "hp_lost":number((initial.hp()-route.summary.hp()) as f32/10.0),
             "remaining_dot":route.ended.then(||route.summary.remaining_dot_tenths() as f64 / 10.0),
             "stress":number((route.summary.stress()-initial.stress()) as f32/10.0),"supplies_used":used},
-        "steps":steps,"decision_steps":decision_steps,
-        "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()})
+        "party_end":route.summary.heroes.iter().map(|h|&h.view).collect::<Vec<_>>()});
+    row["steps"] = Json::Array(steps);
+    row["decision_steps"] = Json::Array(decision_steps);
+    row
 }
 
 #[cfg(test)]

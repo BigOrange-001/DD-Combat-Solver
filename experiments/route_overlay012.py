@@ -122,6 +122,25 @@ def load_settings(path):
     return read_settings(json.loads(raw))
 
 
+def hud_timeline(route):
+    return {"steps": route.get("steps", []),
+            "decision_steps": [{key: decision[key] for key in ("round", "cursor", "actor_guid", "step")
+                                if key in decision} for decision in route.get("decision_steps", [])]}
+
+
+def hud_routes(routes):
+    # Filters and rankings need all loot rows. Only the selected row needs its timeline.
+    result = []
+    for index, route in enumerate(routes):
+        row = dict(route)
+        if index == 0 or not re.fullmatch(r"r[0-9]+", route.get("id", "")):
+            row.update(hud_timeline(route))
+        else:
+            row.update(steps=[], decision_steps=[], timeline_pending=True)
+        result.append(row)
+    return result
+
+
 class RouteServer(ThreadingHTTPServer):
     daemon_threads = True
     def __init__(self, settings_path, *, game_root=ROOT, confirm_display=False,
@@ -347,6 +366,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(self.server.combat_names_script, "text/javascript; charset=utf-8")
         if endpoint == "ui":
             return self.send_data(json.dumps(self.server.ui).encode(), "application/json; charset=utf-8")
+        timeline = re.fullmatch(r"timeline/(\d+)/(r\d+)", endpoint or "")
+        if timeline:
+            with self.server.revised:
+                plan = self.server.plan
+                routes = plan.get("routes", []) if str(plan["route_version"]) == timeline[1] else []
+                route = next((row for row in routes if row["id"] == timeline[2]), None)
+            if route is None:
+                return self.send_error(404)
+            return self.send_data(json.dumps(hud_timeline(route), ensure_ascii=False, separators=(",", ":")).encode(),
+                                  "application/json; charset=utf-8")
         if endpoint == "plan":
             with self.server.revised:
                 previous = self.headers.get("If-None-Match")
@@ -362,7 +391,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.headers.get("X-DD-Route-Version") == str(plan["route_version"]):
                 plan = {key: value for key, value in plan.items() if key != "routes"}
-            return self.send_data(json.dumps(plan, ensure_ascii=False).encode(),
+            elif self.headers.get("X-DD-HUD") == "1" and "routes" in plan:
+                plan = dict(plan, routes=hud_routes(plan["routes"]))
+            return self.send_data(json.dumps(plan, ensure_ascii=False, separators=(",", ":")).encode(),
                                   "application/json; charset=utf-8", etag)
         if endpoint and endpoint.startswith("game/") and endpoint.lower().endswith(".png"):
             for root in (*reversed(self.server.mod_roots), self.server.game_root):
