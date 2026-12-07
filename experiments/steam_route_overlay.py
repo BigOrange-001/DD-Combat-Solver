@@ -659,7 +659,12 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if not awaiting_verification and (playback is None or start_request is not None
                                 or not playback.wait_for_native_action(hero_turn)):
                             needs_pass = playback is None or playback.needs_pass_button()
-                            sample = read_decision(memory, pass_button=needs_pass)
+                            returning = (playback is not None and server.settings["fast_finish"]
+                                         and pending is not None and pending.done() and requested_playback is playback
+                                         and requested_position == (playback.index, playback.stage)
+                                         and requested.generation == generation and root == playback.root)
+                            sample = read_decision(memory, pass_button=needs_pass,
+                                                   verified_input=requested_sample if returning else None)
                             if struct.unpack_from("<Q", sample[0], 40)[0] != battle_root:
                                 raise ValueError("读取期间战斗发生变化。")
                             selected = sample[2]["selection"]
@@ -969,7 +974,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                           and playback.stage != "manual_item" and not playback.manual_boss_target)
                         speed = server.settings["combat_speed"]
                         if fast_finish:
-                            speed = FAST_INPUT_SPEED if input_phase else FAST_EFFECT_SPEED
+                            resolving = (playback.stage == "settling" and
+                                         (hero_turn is None or not playback.settlement_observed(hero_turn)))
+                            speed = FAST_INPUT_SPEED if input_phase and not resolving else FAST_EFFECT_SPEED
                         combat_speed.update(speed, root if can_accelerate else None)
                         if rejection is not None and settled:
                             difference = playback.checkpoint_difference(
@@ -982,6 +989,12 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         else:
                             message = None if phase is None else playback.tick(
                                 memory, hud, root, phase, now, sample if decision else None, checkpoint_plan)
+                            # TARGET/PASS is now queued. Accelerate its first animation frame
+                            # without waiting another controller poll for a phase transition.
+                            if (fast_finish and can_accelerate and speed == FAST_INPUT_SPEED
+                                    and message is None and playback.stage == "settling" and playback.pending
+                                    and not playback.manual_boss_target):
+                                combat_speed.update(FAST_EFFECT_SPEED, root)
                     except PlaybackReadError as error:
                         record_playback_capture(failure_log, capture_witnesses, memory.pid, sequence,
                                                 playback, phase, hero_turn, error)
