@@ -840,13 +840,14 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, single_hp_reaction)?);
         }
     }
-    let ripostes = crate::riposte::build_counterattacks(state, game, &results)?;
+    let steam_riposte = state.steam_qualification.is_some();
+    let mut ripostes = if steam_riposte { Vec::new() }
+        else { crate::riposte::build_counterattacks(state, game, &results)? };
     if controlled_hero {
         effects.extend(crate::critical::party_relief_for_actor(state, game, skill, &results.targets, performer.key)?);
     }
-    // Native5947dc/594816 gives each Riposte result its own performer for
-    // critical relief, before59490a's killing-blow/stress processing.
-    for counter in &ripostes {
+    let counter_relief = |state: &mut BattleState, counter: &crate::riposte::Counterattack,
+                          effects: &mut Vec<crate::effects::Applied>| -> Result<(), String> {
         if let Some(r) = &counter.target {
             let actor = state
                 .actors
@@ -864,11 +865,32 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 counter.performer,
             )?);
         }
+        Ok(())
+    };
+    for counter in &ripostes {
+        counter_relief(state, counter, &mut effects)?;
     }
     let mut dead = vec![];
     let mut counter_killing_relief = std::collections::BTreeSet::new();
     crate::dots::begin_wildfire_queue(state);
-    for counter in &ripostes {
+    let iterations = if steam_riposte { results.targets.len() } else { ripostes.len() };
+    for index in 0..iterations {
+        let counter = if steam_riposte {
+            // Steam checks the original attacker's IsDead before visiting
+            // each defender. Resolve each counter's damage before testing the
+            // next defender, including a defender with zero Riposte chance.
+            if crate::riposte::actor_is_dead(state, &performer)? {
+                break;
+            }
+            let Some(counter) = crate::riposte::build_for_attack(state, game, &performer, skill,
+                results.does_damage, std::slice::from_ref(&results.targets[index]))?.pop()
+            else { continue };
+            counter_relief(state, &counter, &mut effects)?;
+            ripostes.push(counter);
+            ripostes.last().unwrap()
+        } else {
+            &ripostes[index]
+        };
         let Some(r) = &counter.target else {
             continue;
         };

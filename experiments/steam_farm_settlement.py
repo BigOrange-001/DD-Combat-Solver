@@ -90,11 +90,12 @@ def battle_endpoint(memory, root, wave):
         if len({row["guid"] for row in heroes}) != len(heroes):
             raise ValueError("战斗终点包含重复英雄。")
         kills, area_kills = memory.unpack("<II", wave + 0xC4)
+        waves_completed, = memory.unpack("<I", wave + 0x26C)
         complete, = memory.unpack("<B", wave + 0x375)
         battle, = memory.unpack("<I", root + 0x4B90)
         rules, = memory.unpack("<I", memory.base + RULES_RVA + 8)
         return dict(heroes=heroes, kills=kills, area_kills=area_kills, complete=bool(complete),
-                    rng=dict(Battle=battle, Rules=rules))
+                    waves_completed=waves_completed, rng=dict(Battle=battle, Rules=rules))
 
     first = read()
     if first != read() or memory.unpack("<Q", memory.base + ROOT_RVA) != (root,) or (
@@ -204,6 +205,11 @@ class FarmSettlement:
                 if raid["active"]:
                     end = battle_endpoint(memory, root, wave)
                     expected = raid["expected"]
+                    # Idle combat begins before the native teleport finishes.
+                    # Its round-end quota roll and area reset happen when the
+                    # wave counter advances, which is the forecast endpoint.
+                    if expected and end["waves_completed"] < expected.get("waves_completed", 0):
+                        return
                     self.record("battle", **identity, observed=end, predicted=expected,
                                 comparisons=compare_battle(expected, end) if expected else None)
                     raid["battle_captured"] = True

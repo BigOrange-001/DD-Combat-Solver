@@ -1,7 +1,7 @@
 //! Typed native DOT Buff construction. Field order/types and defaults come
 //! from original4ab6c4/4930e0; attachment GUID comes from5b1bc0.
 use crate::{
-    battle_state::{Actor, BattleState, Side},
+    battle_state::{Actor, ActorKey, BattleState, Side},
     native_schema::Value,
     native_tree::Node,
 };
@@ -237,6 +237,16 @@ pub(crate) fn refresh_monster_auras(state: &mut BattleState) -> Result<(), Strin
             state.properties.replace_subtree(&target.document, &path, group)?;
         }
     }
+    apply_monster_auras(state, &actors, None)
+}
+
+pub(crate) fn apply_spawned_monster_auras(state: &mut BattleState, key: ActorKey) -> Result<(), String> {
+    if state.steam_qualification.is_none() { return Ok(()); }
+    let actors = state.actors.clone();
+    apply_monster_auras(state, &actors, Some(key))
+}
+
+fn apply_monster_auras(state: &mut BattleState, actors: &[Actor], spawned: Option<ActorKey>) -> Result<(), String> {
     for provider in actors.iter().filter(|actor| actor.key.side == Side::Monsters
         && actor.hero.is_none())
     {
@@ -266,7 +276,9 @@ pub(crate) fn refresh_monster_auras(state: &mut BattleState) -> Result<(), Strin
                 row.at_mut("source_class_id")?.set(Value::Uint32(dd_data::dson013::hash(&provider.class)))?;
                 rows.push(row);
             }
-            for target in actors.iter().filter(|target| target.key.side == side && target.key != provider.key) {
+            for target in actors.iter().filter(|target| target.key.side == side && target.key != provider.key
+                && spawned.is_none_or(|key| target.key == key || provider.key == key))
+            {
                 append_rows(state, target, rows.clone())?;
             }
         }

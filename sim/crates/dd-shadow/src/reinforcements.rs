@@ -417,8 +417,14 @@ pub(crate) fn skill_summon(
             .parse::<f32>().map_err(|error| error.to_string())? * total;
         let previous = if previous_rank.is_some()
             && crate::effects::flag(effect, "summon_rank_is_previous_monster_class")? {
-            classes.iter().find(|class| prior_class == Some(Value::Uint32(dd_data::dson013::hash(&class.text))))
-                .map(|class| &class.text)
+            // The weighted draw still runs. When the replaced Corpse remembers
+            // its class, the native summon restores it independently of the
+            // fallback summon table (including its original difficulty).
+            match prior_class {
+                Some(Value::Uint32(hash)) if hash != 0 => game.monster_ids()
+                    .find(|class| dd_data::dson013::hash(class) == hash),
+                _ => None,
+            }
         } else { None };
         let class = previous.or_else(|| cumulative.into_iter().find(|(bound, _)| *bound > roll).map(|(_, class)| class))
             .ok_or("summon draw outside class distribution")?;

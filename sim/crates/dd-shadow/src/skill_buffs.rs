@@ -788,7 +788,7 @@ pub(crate) fn clear_retained_skill(state: &mut BattleState, actor: crate::battle
     crate::private010::cleared_selection(state, actor);
 }
 
-pub(crate) fn invalidate_retained_at_start(state: &mut BattleState) -> Result<(), String> {
+pub(crate) fn invalidate_retained_at_start(state: &mut BattleState, game: &GameData) -> Result<(), String> {
     let actor=state.current_actor()?.clone();
     if actor.key.side!=Side::Heroes{return Ok(())}
     let Some(id)=state.input_context.retained_skills.get(&actor.key) else{return Ok(())};
@@ -801,18 +801,45 @@ pub(crate) fn invalidate_retained_at_start(state: &mut BattleState) -> Result<()
         return Ok(());
     }
     let skill=actor.definition.skills.iter().find(|s|&s.id==id).ok_or("无法预测: retained start-turn skill absent")?;
-    // Steam phase 17 checks the front opponent's stealth cache before the
-    // normal targeting predicate. A positive cache exits the entire retained
-    // selection scan, even when a later opponent is a valid manual target.
+    // Steam's turn-start scan walks the opponent array in order. At each
+    // entry it clears the retained selection on stealth before testing
+    // that entry's target predicate. It stops on the first valid target.
     if state.steam_qualification.is_some() && actor.hero.is_some()
         && !skill.target.friendly && !skill.target.ranks.is_empty()
         && state.properties.value(&actor.document, &format!("{}/controlling_actor_guid", actor.actor_path))?
             == &Value::Uint32(0)
-        && let Some(front) = state.actors.iter().find(|target| target.key.side == Side::Monsters)
-        && crate::conditional_buffs::stealthed(state, front)?
     {
-        clear_retained_skill(state, actor.key);
-        return Ok(());
+        let mut before_stealth = Vec::new();
+        for target in state.actors.iter().filter(|target| target.key.side == Side::Monsters) {
+            if crate::conditional_buffs::stealthed(state, target)? {
+                let earlier_valid = if before_stealth.is_empty() {
+                    false
+                } else {
+                    // Reuse the native target facts at this turn's formation;
+                    // qualify the predicate only, before phase 29 chooses a skill.
+                    let mut input = state.clone();
+                    input.context.phase = 29;
+                    let matrix = crate::route_qualification::for_route_state(&input, game)?;
+                    let mut valid = false;
+                    if let Some(row) = matrix.skills.iter().find(|row| row.skill == skill.id) {
+                        for key in before_stealth {
+                            let fact = row.targets.iter().find(|fact| fact.target == key)
+                                .ok_or("retained target absent from qualification")?;
+                            valid |= fact.raw_predicate.known()
+                                .ok_or("无法预测: retained skill target predicate not aligned")?;
+                            if valid { break; }
+                        }
+                    }
+                    valid
+                };
+                if !earlier_valid {
+                    clear_retained_skill(state, actor.key);
+                    return Ok(());
+                }
+                break;
+            }
+            before_stealth.push(target.key);
+        }
     }
         let ordinary=!skill.target.multi && !skill.target.random
             && skill.tactical.extra_targets_count==0;

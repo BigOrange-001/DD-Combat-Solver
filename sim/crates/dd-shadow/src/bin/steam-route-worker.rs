@@ -181,8 +181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             json!({"status":"snapshot_loot_search", "sequence":decision.sequence}),
                         SearchProgress::LootResults =>
                             json!({"status":"snapshot_loot_results", "sequence":decision.sequence}),
-                        SearchProgress::FarmFirstRoute(plan) =>
-                            json!({"status":"snapshot_farm_first_route", "sequence":decision.sequence, "plan":plan}),
+                        SearchProgress::ImprovedRoute(plan) =>
+                            json!({"status":"snapshot_improved_route", "sequence":decision.sequence, "plan":plan}),
                     };
                     send(&progress)
                         .map_err(|error| error.to_string())

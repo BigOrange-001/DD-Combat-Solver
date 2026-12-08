@@ -497,6 +497,7 @@ fn add_farm_outcome(row: &mut Json, route: &Route) {
     {
         row["farm_terminal"] = json!({"heroes":heroes, "kills":wave["kills"]["Uint32"],
             "area_kills":wave["area_kills"]["Uint32"],"complete":wave["completed"],
+            "waves_completed":wave["waves"],
             "rng":route.state().rng.snapshot()});
     }
 }
@@ -1048,6 +1049,44 @@ impl Session {
         let mut repair_windows = Vec::new();
         let mut incumbent = None;
         let mut reward_complete=false;
+        let progress_loot_rules = (!farm && settings.loot_preview)
+            .then(|| loot_priority::Rules::load(&capture.game, state).ok()).flatten();
+        let ranked_finish = |route: &Route| {
+            let (harm, burden, supplies, dot, round, legs) = rank(route);
+            let score = progress_loot_rules.as_ref().and_then(|rules| {
+                Some(rules.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
+            });
+            (harm, burden, supplies, std::cmp::Reverse(score.map_or(0, |value| value.premium)), dot,
+             std::cmp::Reverse(score.map_or(0, |value| value.blood)),
+             std::cmp::Reverse(score.map_or(0, |value| value.preferred_heirlooms)),
+             std::cmp::Reverse(score), round, legs)
+        };
+        let mut published_rank = None;
+        let mut publish_finish = |session: &mut Self, progress: &mut dyn FnMut(SearchProgress) -> Result<(), String>, route: &Route, attempts| {
+            let priority = (!route.safe_ending(), ranked_finish(route));
+            if published_rank.is_some_and(|previous| previous <= priority)
+                || !settings.allows_round(initial.round, route.summary.round)
+            {
+                return Ok(());
+            }
+            ensure_current()?;
+            let mut plan = base_plan();
+            plan["status"] = json!("ready");
+            plan["status_reason"] = Json::Null;
+            plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),
+                "timelines":attempts,"distinct_routes":1,"shown":1,"reused":false,"limits":[]});
+            if let Some(limit) = settings.round_limit {
+                plan["solve"]["round_limit"] = json!(limit);
+            }
+            hydrate(route)?;
+            let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new());
+            add_farm_outcome(&mut row, route);
+            plan["routes"] = json!([row]);
+            progress(SearchProgress::ImprovedRoute(plan))?;
+            session.remember(capture, identity.clone(), settings.clone(), vec![route.clone()]);
+            published_rank = Some(priority);
+            Ok(())
+        };
         if reverse && search_more {
             partial.clear();
             let root = make_root();
@@ -1087,7 +1126,7 @@ impl Session {
                                 plan["solve"] = json!({"seconds":start.elapsed().as_secs_f64(),"timelines":attempts,"shown":1,"distinct_routes":1});
                                 plan["routes"] = json!([display(&child, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new())]);
                                 self.remember(capture, identity.clone(), settings.clone(), vec![child.clone()]);
-                                progress(SearchProgress::FarmFirstRoute(plan))?;
+                                progress(SearchProgress::ImprovedRoute(plan))?;
                                 finished = vec![child];
                             }
                         }
@@ -1114,30 +1153,10 @@ impl Session {
             };
             #[cfg(any(test, feature = "long-combat-benchmark"))]
             let seed = self.benchmark_seed.unwrap_or(seed);
-            let mut first_finish_published = false;
-            let mut first_farm_finish = |route: &Route, attempts| {
-                if first_finish_published || (loot_tail && !safe_loot_finish(route)) {
-                    return Ok(());
+            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut incumbent, &mut |route, attempts| publish_finish(self, &mut progress, route, attempts))? {
+                if let Some(best) = phase.finished.iter().min_by_key(|route| (!route.safe_ending(), ranked_finish(route))) {
+                    publish_finish(self, &mut progress, best, attempts + phase.attempts)?;
                 }
-                ensure_current()?;
-                let mut plan = base_plan();
-                plan["status"] = json!("ready");
-                plan["status_reason"] = Json::Null;
-                plan["solve"] = json!({"seconds":number(start.elapsed().as_secs_f32()),
-                    "timelines":attempts,"distinct_routes":1,"shown":1,"reused":false,"limits":[]});
-                if let Some(limit) = settings.round_limit {
-                    plan["solve"]["round_limit"] = json!(limit);
-                }
-                hydrate(route)?;
-                let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new());
-                add_farm_outcome(&mut row, route);
-                plan["routes"] = json!([row]);
-                progress(SearchProgress::FarmFirstRoute(plan))?;
-                self.remember(capture, identity.clone(), settings.clone(), vec![route.clone()]);
-                first_finish_published = true;
-                Ok(())
-            };
-            for phase in search.passes(make_root(), workers, seed, &cancelled, &mut incumbent, &mut first_farm_finish)? {
                 reward_complete |= phase.reward_complete;
                 attempts += phase.attempts;
                 setup_cuts += phase.setup_cuts;
@@ -1210,7 +1229,8 @@ impl Session {
                 progress(SearchProgress::LootSearch)?;
                 let loot_start = start.elapsed();
                 let tail = Search { budget: loot_start + Duration::from_secs(settings.loot_seconds), ..search };
-                let (routes, tail_attempts) = tail.loot_endings(best, workers, prefix, &finished, make_root, &cancelled)?;
+                let (routes, tail_attempts) = tail.loot_endings(best, workers, prefix, &finished, make_root, &cancelled,
+                    &mut |route, count| publish_finish(self, &mut progress, route, attempts + count))?;
                 loot_search_time = Some(start.elapsed() - loot_start);
                 ensure_current()?;
                 progress(SearchProgress::LootResults)?;
@@ -1245,19 +1265,7 @@ impl Session {
         let loot_score = |route: &Route| {
             Some(loot_rules?.evaluate(route.loot_inventory.as_ref()?, route.loot.as_ref()?, &settings))
         };
-        if loot_rules.is_some() {
-            finished.sort_by_cached_key(|route| {
-                let (harm, burden, supplies, dot, round, legs) = rank(route);
-                let score = loot_score(route);
-                (harm, burden, supplies,
-                 std::cmp::Reverse(score.map_or(0, |value| value.premium)), dot,
-                 std::cmp::Reverse(score.map_or(0, |value| value.blood)),
-                 std::cmp::Reverse(score.map_or(0, |value| value.preferred_heirlooms)),
-                 std::cmp::Reverse(score), round, legs)
-            });
-        } else {
-            finished.sort_by_cached_key(rank);
-        }
+        finished.sort_by_cached_key(ranked_finish);
         partial.sort_by_cached_key(|r| {
             (
                 r.harm(),

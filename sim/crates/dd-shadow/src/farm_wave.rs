@@ -967,6 +967,7 @@ fn place_mash(
         let new = state.actors.iter().find(|actor| actor.key == key).ok_or("Farm spawn body absent")?.clone();
         crate::controlled_burn::cross_ranks(state, &new, 0, new.formation_mask)?;
         apply_wave_spawn_effects(state, game, key)?;
+        crate::buffs::apply_spawned_monster_auras(state, key)?;
     }
     Ok(())
 }
