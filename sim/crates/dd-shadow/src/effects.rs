@@ -1795,7 +1795,7 @@ fn apply_operation(
     }
     let steam_monster_status = state.steam_qualification.is_some()
         && target.key.side == Side::Monsters && target.hero.is_none()
-        && (r.param("tag").is_some() || r.param("kill_enemy_types").is_some());
+        && (r.param("tag").is_some() || r.param("kill_enemy_types").is_some() || r.param("riposte").is_some());
     let monster_status = steam_monster_status || performer.key.side == Side::Heroes
         && target.key.side == Side::Monsters
         && (r.param("tag").is_some() || r.param("dotBleed").is_some() || r.param("dotPoison").is_some() || r.param("stun").is_some()
