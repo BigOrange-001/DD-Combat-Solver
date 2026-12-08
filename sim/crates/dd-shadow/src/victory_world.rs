@@ -10,10 +10,7 @@ pub(crate) fn clear_tile(state: &mut BattleState) -> Result<(), String> {
     else {
         return Err("无法预测: victory map area identifier type".into());
     };
-    if !area.iter().all(u8::is_ascii_alphanumeric) {
-        return Err("无法预测: victory map area identifier encoding".into());
-    }
-    let area = std::str::from_utf8(area).map_err(|e| e.to_string())?;
+    let area = crate::native_dson::map_area_name(area)?;
     let Value::Int32(index) = state
         .properties
         .value("persist.raid.json", "/base_root/areatile")?

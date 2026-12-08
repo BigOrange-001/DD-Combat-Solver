@@ -34,7 +34,9 @@ from steam_live_snapshot import (
     K, SoloMemory, captured_skill_use_count, read_decision, read_hero_turn,
     route_search_snapshot_key, running_darkest_images,
 )
-from steam_save_observer import copy_in_memory, file_id, find_steam_game, read_saved_fields, select_folder, steam_install
+from steam_save_observer import (
+    copy_in_memory, file_id, find_steam_game, raid_save_directory, read_saved_fields, select_folder, steam_install,
+)
 
 BUNDLED = getattr(sys, "frozen", False)
 DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DD Combat Solver" if BUNDLED else ROOT
@@ -210,23 +212,33 @@ def record_playback_capture(path, witnessed, pid, sequence, playback, phase, tur
 def playback_profile(profile, cache=None):
     if profile is None:
         return {}
-    names = ("game", "raid", "roster", "map", "upgrades", "town")
-    paths = [profile / f"persist.{name}.json" for name in names]
     try:
+        game_path = profile / "persist.game.json"
+        game_identity = file_id(game_path)
+        saved_game = cache.get(game_path) if cache is not None else None
+        game = saved_game[1] if saved_game and saved_game[0] == game_identity else copy_in_memory(game_path)
+        raid_dir = raid_save_directory(profile, game)
+        paths = [game_path, *(profile / f"persist.{name}.json" for name in ("roster", "upgrades", "town")),
+                 raid_dir / "persist.raid.json", raid_dir / "persist.map.json"]
+
         def identities():
             return {path: file_id(path) for path in paths if path.is_file()}
 
         before = identities()
-        result = {}
+        if before.get(game_path) != game_identity:
+            return {}
+        data = {game_path: game}
         for path, identity in before.items():
+            if path == game_path:
+                continue
             prior = cache.get(path) if cache is not None else None
-            result[path.name] = prior[1] if prior and prior[0] == identity else copy_in_memory(path)
+            data[path] = prior[1] if prior and prior[0] == identity else copy_in_memory(path)
         if before == identities():
             if cache is not None:
                 cache.clear()
-                cache.update((path, (identity, result[path.name])) for path, identity in before.items())
-            return result
-    except (OSError, ValueError):
+                cache.update((path, (identity, data[path])) for path, identity in before.items())
+            return {path.relative_to(profile).as_posix(): raw for path, raw in data.items()}
+    except (OSError, ValueError, struct.error):
         pass
     return {}
 
@@ -288,7 +300,8 @@ def find_profile(sample):
     # The disk save can lag behind live RNG draws at the same decision point.
     for profile in active_profiles():
         try:
-            raid = copy_in_memory(profile / "persist.raid.json")
+            game = copy_in_memory(profile / "persist.game.json")
+            raid = copy_in_memory(raid_save_directory(profile, game) / "persist.raid.json")
             fields = read_saved_fields(raid, {battle_path: "bool", quest_path: "string", party_path: "u32s"})
         except (OSError, ValueError, struct.error):
             continue

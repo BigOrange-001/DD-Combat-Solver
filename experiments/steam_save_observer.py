@@ -204,6 +204,17 @@ def file_id(path):
     return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
 
+def raid_save_directory(profile, game):
+    field = "base_root/raid_save"
+    saved = read_saved_fields(game, {field: "string"}).get(field, "")
+    if not isinstance(saved, str):
+        raise ValueError("远征存档目录的格式无效。")
+    relative = Path(saved)
+    if relative.drive or relative.root or ".." in relative.parts:
+        raise ValueError("远征存档目录超出当前战役存档槽。")
+    return profile / relative
+
+
 def copy_in_memory(path):
     with path.open("rb") as stream:
         data = stream.read(32 * 1024 * 1024 + 1)

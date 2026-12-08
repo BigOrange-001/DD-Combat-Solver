@@ -47,8 +47,21 @@ impl Properties {
     fn import(
         documents: BTreeMap<String, NativeDocument>,
         mut roster_mirrors: Vec<crate::roster_mirror::Mirror>,
+        steam: bool,
     ) -> Result<Self, String> {
+        let mut templates = BTreeMap::new();
+        let mut memory = BTreeMap::new();
         for (name, source) in &documents {
+            if steam && name == "persist.map.json" && (source.document.fields.iter().any(|field|
+                field.name_hash != dd_data::dson013::hash(&field.name)
+                    || field.object && field.name == "content_list"))
+            {
+                // Search only mutates battle tile fields. Keep the original
+                // map and populate its battle view without an export template.
+                let root = Tree::steam_route_map(&source.document, &source.fields)?;
+                memory.insert(name.clone(), crate::memory_state::Document::new(root));
+                continue;
+            }
             if !source.fields.unknown.is_empty()
                 || !source.fields.invalid.is_empty()
                 || source.fields.known.len()
@@ -60,25 +73,10 @@ impl Properties {
                     source.fields.unknown, source.fields.invalid
                 ));
             }
+            let tree = Tree::import(&source.document, &source.fields)?;
+            memory.insert(name.clone(), crate::memory_state::Document::new(tree.root.clone()));
+            templates.insert(name.clone(), tree);
         }
-        let templates = documents
-            .iter()
-            .map(|(name, source)| {
-                Ok((
-                    name.clone(),
-                    Tree::import(&source.document, &source.fields)?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
-        let memory: BTreeMap<_, _> = templates
-            .iter()
-            .map(|(name, tree)| {
-                (
-                    name.clone(),
-                    crate::memory_state::Document::new(tree.root.clone()),
-                )
-            })
-            .collect();
         for mirror in &mut roster_mirrors {
             mirror.bind_source(
                 memory
@@ -733,7 +731,7 @@ impl BattleState {
                 fields: battle_fields,
             },
         );
-        let mut properties = Properties::import(documents, roster_mirrors)?;
+        let mut properties = Properties::import(documents, roster_mirrors, steam.is_some())?;
         if let Some((name, actor)) = extra_actor {
             properties.insert_live_actor(&name, actor)?;
         }

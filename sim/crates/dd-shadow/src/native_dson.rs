@@ -65,6 +65,23 @@ fn unhex(s: &str) -> Result<Vec<u8>> {
 pub(crate) const FARM_WAVE_PATH: &str = "/base_root/wave_logic";
 pub(crate) const FARM_BACKGROUND_FLAG: &str = "shouldSwapRoomBgs";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldNames {
+    Strict,
+    Town,
+    Map,
+}
+
+pub(crate) fn map_area_name(bytes: &[u8]) -> Result<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(name) => Ok(name.to_owned()),
+        // The map writer appends the room/corridor index as one byte.
+        Err(_) if matches!(bytes, [b'r', b'o', b'o', 0x80..=0xff] | [b'c', b'o', b'r', 0x80..=0xff]) =>
+            Ok(bytes.iter().copied().map(char::from).collect()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 impl Document {
     fn field_index(&self, path: &str) -> Result<usize> {
         self.fields_by_path.get(path)
@@ -132,14 +149,17 @@ impl Document {
         Self::parse(&payload[4..])
     }
     pub fn parse(b: &[u8]) -> Result<Self> {
-        Self::parse_names(b, false)
+        Self::parse_names(b, FieldNames::Strict)
     }
     // Town's saved district table contains an original anonymous object.
     // Battle/Hero and oracle parsing keep their existing nonempty-name gate.
     pub(crate) fn parse_town_support(b: &[u8]) -> Result<Self> {
-        Self::parse_names(b, true)
+        Self::parse_names(b, FieldNames::Town)
     }
-    fn parse_names(b: &[u8], town_anonymous_objects: bool) -> Result<Self> {
+    pub(crate) fn parse_map_support(b: &[u8]) -> Result<Self> {
+        Self::parse_names(b, FieldNames::Map)
+    }
+    fn parse_names(b: &[u8], names: FieldNames) -> Result<Self> {
         dd_data::execution004::outside("DSON parse")?;
         #[cfg(feature = "timing-profile")]
         let _timing = dd_data::telemetry024c::scope("shadow_dson_parse");
@@ -197,7 +217,7 @@ impl Document {
             let offset = u32_at(b, p + 4)? as usize;
             let info = u32_at(b, p + 8)?;
             let name_len = ((info >> 2) & 511) as usize;
-            if (name_len < 2 && !(town_anonymous_objects && name_len == 1 && info & 1 != 0 && hash == 0))
+            if (name_len < 2 && !(names == FieldNames::Town && name_len == 1 && info & 1 != 0 && hash == 0))
                 || offset.checked_add(name_len).is_none_or(|end| end > length)
                 || !offsets.insert(offset)
             {
@@ -207,10 +227,13 @@ impl Document {
             if raw.last() != Some(&0) {
                 return Err("无法预测: unterminated DSON name".into());
             }
-            let name = std::str::from_utf8(&raw[..raw.len() - 1])
-                .map_err(|e| e.to_string())?
-                .to_string();
-            if dd_data::dson013::hash(&name) != hash {
+            let name_bytes = &raw[..raw.len() - 1];
+            let name = if names == FieldNames::Map {
+                map_area_name(name_bytes)?
+            } else {
+                std::str::from_utf8(name_bytes).map_err(|error| error.to_string())?.to_owned()
+            };
+            if dd_data::dson013::hash_bytes(name_bytes) != hash {
                 return Err("无法预测: native DSON field hash mismatch".into());
             }
             if (info & 1 != 0) != object_by_field[i].is_some() {

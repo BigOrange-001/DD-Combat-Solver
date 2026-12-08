@@ -20,7 +20,25 @@ impl Tree {
         projection
             .require_all_scalar_types()
             .map_err(|e| format!("无法预测: untyped native tree {e:?}"))?;
-        fn read(doc: &Document, p: &Projection, index: &mut usize) -> Result<Node, String> {
+        let root = Self::read_root(doc, projection, false)?;
+        let bytes = doc.rebuild()?;
+        let tree = Self {
+            root,
+            header: bytes[..64].try_into().unwrap(),
+        };
+        // Import must preserve the actual original writer metadata and padding.
+        if tree.encode_bytes(&tree.root)? != bytes {
+            return Err("无法预测: native tree import did not rebuild original bytes".into());
+        }
+        Ok(tree)
+    }
+
+    pub(crate) fn steam_route_map(doc: &Document, projection: &Projection) -> Result<Node, String> {
+        Self::read_root(doc, projection, true)
+    }
+
+    fn read_root(doc: &Document, projection: &Projection, battle_map: bool) -> Result<Node, String> {
+        fn read(doc: &Document, p: &Projection, index: &mut usize, battle_map: bool) -> Result<Node, String> {
             let field = doc
                 .fields
                 .get(*index)
@@ -28,15 +46,23 @@ impl Tree {
             *index += 1;
             let (body, padding) = if field.object {
                 let object = doc.object_row(*index - 1).ok_or("native object missing")?;
-                let children = (0..object[2])
-                    .map(|_| read(doc, p, index))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut children = Vec::with_capacity(object[2] as usize);
+                for _ in 0..object[2] {
+                    if battle_map && tile_contents(&doc.fields[*index].path) {
+                        // Contents such as doors and rescued Heroes belong to
+                        // exploration. Preserve their original map document.
+                        let contents = doc.object_row(*index).ok_or("native tile contents are not an object")?;
+                        *index += 1 + contents[3] as usize;
+                    } else {
+                        children.push(read(doc, p, index, battle_map)?);
+                    }
+                }
                 (Body::Object(Arc::new(children)), vec![])
             } else {
                 let v = p
                     .known
                     .get(&field.path)
-                    .ok_or("native type proof missing")?
+                    .ok_or_else(|| format!("无法预测: native type proof missing at {}", field.path))?
                     .value
                     .clone();
                 let skip = if matches!(v.kind(), Kind::Bool | Kind::Byte) {
@@ -63,20 +89,11 @@ impl Tree {
             }))
         }
         let mut index = 0;
-        let root = read(doc, projection, &mut index)?;
+        let root = read(doc, projection, &mut index, battle_map)?;
         if index != doc.fields.len() {
             return Err("native tree did not consume every field".into());
         }
-        let bytes = doc.rebuild()?;
-        let tree = Self {
-            root,
-            header: bytes[..64].try_into().unwrap(),
-        };
-        // Import must preserve the actual original writer metadata and padding.
-        if tree.encode_bytes(&tree.root)? != bytes {
-            return Err("无法预测: native tree import did not rebuild original bytes".into());
-        }
-        Ok(tree)
+        Ok(root)
     }
     pub fn at(&self, path: &str) -> Result<&Node, String> {
         let relative = path
@@ -201,6 +218,15 @@ impl Tree {
         Ok(out)
     }
 }
+
+fn tile_contents(path: &str) -> bool {
+    let Some((_, tiles)) = path.strip_prefix("/base_root/map/static_dynamic/areas/").and_then(|path| path.split_once("/tiles/")) else {
+        return false;
+    };
+    tiles.split_once('/')
+        .is_some_and(|(tile, child)| tile.starts_with("tile") && child == "content_list")
+}
+
 fn encode_value(value: &Value) -> Result<Vec<u8>, String> {
     Ok(match value {
         Value::Bool(v) => vec![u8::from(*v)],
