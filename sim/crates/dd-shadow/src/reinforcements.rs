@@ -267,7 +267,7 @@ pub(crate) fn skill_summon(
             || (summon_count > 1 && effect.param("summon_ranks").is_none())
             || effect.param("summon_ranks").is_some_and(|rank| rank.values.iter().any(|value| value.text.len() > 1)));
     if pending.performer != pending.target || (!steam_hero && pending.target.side != Side::Monsters)
-        || text("target")? != "performer" || !(1..=4).contains(&summon_count)
+        || text("target")? != "performer" || summon_count == 0 || !cocoon_refill && summon_count > 4
         || (summon_count != 1 && !repeated_front && !tentacle_wave && !general_summon && !cocoon_refill)
         || effect.params.iter().any(|param| !allowed.contains(&param.name.as_str())
             && !((collector.is_some() || general_summon) && param.name == "summon_limits")
@@ -278,28 +278,8 @@ pub(crate) fn skill_summon(
     }
     let chance = crate::native_number::darkest(text("chance")?)?;
     let accepted = chance > pending.roll;
-    if accepted && cocoon_refill {
-        let class = if pending.name == "Baron Refill Cocoons 1-3" { "curtain_G" } else { "curtain_F" };
-        let classes = &effect.param("summon_monsters").ok_or("Baron summon class table absent")?.values;
-        if summon_count != 3 || classes.len() != summon_count || classes.iter().any(|entry| entry.text != class)
-            || text("summon_ranks")? != "0" || text("summon_chances")? != "1.0"
-            || crate::effects::flag(effect, "summon_can_spawn_loot")?
-        {
-            return Err("无法预测: alternate Baron cocoon refill".into());
-        }
-        for _ in 0..summon_count {
-            state.rng.draw("Battle", "Baron cocoon refill selection", Call::Uniform)?;
-            let mut actors = enemy_rows(state)?;
-            if actors.iter().any(|(actor, _)| actor.hero.is_some() || actor.definition.size != 1) {
-                return Err("无法预测: Baron refill party layout".into());
-            }
-            if actors.len() < 4 {
-                actors.insert(0, skill_spawn(state, game, pending.performer, class, false)?);
-                store_enemies(state, actors)?;
-            }
-        }
-    } else if accepted && general_summon && !tentacle_wave {
-        summon_many(state, game, pending.performer, effect, summon_count, spawn_effects)?;
+    if accepted && (cocoon_refill || general_summon && !tentacle_wave) {
+        summon_many(state, game, pending.performer, effect, summon_count, cocoon_refill, spawn_effects)?;
     } else if accepted && tentacle_wave {
         let classes = &effect.param("summon_monsters").ok_or("summon class table absent")?.values;
         let [class] = classes.as_slice() else {
@@ -553,7 +533,7 @@ fn skill_spawn(
 
 pub(crate) fn summon_many(
     state: &mut BattleState, game: &GameData, performer: ActorKey,
-    raw: &dd_data::darkest::Record, count: usize,
+    raw: &dd_data::darkest::Record, count: usize, defer_monster_ranks: bool,
     spawn_effects: &mut Vec<crate::effects::Pending>,
 ) -> Result<(), String> {
     let column = |name| raw.param(name).map(|param| param.values.as_slice());
@@ -565,8 +545,8 @@ pub(crate) fn summon_many(
     let limits = column("summon_limits");
     let ranks = column("summon_ranks");
     let initiatives = column("summon_does_roll_initiatives");
-    if classes.is_empty() || classes.len() != weights.len()
-        || [limits, ranks, initiatives].into_iter().flatten()
+    if classes.is_empty()
+        || [Some(weights), limits, ranks, initiatives].into_iter().flatten()
             .any(|list| list.len() != 1 && list.len() != classes.len())
         || raw.param("summon_rank_is_previous_monster_class").is_some()
     {
@@ -578,7 +558,7 @@ pub(crate) fn summon_many(
         let width: usize = actors.iter().map(|(actor, _)| usize::from(actor.definition.size)).sum();
         let mut options = Vec::new();
         let mut total = 0.0;
-        for (index, (class, weight)) in classes.iter().zip(weights).enumerate().cycle().take(classes.len() * copies) {
+        for (index, class) in classes.iter().enumerate().cycle().take(classes.len() * copies) {
             let class = &class.text;
             let size = usize::from(crate::prepared_data::monster(game, class)?.size);
             if let Some(limits) = limits {
@@ -587,7 +567,8 @@ pub(crate) fn summon_many(
                     continue;
                 }
             }
-            let explicit = ranks.map(|list| list[index.min(list.len() - 1)].text.as_str());
+            let explicit = ranks.map(|list| list[index.min(list.len() - 1)].text.as_str())
+                .filter(|&rank| rank != "0");
             let mut insertion = 0;
             let mut replace = false;
             let mut offset = 0;
@@ -618,7 +599,7 @@ pub(crate) fn summon_many(
                     .any(|rank| usize::from(rank.saturating_sub(b'0')) >= width + 1));
                 insertion = if explicit.is_some() { actors.len() } else { 0 };
             }
-            let weight = native_number::darkest(&weight.text)?;
+            let weight = native_number::darkest(&weights[index.min(weights.len() - 1)].text)?;
             if weight <= 0.0 { return Err("invalid summon weight".into()); }
             total += weight;
             let roll_initiative = match initiatives.map(|list| list[index.min(list.len() - 1)].text.as_str()) {
@@ -626,12 +607,12 @@ pub(crate) fn summon_many(
                 Some("1") => true,
                 _ => return Err("invalid summon initiative flag".into()),
             };
-            options.push((total, class, insertion, replace, roll_initiative, available));
+            options.push((total, class, insertion, replace, roll_initiative, available, explicit));
         }
         if options.is_empty() { break; }
         let roll = state.rng.draw("Battle", "skill summon class selection", Call::Uniform)?
             .parse::<f32>()? * total;
-        let (_, class, mut insertion, replace, roll_requested, available) = options.into_iter()
+        let (_, class, mut insertion, replace, roll_requested, available, explicit) = options.into_iter()
             .find(|(bound, ..)| *bound > roll).ok_or("summon draw outside class table")?;
         if !available {
             // The native no-room branch joins the per-slot loop increment
@@ -639,10 +620,7 @@ pub(crate) fn summon_many(
             continue;
         }
         if replace {
-            if let Some(ranks) = ranks {
-                let index = classes.iter().position(|entry| &entry.text == class)
-                    .ok_or("summon class lost its accepted ranks")?;
-                let allowed = &ranks[index.min(ranks.len() - 1)].text;
+            if let Some(allowed) = explicit {
                 let corpse = &actors[insertion].1;
                 if !corpse.at("data/actor/buff_group")?.children()?.is_empty()
                     || !corpse.at("data/actor/actor_dot")?.children()?.is_empty()
@@ -677,7 +655,10 @@ pub(crate) fn summon_many(
         };
         let mut spawned = skill_spawn(state, game, performer, class, loot)?;
         let key = spawned.0.key;
-        let deferred_ranks = state.steam_qualification.is_some() && performer.side == Side::Heroes;
+        // Native insertion assigns the new Actor's rank only. The queued
+        // shuffle can still read the existing Actors' earlier rank masks.
+        let deferred_ranks = state.steam_qualification.is_some()
+            && (performer.side == Side::Heroes || defer_monster_ranks);
         if deferred_ranks {
             let prefix: usize = actors[..insertion].iter().map(|(actor, _)| usize::from(actor.definition.size)).sum();
             spawned.0.formation_mask = ((1 << spawned.0.definition.size) - 1) << prefix;

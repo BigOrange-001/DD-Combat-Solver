@@ -108,6 +108,8 @@ pub fn apply(
         .collect::<Vec<_>>();
     let steam_monsters = steam && (state.route_loot.is_some() || party_shuffle.is_some())
         && target.key.side == Side::Monsters;
+    let pending_ranks = steam && instant_shuffle && target.key.side == Side::Monsters
+        && state.input_context.replacement_ranks_dirty;
     let mut width = 0u32;
     let contiguous = party.iter().all(|actor| {
         let size = u32::from(actor.definition.size);
@@ -115,7 +117,7 @@ pub fn apply(
             return actor.formation_mask == 0;
         }
         let valid = size > 0 && width + size <= 4 && (size == 1 || steam_monsters)
-            && if steam && party_shuffle.is_some() {
+            && if steam && party_shuffle.is_some() || pending_ranks {
                 let rank = actor.formation_mask.trailing_zeros();
                 rank + size <= 4 && actor.formation_mask == ((1 << size) - 1) << rank
             } else {

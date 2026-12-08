@@ -368,6 +368,8 @@ impl Observation {
 
     fn original_actor(&self, actor: &crate::battle_state::Actor) -> Option<&Actor> {
         if actor.hero.is_some() {
+            // Control changes the party key, but the native Hero retains
+            // its class, class target predicates, and equipped skill slots.
             self.actors.iter().chain(&self.detached_heroes)
                 .find(|entry| entry.native_hero && entry.guid == actor.key.guid && entry.class == actor.class)
         } else {
@@ -646,10 +648,10 @@ impl Bound {
         Ok(authored)
     }
 
-    pub(crate) fn random_command_skills(&self, actor: ActorKey, mode: u32) -> Result<Vec<(&str, f32)>, String> {
+    pub(crate) fn random_command_skills(&self, actor: &crate::battle_state::Actor, mode: u32) -> Result<Vec<(&str, f32)>, String> {
         let priority = self.observation.random_command_priority_skill
             .ok_or("无法预测: random command priority selection input missing")?;
-        let observed = self.observation.actor(actor).ok_or("random command hero absent")?;
+        let observed = self.observation.original_actor(actor).ok_or("random command hero absent")?;
         let mut choices = Vec::new();
         for skill in &observed.equipped_skills {
             let native = &skill.qualification;
@@ -670,7 +672,7 @@ impl Bound {
         ranks: &[u32],
         move_launch: u32,
     ) -> Result<Vec<f32>, String> {
-        let observed = self.observation.actor(actor.key).ok_or("random move hero absent")?;
+        let observed = self.observation.original_actor(actor).ok_or("random move hero absent")?;
         let usable_move = matrix.skills.iter().find(|row| row.skill == "move")
             .and_then(|row| row.action_gate.known()).ok_or("unknown native move blocking gate")?;
         let mut weights = ranks.iter().map(|rank| f32::from(usable_move && move_launch & rank != 0))
@@ -705,8 +707,8 @@ impl Bound {
         skill: &str,
     ) -> Result<Vec<u32>, String> {
         use crate::native_schema::Value;
-        let observed = self.observation.actor(actor.key)
-            .filter(|row| row.native_hero && row.class == actor.class)
+        let observed = self.observation.original_actor(actor)
+            .filter(|row| row.native_hero)
             .ok_or("无法预测: friendly reaction performer missing from Steam skill data")?;
         let entry = observed.equipped_skills.iter().find(|entry| entry.id == skill)
             .ok_or("无法预测: friendly reaction skill missing from Steam skill data")?;
@@ -760,8 +762,8 @@ impl Bound {
         use crate::native_schema::Value;
         let observed = self
             .observation
-            .actor(actor.key)
-            .filter(|row| row.native_hero && row.class == actor.class)
+            .original_actor(actor)
+            .filter(|row| row.native_hero)
             .ok_or("缺少该英雄的原版技能数据")?;
         let slot = observed
             .equipped_skills
@@ -991,7 +993,7 @@ impl Bound {
         }
         let current_row = self
             .observation
-            .actor(current.key)
+            .original_actor(current)
             .ok_or("后续行动者缺少原版职业数据。")?;
         let resolver = Resolver::new(game)?;
         let mut facts = vec![];
@@ -1000,8 +1002,8 @@ impl Bound {
             let rank = resolver.route_rank_overrides(state, actor)?;
             let observed = self
                 .observation
-                .actor(actor.key)
-                .filter(|obs| obs.class == actor.class && (!new_battle || actor.hero.is_some()));
+                .original_actor(actor)
+                .filter(|_| !new_battle || actor.hero.is_some());
             let corpse = actor.is_corpse();
             let switching_captor = crate::captor011::steam_switching_captor(state, actor);
             let known_plain_mode = observed.is_none() && actor.key.side == Side::Monsters

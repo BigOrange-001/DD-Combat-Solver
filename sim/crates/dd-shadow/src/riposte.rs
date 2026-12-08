@@ -110,7 +110,11 @@ pub(crate) fn build_for_attack(
         {
             return Err("无法预测: counterattack outside ordinary Hero vs Monster".into());
         }
-        if let Some(skill) = skill && !skill.tactical.valid_modes.is_empty() {
+        // Steam looks up the class's reaction directly. The normal skill
+        // selection mode filter does not run before the counterattack roll.
+        if state.steam_qualification.is_none() && let Some(skill) = skill
+            && !skill.tactical.valid_modes.is_empty()
+        {
             let mode = state.properties.value(&actor.document,
                 &format!("{}/current_mode_id", actor.actor_path))?;
             if !skill.tactical.valid_modes.iter().any(|id| {

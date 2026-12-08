@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -53,13 +53,25 @@ struct Profile {
 impl Profile {
     fn read(path: &Path) -> Result<Self, String> {
         let get = |name| read(&path.join(name));
+        let game = get(FILES[0])?;
+        let game_doc = Document::parse(&game)?;
+        let saved = if game_doc.field("/base_root/raid_save").is_ok() {
+            game_doc.string("/base_root/raid_save")?
+        } else {
+            String::new()
+        };
+        let relative = Path::new(&saved);
+        if !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+            return Err("远征存档目录超出当前战役存档槽。".into());
+        }
+        let raid = path.join(relative);
         let town = path.join("persist.town.json");
         Ok(Self {
             archived: [
-                get(FILES[0])?,
-                get(FILES[1])?,
+                game,
+                read(&raid.join(FILES[1]))?,
                 get(FILES[2])?,
-                get(FILES[3])?,
+                read(&raid.join(FILES[3]))?,
             ],
             upgrades: get("persist.upgrades.json")?,
             town: town.is_file().then(|| read(&town)).transpose()?,
@@ -77,8 +89,13 @@ impl Profile {
                 files.push(file.clone());
                 continue;
             }
-            let document = Document::parse(raw)?;
-            let mut projection = project_backup(schema, name, &document)?;
+            let document = if name == "persist.map.json" {
+                Document::parse_map_support(raw)
+            } else {
+                Document::parse(raw)
+            }.map_err(|error| format!("{name}: {error}"))?;
+            let mut projection = project_backup(schema, name, &document)
+                .map_err(|error| format!("{name}: {error}"))?;
             if name == "persist.map.json" {
                 project_steam_fields(&document, &mut projection, conditional_mash_tile_writer)?;
             }

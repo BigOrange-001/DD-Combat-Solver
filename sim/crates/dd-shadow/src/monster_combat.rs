@@ -457,6 +457,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     for pending in pending {
         effects.push(crate::effects::apply(state, game, skill, &pending)?);
     }
+    crate::movement::settle_forced_moves(state, game)?;
     if state.input_context.boss_rules() && state.hp(performer.key)? <= 0.0
         && !crate::monster_life::awaits_death_skill(state, &performer)
     {

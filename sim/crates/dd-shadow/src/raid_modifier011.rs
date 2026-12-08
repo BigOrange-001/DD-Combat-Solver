@@ -187,11 +187,15 @@ pub(crate) fn import(
             .and_then(|n| u32::try_from(n).ok())
             .ok_or("invalid quest modifier owner")?;
         let key = ActorKey { side, guid };
+        let native_hero = actor["native_hero"] == true;
+        // Native control moves the same Hero to the opposing party with its
+        // existing quest Buffs. The ActorKey still follows its combat side.
+        let modifier_side = if native_hero { Side::Heroes } else { Side::Monsters };
         let ids = state
             .input_context
             .raid_modifier
             .as_ref()
-            .map_or(&[][..], |context| context.active_ids(side));
+            .map_or(&[][..], |context| context.active_ids(modifier_side));
         let buffs = actor["buffs"]
             .as_array()
             .ok_or("missing Steam Buff rows")?;
@@ -208,7 +212,7 @@ pub(crate) fn import(
                     }));
             // Steam snapshots show both area-owned sources missing on the
             // prisoner and still absent after return to the party.
-            let hag_prisoner = hag_captor && side == Side::Heroes && actor["native_hero"] == true
+            let hag_prisoner = hag_captor && side == Side::Heroes && native_hero
                 && !buffs.iter().any(|row| row["source"] == crate::farm_wave::LIGHT_SOURCE);
             if !rows.is_empty() || !(replaced_class || hag_prisoner) {
                 return Err("无法预测: quest modifier needs all native owner Buffs".into());

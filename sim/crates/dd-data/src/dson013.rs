@@ -4,8 +4,11 @@
 use crate::combat::Result;
 use serde_json::{Map, Value};
 pub fn hash(name: &str) -> u32 {
-    name.bytes()
-        .fold(0u32, |h, b| h.wrapping_mul(53).wrapping_add(u32::from(b)))
+    hash_bytes(name.as_bytes())
+}
+
+pub fn hash_bytes(name: &[u8]) -> u32 {
+    name.iter().fold(0u32, |h, &b| h.wrapping_mul(53).wrapping_add(u32::from(b)))
 }
 fn u32_at(b: &[u8], p: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(

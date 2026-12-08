@@ -160,6 +160,9 @@ fn steam_monster_is_dead(flags: Option<Flags>, hp: f32, can_die_from_damage: boo
 
 pub(crate) fn guard_is_dead(state:&BattleState,actor:&Actor)->Result<bool,String>{
     if actor.key.side!=Side::Monsters{return Err("无法预测: Monster guard predicate used for non-Monster".into())}
+    if actor.hero.is_some() {
+        return crate::lifecycle::hero_is_dead(state, actor);
+    }
     let flags=context(state).and_then(|c|c.actors.get(&actor.key)).and_then(|r|r.flags);
     let hp = state.hp(actor.key)?;
     if state.steam_qualification.is_some()
