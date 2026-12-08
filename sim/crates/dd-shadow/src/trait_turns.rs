@@ -1157,7 +1157,7 @@ pub(crate) fn execute_forced_random(
     )? else { return Err("random command Hero mode type".into()); };
     let mut skills = Vec::new();
     let mut weights = Vec::new();
-    for (name, weight) in steam.random_command_skills(actor.key, *mode)? {
+    for (name, weight) in steam.random_command_skills(&actor, *mode)? {
         let row = matrix.skills.iter().find(|row| row.skill == name)
             .ok_or_else(|| format!("无法预测: RandomCommand skill {name} qualification absent"))?;
         let targets = random_command_target_scan(state, game, &actor, row)?;

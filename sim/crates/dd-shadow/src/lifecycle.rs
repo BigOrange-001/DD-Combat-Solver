@@ -29,15 +29,15 @@ pub(crate) fn hero_is_dead(state: &BattleState, actor: &Actor) -> Result<bool, S
 /// SaveHero5418 and Load5b5c60 bind Hero+1280 to this already-imported u32.
 /// No sidecar, secondary state, or inferred zero is needed.
 pub fn hero_deathblows_survived(state: &BattleState, key: ActorKey) -> Result<u32, String> {
-    if key.side != Side::Heroes {
-        return Err("无法预测: Hero death-blow counter requested for non-Hero".into());
-    }
     let actor = state
         .actors
         .iter()
         .chain(&state.detached_actors)
         .find(|a| a.key == key)
         .ok_or("无法预测: death-blow counter Hero absent")?;
+    if actor.hero.is_none() {
+        return Err("无法预测: Hero death-blow counter requested for non-Hero".into());
+    }
     match state
         .properties
         .value(&actor.document, &format!("{}/dd_test_survived", actor.path))?
@@ -859,8 +859,9 @@ fn clear_after_damage_with_credit_policy(
             .iter()
             .any(|name| doc.records_keyed(name).next().is_some() && !(released && *name == "captor_full")
                 && !(state.input_context.steam_boss_rules && match *name {
-                    // These definitions participate in living-turn callbacks.
-                    // The native death scan uses the same death-class check.
+                    // The controller already returned its Heroes before this
+                    // scan; the native death-class check is then shared.
+                    "controller" => actor.definition.mechanics.boss.controller_stress.is_some(),
                     "companion" => actor.definition.mechanics.boss.companion.is_some(),
                     "captor_empty" => actor.definition.mechanics.boss.empty.is_some(),
                     "additional_effect" => crate::monster_life::only_trinket_exclusions(&doc),

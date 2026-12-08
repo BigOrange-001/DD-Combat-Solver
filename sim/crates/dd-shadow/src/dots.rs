@@ -293,7 +293,7 @@ fn hp_ticks(
         let resolver = Resolver::new(game)?;
         let received = (resolver.dot_damage_factor(state, actor)? * raw_amount).round();
         let before = state.hp(actor.key)?;
-        require_dot_health_callback(state, game, actor, before > received)?;
+        require_dot_health_callback(state, game, actor)?;
         let supported_monster_source = source_type == 6 || damage_type == 19;
         let ordinary_corpse_death=actor.hero.is_none() && actor.key.side==Side::Monsters
             && actor.class.starts_with("corpse_") && actor.definition.mechanics.lifecycle.turns==0
@@ -302,10 +302,10 @@ fn hp_ticks(
         // Apply the damage normally and leave replacement to its phase skill.
         let awaits_phase = crate::monster_life::awaits_death_skill(state, actor)
             && !crate::monster_life::is_dead_for_death_reaction(state, actor)?;
-        let ordinary_dot_death=actor.key.side==Side::Monsters && supported_monster_source && before>0.0
+        let ordinary_dot_death=actor.hero.is_none() && actor.key.side==Side::Monsters && supported_monster_source && before>0.0
             && received>=before && !awaits_phase
             && crate::monster_life::dot_kind_replacement_disabled(game,actor,damage_type)?;
-        let hero_enters = state.steam_qualification.is_some() && actor.key.side == Side::Heroes
+        let hero_enters = state.steam_qualification.is_some() && actor.hero.is_some()
             && before > 0.0 && received >= before;
         let hero_tests_death = state.steam_qualification.is_some() && state.route_loot.is_some()
             && actor.hero.is_some() && before == 0.0 && received > 0.0;
@@ -407,18 +407,15 @@ fn hp_ticks(
     }
     Ok(ticks)
 }
-fn require_dot_health_callback(
-    state: &BattleState, game: &GameData, actor: &Actor, nonlethal: bool,
-) -> Result<(), String> {
-    if actor.key.side == Side::Monsters {
+fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
+    if actor.hero.is_none() && actor.key.side == Side::Monsters {
         let raw = game.monster_document(&actor.class)?;
         if ["shared_health", "shape_shifter", "controller", "companion", "captor_empty", "captor_full", "hp_reaction"]
             .iter().any(|name| raw.records_keyed(name).next().is_some()
                 && !(state.input_context.steam_boss_rules && match *name {
                     "shared_health" | "shape_shifter" => true,
-                    // Control applies pressure on the Hero turn and releases
-                    // members on death. A nonlethal DOT uses ordinary HP damage.
-                    "controller" => nonlethal && actor.definition.mechanics.boss.controller_stress.is_some(),
+                    // The controller's death releases Heroes during cleanup.
+                    "controller" => actor.definition.mechanics.boss.controller_stress.is_some(),
                     // Phase 38 companion upkeep and an empty captor's skill
                     // do not replace the Monster's damage callback.
                     "companion" => actor.definition.mechanics.boss.companion.is_some(),
@@ -458,7 +455,7 @@ pub(crate) fn finish_burn_turn(
     }
     let damage = (stacks as f32 * resolver.dot_damage_factor(state, actor)?).round();
     if damage <= 0.0 { return Ok(true); }
-    require_dot_health_callback(state, game, actor, before > damage)?;
+    require_dot_health_callback(state, game, actor)?;
     let mut entered = None;
     if actor.hero.is_some() && before == 0.0 {
         crate::death_door::survive_dot(state, game, actor)?;

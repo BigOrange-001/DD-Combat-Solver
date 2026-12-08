@@ -621,13 +621,13 @@ impl<'a> Resolver<'a> {
                 "in_activity" if owner.key.side == Side::Heroes =>
                     state.town_activity011.rule(owner.key.guid)?,
                 "in_camp" if owner.key.side == Side::Heroes && !buff.invert => camp_rule(state)?,
-                "stress_above" if owner.key.side == Side::Heroes =>
+                "stress_above" if owner.hero.is_some() =>
                     float(state, owner, "m_Stress")? >= buff.threshold,
-                "stress_below" if owner.key.side == Side::Heroes =>
+                "stress_below" if owner.hero.is_some() =>
                     float(state, owner, "m_Stress")? <= buff.threshold,
-                "virtued" if owner.key.side == Side::Heroes =>
+                "virtued" if owner.hero.is_some() =>
                     !string(state, owner, "virtue_type_id")?.is_empty(),
-                "afflicted" if owner.key.side == Side::Heroes =>
+                "afflicted" if owner.hero.is_some() =>
                     !string(state, owner, "affliction_type_id")?.is_empty(),
                 "lightabove" => torch > buff.threshold,
                 "lightbelow" => torch < buff.threshold,
@@ -797,7 +797,7 @@ impl<'a> Resolver<'a> {
                     ]
                     .contains(&b.rule.as_str())
                     && !(state.steam_qualification.is_some()
-                        && actor.key.side == Side::Heroes
+                        && actor.hero.is_some()
                         && b.rule == "virtued")
                     // Room/corridor rules read the raid area, without a
                     // skill or target in the Death's Door pressure context.
@@ -2514,16 +2514,16 @@ impl<'a> Resolver<'a> {
             "hpabove" => self.hp_fraction(state, actor, target, skill)? >= b.threshold,
             "target_hpbelow" => self.hp_fraction(state, target, actor, skill)? <= b.threshold,
             "target_hpabove" => self.hp_fraction(state, target, actor, skill)? >= b.threshold,
-            "stress_above" if actor.key.side == Side::Heroes => {
+            "stress_above" if actor.hero.is_some() => {
                 float(state, actor, "m_Stress")? >= b.threshold
             }
-            "stress_below" if actor.key.side == Side::Heroes => {
+            "stress_below" if actor.hero.is_some() => {
                 float(state, actor, "m_Stress")? <= b.threshold
             }
-            "afflicted" if actor.key.side == Side::Heroes => {
+            "afflicted" if actor.hero.is_some() => {
                 !string(state, actor, "affliction_type_id")?.is_empty()
             }
-            "virtued" if actor.key.side == Side::Heroes => {
+            "virtued" if actor.hero.is_some() => {
                 !string(state, actor, "virtue_type_id")?.is_empty()
             }
             "is_target_corpse" => state.steam_qualification.as_ref()
