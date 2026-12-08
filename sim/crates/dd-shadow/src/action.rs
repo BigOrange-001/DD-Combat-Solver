@@ -806,6 +806,11 @@ fn execute(
                     raw_heal.unwrap(),
                     format_args!("{} {} -> {:?}", actor.class, skill.id, key),
                 )?;
+                // The native skill-heal callback queues heal narration per
+                // recipient. Its entry roll shares the cocoon hatch RNG.
+                if steam && let Some(rng) = next.input_context.auxiliary_rng.as_mut() {
+                    rng.uniform();
+                }
                 if outcome.recovery_unavailable {
                     if skill_targets.len() != 1 && next.steam_qualification.is_none() {
                         return Err(
@@ -1567,6 +1572,13 @@ fn execute(
         // 5b10ec drains the requests in death order after immediate
         // TargetData effects, before 5b117d dispatches deferred effects.
         crate::dots::drain_wildfire_queue(&mut next, game)?;
+        // A broken cocoon changes class on the same Actor before queued
+        // skill effects resolve. Those effects use the new class's stats.
+        for damage in damage_changes.iter().filter(|damage| damage.pending_death) {
+            if crate::monster_spawn::hatch_after_death(&mut next, game, damage.target)? {
+                transformed.push(damage.target);
+            }
+        }
         let mut deferred_healing = Vec::new();
         let mut deferred_global_effects = Vec::new();
         // Damage queues defender reactions before the attack's deferred global effects.

@@ -195,10 +195,10 @@ fn class_spawn_node(
                     total += weight;
                     options.push((total, class.text.as_str()));
                 }
-                // 5e00a5 uses a third minstd object at 2a35ce8. The native
-                // Battle and Rules seeds do not determine the hatch class.
+                // SetClass samples the native auxiliary generator for the
+                // authored weighted death-class table.
                 let rng = state.input_context.auxiliary_rng.as_mut()
-                    .ok_or("无法预测: missing pre-action auxiliary RNG for randomized Baron cocoon hatching at 5e00b3")?;
+                    .ok_or("无法预测: missing pre-action auxiliary RNG for randomized Baron cocoon hatching")?;
                 let roll = rng.uniform() * total;
                 state.input_context.auxiliary_used = true;
                 options.iter().find(|(bound, _)| *bound > roll).or_else(|| options.last())
@@ -635,9 +635,8 @@ pub(crate) fn replace_class(
             .map(|mode| mode.guard_families.clone()).unwrap_or_default();
         let mut row = if reset_hp && !inline_change {
             if cocoon && let Some(rng) = state.input_context.auxiliary_rng.as_mut() {
-                // Existing-body class changes call the actor presentation
-                // replacement at 5e0cd0 before using the same auxiliary
-                // stream for the new form's death class at 5e00b3.
+                // The existing Actor queues class-change narration before
+                // SetClass samples the new form's death class.
                 rng.uniform();
             }
             let mut row = if steam {
@@ -931,7 +930,7 @@ pub(crate) fn death_phase(
             let count = text(raw, "summon_count")?.parse::<usize>().map_err(|error| error.to_string())?;
             if !(1..=4).contains(&count) { return Err("invalid phase summon count".into()); }
             let mut callbacks = Vec::new();
-            crate::reinforcements::summon_many(state, game, actor.key, raw, count, &mut callbacks)?;
+            crate::reinforcements::summon_many(state, game, actor.key, raw, count, false, &mut callbacks)?;
             if !callbacks.is_empty() {
                 return Err("无法预测: spawn callback requires a combat skill context".into());
             }
@@ -1094,6 +1093,10 @@ pub(crate) fn hatch_after_death(
     let definition = crate::prepared_data::monster(game, class)?;
     if definition.size != actor.definition.size {
         return Err("curtain hatch class changed formation width".into());
+    }
+    if let Some(rng) = state.input_context.auxiliary_rng.as_mut() {
+        // OnDeathFinish requests the same class-change narration.
+        rng.uniform();
     }
     let mut row = class_spawn_node(state, game, class, actor.key.guid, true)?;
     for field in ["combat_ready", "buff_group_next_guid", "rounds_in_ranks", "check_round_ranks",
