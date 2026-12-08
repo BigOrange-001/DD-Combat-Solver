@@ -3178,7 +3178,7 @@ impl<'a> Resolver<'a> {
                     },
                 )?
             },
-            can_miss: skill.tactical.boss.can_miss,
+            can_miss: skill.tactical.boss.can_miss && !target.definition.mechanics.boss.restrictions.cannot_miss,
             can_crit: skill.tactical.crit_valid,
             ignore_protection: skill.tactical.ignore_protection,
             corpse: target.is_corpse(),

@@ -773,6 +773,7 @@ impl Search<'_> {
         known_endings: &[Route],
         root: impl FnOnce() -> Route,
         cancelled: &impl Fn() -> bool,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<(Vec<Route>, usize), String> {
         let tail_width = 48;
         let mut frontier = vec![if prefix_len == 0 {
@@ -806,15 +807,17 @@ impl Search<'_> {
         let first_round = frontier[0].state().source_runtime.round;
         frontier[0].loot_choice = true;
         let mut finished = BTreeMap::<Loot, Route>::new();
-        let mut record = |mut route: Route| {
+        let mut record = |mut route: Route, attempts| {
             if safe_loot_finish(&route) {
                 route.loot_choice = true;
                 let key = route.loot.as_ref().unwrap();
                 let cost = |r: &Route| (r.summary.round, r.legs.len(), r.supply_count(), r.summary.battle_loss());
                 if finished.get(key).is_none_or(|old| cost(&route) < cost(old)) {
+                    publish_finish(&route, attempts)?;
                     finished.insert(key.clone(), route.archived());
                 }
             }
+            Ok::<_, String>(())
         };
         let locked = best.legs.prefix(prefix_len);
         for route in known_endings {
@@ -822,7 +825,7 @@ impl Search<'_> {
             // Shared legs establish the identical action prefix and RNG history.
             if route.legs.len() > prefix_len && (prefix_len == 0
                 || route.legs.prefix(prefix_len).last().zip(locked.last()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))) {
-                record(route.clone());
+                record(route.clone(), 0)?;
             }
         }
         let mut attempts = 0;
@@ -840,7 +843,7 @@ impl Search<'_> {
                     if !child.ended {
                         next.push(child);
                     } else {
-                        record(child);
+                        record(child, attempts)?;
                     }
                 }
             }
@@ -879,13 +882,13 @@ impl Search<'_> {
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
         incumbent: &mut Option<(Route, Duration, u8)>,
-        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
         let requested = self.settings.search_width;
         if !self.adaptive_search || self.settings.round_limit.is_some()
             || root.state().steam_qualification.is_none() || requested.get() == 1
         {
-            return self.pressure_passes(root, workers, seed, cancelled, first_farm_finish);
+            return self.pressure_passes(root, workers, seed, cancelled, publish_finish);
         }
         let one = NonZeroU8::MIN;
         let farm = root.state().input_context.farm_wave.is_some();
@@ -897,10 +900,10 @@ impl Search<'_> {
             ..*self
         };
         let first = if deep_scout {
-            scout.diverse_first_win(&root, workers, seed, 16, self.budget / 2, cancelled)?
+            scout.diverse_first_win(&root, workers, seed, 16, self.budget / 2, cancelled, publish_finish)?
         } else {
             scout.explore_with_progress(
-                vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+                vec![root.clone()], workers, seed, false, cancelled, publish_finish,
             )?
         };
         #[cfg(feature = "long-combat-benchmark")]
@@ -917,10 +920,10 @@ impl Search<'_> {
                 measured_width = NonZeroU8::new(2).unwrap();
                 let pressure = Search { scale: Scale::Farm(measured_width), boss_pressure: true, ..scout };
                 phases.push(pressure.explore_with_progress(
-                    vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+                    vec![root.clone()], workers, seed, false, cancelled, publish_finish,
                 )?);
             } else {
-                scout.complete_long_fight(&root, &[], &mut phases, workers, seed, cancelled)?;
+                scout.complete_long_fight(&root, &[], &mut phases, workers, seed, cancelled, publish_finish)?;
             }
         }
         if root.state().loot_rolls.is_some() && phases.iter().any(|p| p.finished.iter().any(ready_to_lock)) {
@@ -963,12 +966,12 @@ impl Search<'_> {
             let elapsed = self.start.elapsed();
             let safe = Search { avoid_new_harm: true, track_setups: true,
                 budget: elapsed + self.budget.saturating_sub(elapsed) / 2, ..wide };
-            let pass = safe.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+            let pass = safe.explore_with_progress(vec![root.clone()], workers, seed, false, cancelled, publish_finish)?;
             let improved = pass.finished.iter().any(Route::safe_ending);
             phases.push(pass);
             if improved || self.timed_out() { return Ok(phases); }
         }
-        phases.extend(wide.pressure_passes(root.clone(), workers, seed, cancelled, first_farm_finish)?);
+        phases.extend(wide.pressure_passes(root.clone(), workers, seed, cancelled, publish_finish)?);
         if deep_scout {
             // The ordinary phases can exhaust their frontier or sub-budget
             // long before the user's deadline. Spend the spare time trying
@@ -978,7 +981,7 @@ impl Search<'_> {
                 if self.timed_out() || phases.iter().any(|pass| !pass.finished.is_empty()) {
                     break;
                 }
-                phases.push(scout.diverse_first_win(&root, workers, seed, width, self.budget, cancelled)?);
+                phases.push(scout.diverse_first_win(&root, workers, seed, width, self.budget, cancelled, publish_finish)?);
             }
         }
         Ok(phases)
@@ -987,6 +990,7 @@ impl Search<'_> {
     fn diverse_first_win(
         &self, root: &Route, workers: usize, seed: PruningRng, width: usize,
         budget: Duration, cancelled: &impl Fn() -> bool,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Explored, String> {
         let targets = completion_targets(root);
         let deep = Search {
@@ -995,7 +999,7 @@ impl Search<'_> {
             budget,
             ..*self
         };
-        let pass = deep.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+        let pass = deep.explore_with_progress(vec![root.clone()], workers, seed, false, cancelled, publish_finish)?;
         #[cfg(feature = "long-combat-benchmark")]
         if std::env::var_os("DD_ROUTE_BENCHMARK_FIRST_WIN").is_some() {
             eprintln!("DD_ROUTE_DEEP_SCOUT {}", serde_json::json!({
@@ -1016,20 +1020,20 @@ impl Search<'_> {
         workers: usize,
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
-        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
         if !self.adaptive_search || self.settings.round_limit.is_some()
             || root.state().steam_qualification.is_none() || root.state().input_context.farm_wave.is_some()
         {
-            return self.search_passes(root, workers, seed, cancelled, first_farm_finish);
+            return self.search_passes(root, workers, seed, cancelled, publish_finish);
         }
         let conservative = Search { adaptive_risk: false, ..*self };
         if root.summary.exposed() {
-            let mut phases = conservative.search_passes(root, workers, seed, cancelled, first_farm_finish)?;
+            let mut phases = conservative.search_passes(root, workers, seed, cancelled, publish_finish)?;
             if let Some(p) = phases.first_mut() { p.pressure_policy = Some("exposed_party"); }
             return Ok(phases);
         }
-        let mut phases = self.search_passes(root.clone(), workers, seed, cancelled, first_farm_finish)?;
+        let mut phases = self.search_passes(root.clone(), workers, seed, cancelled, publish_finish)?;
         if !phases.iter().any(|p| p.incumbent_cuts > 0 || p.postponed_risky > 0 || p.expired_parents > 0) {
             return Ok(phases);
         }
@@ -1046,7 +1050,7 @@ impl Search<'_> {
         if phases.iter().any(|p| !p.finished.is_empty()) {
             for p in &mut phases { p.partial.clear(); p.boundary.clear(); }
         }
-        let mut reference = conservative.search_passes(root, workers, seed, cancelled, first_farm_finish)?;
+        let mut reference = conservative.search_passes(root, workers, seed, cancelled, publish_finish)?;
         if let Some(harm) = best_finished_harm(&reference) {
             for p in &mut phases { p.finished.retain(|r| preserves_serious_outcome(r.harm(), harm)); }
             reference[0].pressure_policy = Some("risky_win_rechecked");
@@ -1063,7 +1067,7 @@ impl Search<'_> {
         workers: usize,
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
-        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Vec<Explored>, String> {
         if root.state().input_context.farm_wave.is_some() {
             let search = Search { scale: Scale::Farm(self.settings.search_width), ..*self };
@@ -1075,19 +1079,19 @@ impl Search<'_> {
                 let pressure = Search { boss_pressure: true, budget: self.budget / 3, ..search };
                 if !pressure.timed_out() {
                     phases.push(pressure.explore_with_progress(
-                        vec![root.clone()], workers, seed, false, cancelled, first_farm_finish,
+                        vec![root.clone()], workers, seed, false, cancelled, publish_finish,
                     )?);
                 }
             }
             if phases.is_empty() || !search.timed_out() {
                 phases.push(search.explore_with_progress(
-                    vec![root], workers, seed, false, cancelled, first_farm_finish,
+                    vec![root], workers, seed, false, cancelled, publish_finish,
                 )?);
             }
             return Ok(phases);
         }
         if self.settings.round_limit.is_some() {
-            return Ok(vec![self.explore(vec![root], workers, seed, false, cancelled)?]);
+            return Ok(vec![self.explore_with_progress(vec![root], workers, seed, false, cancelled, publish_finish)?]);
         }
         // All deadlines use the original start time. Reserve at least three
         // quarters of the search budget for longer lines and extra openings.
@@ -1096,7 +1100,7 @@ impl Search<'_> {
             budget: self.start.elapsed() + self.budget.saturating_sub(self.start.elapsed()) / 4,
             ..*self
         };
-        let mut classic = initial.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+        let mut classic = initial.explore_with_progress(vec![root.clone()], workers, seed, false, cancelled, publish_finish)?;
         if classic.finished.iter().any(ready_to_lock) { return Ok(vec![classic]); }
         let widen = classic.pruned || classic.timed_out;
         let boundary = std::mem::take(&mut classic.boundary);
@@ -1129,7 +1133,7 @@ impl Search<'_> {
             elapsed + remaining / 2
         } else { self.budget }, ..*self };
         if long_fight && !search.timed_out() {
-            search.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled)?;
+            search.complete_long_fight(&root, &boundary, &mut phases, workers, seed, cancelled, publish_finish)?;
             if phases.iter().any(|pass|pass.repair_stalled) {
                 return Ok(phases);
             }
@@ -1144,7 +1148,7 @@ impl Search<'_> {
                 return Ok(phases);
             }
             let resumed = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, recovery_death_limit: recovery.map(|(deaths, _)| deaths), ..search };
-            phases.push(resumed.explore(boundary, workers, seed, has_safe_ending(&phases), cancelled)?);
+            phases.push(resumed.explore_with_progress(boundary, workers, seed, has_safe_ending(&phases), cancelled, publish_finish)?);
         }
         if phases.iter().any(|p| p.finished.iter().any(ready_to_lock)) { return Ok(phases); }
         if widen && steam && self.generic_loot && self.settings.loot_preview
@@ -1173,10 +1177,10 @@ impl Search<'_> {
                 && probe_time >= elapsed;
             if probe {
                 let clean = Search { postpone_risky: true, budget: elapsed + probe_time, ..focused };
-                let pass = clean.explore(vec![root.clone()], workers, seed, false, cancelled)?;
+                let pass = clean.explore_with_progress(vec![root.clone()], workers, seed, false, cancelled, publish_finish)?;
                 phases.push(pass);
             } else {
-                phases.push(focused.explore(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled)?);
+                phases.push(focused.explore_with_progress(vec![root.clone()], workers, seed, has_safe_ending(&phases), cancelled, publish_finish)?);
             }
             let elapsed = search.start.elapsed();
             let observed_cost = rerun_started.elapsed();
@@ -1203,8 +1207,8 @@ impl Search<'_> {
                 }
                 if search.memory.allows_widening(base, width) {
                     let adaptive = Search { incumbent_harm: best_finished_harm(&phases), track_setups: long_fight, scale: Scale::Extended(width), budget, widening: true, recovery_death_limit: limit, ..search };
-                    phases.push(adaptive.explore(
-                        vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled,
+                    phases.push(adaptive.explore_with_progress(
+                        vec![root.clone()], workers, PruningRng(extra_seed.next()), has_safe_ending(&phases), cancelled, publish_finish
                     )?);
                 } else {
                     phases.last_mut().unwrap().widening_memory_limited = true;
@@ -1222,7 +1226,7 @@ impl Search<'_> {
                     break;
                 }
                 let retry_seed = PruningRng(retry_seeds.next());
-                phases.push(search.explore(vec![root.clone()], workers, retry_seed, false, cancelled)?);
+                phases.push(search.explore_with_progress(vec![root.clone()], workers, retry_seed, false, cancelled, publish_finish)?);
             }
         }
         if needs_completion && !long_fight && !search.timed_out()
@@ -1230,7 +1234,7 @@ impl Search<'_> {
         {
             let fallback = phases.iter().flat_map(|phase| &phase.partial)
                 .min_by_key(|r| (r.harm(), r.summary.enemy_hp, r.summary.battle_loss())).cloned();
-            search.complete_long_fight(&root, fallback.as_slice(), &mut phases, workers, seed, cancelled)?;
+            search.complete_long_fight(&root, fallback.as_slice(), &mut phases, workers, seed, cancelled, publish_finish)?;
         }
         Ok(phases)
     }
@@ -1269,12 +1273,13 @@ impl Search<'_> {
         workers: usize,
         seed: PruningRng,
         cancelled: &impl Fn() -> bool,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<(), String> {
         let targets = completion_targets(root);
         let elapsed = self.start.elapsed();
         let completion = Search { completion_targets: Some(&targets), track_setups: true,
             budget: elapsed + self.budget.saturating_sub(elapsed) / 3, ..*self };
-        phases.push(completion.explore(vec![root.clone()], workers, seed, false, cancelled)?);
+        phases.push(completion.explore_with_progress(vec![root.clone()], workers, seed, false, cancelled, publish_finish)?);
         let elapsed = self.start.elapsed();
         let repair_deadline = elapsed + self.budget.saturating_sub(elapsed) / 3;
         let tight_boss = self.stable_boss_search && self.generic_loot
@@ -1291,7 +1296,7 @@ impl Search<'_> {
             let Some((prefix, anchor)) = repair_start(self, root, route, &targets, &tried, cancelled)? else { break };
             let previous = incumbent.map(|route|route.harm());
             let repair = Search { incumbent_harm: best_finished_harm(phases), anchor: Some(&anchor), budget: repair_deadline, ..completion };
-            phases.push(repair.explore(vec![prefix], workers, seed, false, cancelled)?);
+            phases.push(repair.explore_with_progress(vec![prefix], workers, seed, false, cancelled, publish_finish)?);
             tried.push(anchor);
             // Stop spending reserve when a full local repair of a costly win
             // produces only strictly worse irreversible outcomes.
@@ -1314,17 +1319,6 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn explore(
-        &self,
-        frontier: Vec<Route>,
-        workers: usize,
-        rng: PruningRng,
-        safe_ending_found: bool,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Explored, String> {
-        self.explore_with_progress(frontier, workers, rng, safe_ending_found, cancelled, &mut |_, _| Ok(()))
-    }
-
     fn explore_with_progress(
         &self,
         mut frontier: Vec<Route>,
@@ -1332,7 +1326,7 @@ impl Search<'_> {
         mut rng: PruningRng,
         mut safe_ending_found: bool,
         cancelled: &impl Fn() -> bool,
-        first_farm_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
+        publish_finish: &mut impl FnMut(&Route, usize) -> Result<(), String>,
     ) -> Result<Explored, String> {
         let boss = self.boss;
         let settings = self.settings;
@@ -1363,7 +1357,6 @@ impl Search<'_> {
         let mut boundary = Vec::new();
         let mut finished = Vec::new();
         let mut best_earlier_finish: Option<Route> = None;
-        let mut farm_finish_reported = false;
         let mut first_win_at = None;
         let mut partial = Vec::new();
         let mut deferred = Vec::new();
@@ -1513,10 +1506,7 @@ impl Search<'_> {
                                     "stress_tenths_end": child.summary.stress(),
                                 }));
                             }
-                            if farm && !farm_finish_reported {
-                                first_farm_finish(&child, attempts)?;
-                                farm_finish_reported = true;
-                            }
+                            publish_finish(&child, attempts)?;
                             if self.use_incumbent_pruning() {
                                 let harm = child.harm();
                                 best_harm = Some(best_harm.map_or(harm, |best| best.min(harm)));

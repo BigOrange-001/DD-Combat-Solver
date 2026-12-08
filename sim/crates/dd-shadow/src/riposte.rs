@@ -226,7 +226,7 @@ pub(crate) fn consume_buffs(
     crate::conditional_buffs::consume_on_rule(state, game, &actor, 25)
 }
 
-fn actor_is_dead(state: &BattleState, actor: &Actor) -> Result<bool, String> {
+pub(crate) fn actor_is_dead(state: &BattleState, actor: &Actor) -> Result<bool, String> {
     if actor.hero.is_some() {
         crate::lifecycle::hero_is_dead(state, actor)
     } else {

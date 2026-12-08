@@ -35,7 +35,7 @@ pub fn before_turn(state: &mut BattleState, game: &GameData) -> Result<Vec<Tick>
     // Phase17 calls58c330 at746e2c again, before DOT/duration processing.
     // GUID changes come from a second native reconstruction, not renumbering.
     crate::skill_buffs::refresh_retained(state, game)?;
-    crate::skill_buffs::invalidate_retained_at_start(state)?;
+    crate::skill_buffs::invalidate_retained_at_start(state, game)?;
     let actor = state.current_actor()?.clone();
     let slot = &state.queue[state.context.cursor as usize];
     let monster_bonus = (state.input_context.boss_rules()

@@ -335,7 +335,7 @@ def read_worker_reply(worker):
 
 def run_worker(worker, scratch, sample, memory, sequence, profile, settings, previous_published,
                expected_checkpoints=(), verify_only=False, playback_interval=None, loot_updates=None,
-               farm_first_route=None, playback_route_rank=None):
+               improved_route=None, playback_route_rank=None):
     runtime, history, observation = sample
     (scratch / "decision.i2").write_bytes(runtime)
     (scratch / "decision.h2").write_bytes(history)
@@ -357,14 +357,14 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
         while (reply := read_worker_reply(worker)) is not None:
             status = reply["status"]
             loot_phase = {"snapshot_loot_search": "loot_search", "snapshot_loot_results": "loot_results"}.get(status)
-            if loot_phase is None and status != "snapshot_farm_first_route":
+            if loot_phase is None and status != "snapshot_improved_route":
                 break
             if reply["sequence"] != sequence or verify_only:
                 raise RuntimeError("搜索进度与当前请求不同。")
             if loot_phase is not None and loot_updates is not None:
                 loot_updates.put(loot_phase)
-            elif status == "snapshot_farm_first_route" and farm_first_route is not None:
-                farm_first_route(reply["plan"])
+            elif status == "snapshot_improved_route" and improved_route is not None:
+                improved_route(reply["plan"])
     except BrokenPipeError:
         reply = None
     if reply is None:
@@ -524,7 +524,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         storage_expected_bytes=130_000_000, storage_defer_job_cleanup=True,
                     )
             pending = None
-            pending_first_plan = None
+            pending_best_plan = None
             requested = None
             requested_sample = None
             completed = None
@@ -591,7 +591,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if pending is not None:
                             cancel.touch(exist_ok=True)
                         publish_search_wait(server, visible, live_turn=preview_turn,
-                                            stopped=visible is None or visible is not pending_first_plan)
+                                            stopped=visible is None or visible is not pending_best_plan)
                 if hud:
                     if hud.failure:
                         raise RuntimeError(f"游戏内界面无法加载：{hud.failure}")
@@ -795,15 +795,16 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                                  sequence=sequence, reason=restart_reason, **details)
                     if (server is not None and requested_playback is None and not superseded
                             and decision == requested and halted != decision and not cancel.exists()
-                            and not pending_farm.empty()):
-                        pending_first_plan = pending_farm.get_nowait()
+                            and not pending_improvements.empty()):
+                        while not pending_improvements.empty():
+                            pending_best_plan = pending_improvements.get_nowait()
                         if not pending.done():
-                            visible = pending_first_plan
+                            visible = pending_best_plan
                             visible_sample = requested_sample
                             previous_published = visible["battle"]["decision_id"]
                             preview_turn = None
                             record_plan_assumptions(assumption_log, logged_assumptions, memory.pid, sequence, visible)
-                            server.publish("ready", data=dict(visible, battle_progress="refining",
+                            server.publish("ready", data=dict(visible, battle_progress=loot_progress or "refining",
                                                              search_request=sequence))
                     if (server is not None and decision == requested and not cancel.exists()
                             and loot_progress is not None and loot_progress_shown != loot_progress
@@ -826,7 +827,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         current_route = visible if manual_stop or not superseded and decision == requested else None
                         publish_search_wait(server, current_route, live_turn=preview_turn,
                                             stopped=manual_stop and (current_route is None
-                                                or current_route is not pending_first_plan))
+                                                or current_route is not pending_best_plan))
                     # Keep a finished reply through a brief capture gap, but
                     # drain cancelled requests even when no decision is available.
                     if pending.done() and (decision == requested or superseded or cancelled):
@@ -859,7 +860,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                                          {"reason": pending_timeout_reason or str(error)})
                                 result = None
                             elif (decision == requested and not cancel.exists() and retry_decision != requested
-                                  and pending_first_plan is None):
+                                  and pending_best_plan is None):
                                 retry_decision = requested
                                 print(f"{error} 正在为当前决策重试一次。", file=sys.stderr, flush=True)
                                 result = None
@@ -880,8 +881,8 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         completed = decision
                         if pending_timeout_reason:
                             result = {"status": "unavailable", "status_reason": pending_timeout_reason}
-                        if result["status"] != "ready" and pending_first_plan is not None:
-                            result = pending_first_plan
+                        if result["status"] != "ready" and pending_best_plan is not None:
+                            result = pending_best_plan
                         if probe:
                             output(result)
                             return 0 if result["status"] == "ready" else 4
@@ -914,7 +915,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                 verify_only = playback is not None
                 if halted is not None and decision == halted:
                     publish_search_wait(server, visible, live_turn=preview_turn,
-                                        stopped=visible is None or visible is not pending_first_plan)
+                                        stopped=visible is None or visible is not pending_best_plan)
                 elif (stable and (verify_only or decision != completed) and checkpoint_plan is None
                       and rejection is None and not waiting_for_action
                       and (not verify_only or now >= checkpoint_retry_at)):
@@ -932,18 +933,18 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             retry_decision = None
                         cancel.unlink(missing_ok=True)
                         pending_loot = SimpleQueue()
-                        pending_farm = SimpleQueue()
-                        pending_first_plan = None
+                        pending_improvements = SimpleQueue()
+                        pending_best_plan = None
                         loot_progress = loot_progress_shown = None
 
-                        def farm_first_route(plan, inbox=pending_farm):
+                        def improved_route(plan, inbox=pending_improvements):
                             inbox.put(plan)
                             wake.set()
 
                         args = (worker, scratch, sample, memory, sequence, profile, decision.settings,
                                 previous_published, expected_checkpoints, verify_only,
                                 playback.replay_interval(hero_turn) if verify_only else None,
-                                pending_loot, farm_first_route,
+                                pending_loot, improved_route,
                                 playback.rank if verify_only and previous_published == playback.source_decision
                                 else None)
                         pending = executor.submit(run_worker, *args)

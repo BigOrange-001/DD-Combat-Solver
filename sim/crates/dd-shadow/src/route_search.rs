@@ -28,7 +28,7 @@ use view::*;
 pub enum SearchProgress {
     LootSearch,
     LootResults,
-    FarmFirstRoute(Json),
+    ImprovedRoute(Json),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
