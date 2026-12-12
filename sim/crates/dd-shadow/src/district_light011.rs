@@ -176,19 +176,34 @@ impl Context {
     }
 }
 
-pub fn table(state:&crate::battle_state::BattleState,game:&GameData)->Result<Darkness,String>{
+pub(crate) fn table<'a>(
+    state: &'a crate::battle_state::BattleState,
+    game: &GameData,
+    default: &'a std::sync::OnceLock<Result<Darkness, String>>,
+) -> Result<std::borrow::Cow<'a, Darkness>, String> {
+    use std::borrow::Cow;
     let raid_override = raid_rules_override(state);
     if state.steam_qualification.is_some() && let Some(id) = raid_override
         && let Some(darkness) = game.raid_darkness_override(id)?
     {
-        return Ok(darkness);
+        return Ok(Cow::Owned(darkness));
     }
     if state.steam_qualification.is_none() && (state.input_context.bloodlight_torch.is_some()
         || state.input_context.stop_at_settlement && raid_override == Some("cc"))
     {
-        return Ok(game.bloodlight()?.darkness);
+        return Ok(Cow::Owned(game.bloodlight()?.darkness));
     }
-    Ok(match &state.district_light011.active {Some(active)=>active.darkness.clone(),None=>game.lighting(100)?.table})
+    if let Some(active) = &state.district_light011.active {
+        return Ok(Cow::Borrowed(&active.darkness));
+    }
+    // Only immutable prepared data has a generation-scoped resolver. Select
+    // the actual band from the live fractional torch level on every query.
+    if game.overlay.prepared_valid004() {
+        default.get_or_init(|| game.lighting(100).map(|light| light.table))
+            .as_ref().map(Cow::Borrowed).map_err(Clone::clone)
+    } else {
+        Ok(Cow::Owned(game.lighting(100)?.table))
+    }
 }
 
 pub(crate) fn raid_rules_override(state: &crate::battle_state::BattleState) -> Option<&str> {

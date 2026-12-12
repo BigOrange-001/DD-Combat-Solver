@@ -899,7 +899,7 @@ fn spawn_mash(state: &mut BattleState, game: &GameData, classes: &[String], repl
     let wave = state.input_context.farm_wave.as_ref().unwrap();
     let mut front = Vec::with_capacity(classes.len());
     for class in classes {
-        let authored = game.monster_document(class)?;
+        let authored = game.monster_document_ref(class)?;
         let prefers = authored.records_keyed("wave_spawning").next().and_then(|row| {
             dd_data::combat::text(row, "prefers_front").ok()
         }).is_some_and(|value| value.eq_ignore_ascii_case("true"));

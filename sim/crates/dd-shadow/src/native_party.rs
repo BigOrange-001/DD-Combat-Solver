@@ -254,7 +254,8 @@ pub(crate) fn remove_bag_item(state: &mut BattleState, item_type: &str, id: &str
     const PATH: &str = "/base_root/party/inventory/items";
     const DOCUMENT: &str = "persist.raid.json";
     let mut party = (*state.party).clone();
-    let slot = party.slots.iter_mut().find(|slot| index.is_none_or(|index| slot.index == index)
+    let slots = party.slots_mut();
+    let slot = slots.iter_mut().find(|slot| index.is_none_or(|index| slot.index == index)
         && slot.item.as_ref().is_some_and(|item| item.item_type == item_type && item.id == id && item.amount > 0))
         .ok_or("没有剩余的指定补给")?;
     let item = slot.item.as_mut().unwrap();
@@ -276,7 +277,7 @@ pub(crate) fn remove_bag_item(state: &mut BattleState, item_type: &str, id: &str
         for (position, row) in rows.iter_mut().enumerate().skip(index) {
             row.name = position.to_string();
         }
-        for item in party.slots.iter_mut().filter_map(|slot| slot.item.as_mut()) {
+        for item in slots.iter_mut().filter_map(|slot| slot.item.as_mut()) {
             if item.original_saved_index > index { item.original_saved_index -= 1; }
         }
     } else {
@@ -291,7 +292,7 @@ pub(crate) fn remove_bag_item(state: &mut BattleState, item_type: &str, id: &str
 
 pub(crate) fn set_bag_trigger_count(state: &mut BattleState, index: usize, count: i32) -> Result<(), String> {
     let mut party = (*state.party).clone();
-    let item = party.slots.iter_mut().find(|slot| slot.index == index)
+    let item = party.slots_mut().iter_mut().find(|slot| slot.index == index)
         .and_then(|slot| slot.item.as_mut()).ok_or("original bag trinket slot absent")?;
     let property = "triggers_remaining";
     if !matches!(item.fields.get(property), Some(Value::Int32(n)) if *n >= 0) || count < 0 {
@@ -331,6 +332,64 @@ pub struct Statistic {
     pub time_stamp: Value,
     pub parameters: Vec<StatisticParameter>,
 }
+const HERO_ORDER: &str = "/base_root/party/heroes";
+
+/// The imported projection includes the whole raid. Movement only replaces
+/// one field. Keep the entire projection available to readers and exporters
+/// without cloning every saved value and its provenance on every move.
+#[derive(Debug, Clone)]
+pub struct PartyFields {
+    original: Arc<Projection>,
+    order: Option<Vec<u32>>,
+    current: std::sync::OnceLock<Arc<Projection>>,
+}
+
+impl PartyFields {
+    fn new(original: Projection) -> Self {
+        Self { original: Arc::new(original), order: None, current: Default::default() }
+    }
+
+    fn set_order(&mut self, order: &[u32], missing: &'static str) -> Result<(), String> {
+        let field = self.original.known.get(HERO_ORDER).ok_or(missing)?;
+        self.order = match &field.value {
+            Value::Words(initial) if initial == order => None,
+            _ => Some(order.to_vec()),
+        };
+        self.current.take();
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for PartyFields {
+    type Target = Projection;
+
+    fn deref(&self) -> &Projection {
+        let Some(order) = &self.order else { return &self.original };
+        self.current.get_or_init(|| {
+            let mut projection = (*self.original).clone();
+            // set_order validated this key in the immutable original.
+            projection.known.get_mut(HERO_ORDER).unwrap().value = Value::Words(order.clone());
+            Arc::new(projection)
+        })
+    }
+}
+
+impl PartialEq for PartyFields {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.original, &other.original) {
+            self.order == other.order
+        } else {
+            **self == **other
+        }
+    }
+}
+
+impl Serialize for PartyFields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Party {
     pub heroes: Vec<u32>,
@@ -338,11 +397,21 @@ pub struct Party {
     pub moving_left: bool,
     pub retreat_room: [u8; 4],
     pub hunger_room_buffer: i32,
-    pub slots: Vec<Slot>,
-    pub statistics: BTreeMap<String, Vec<Statistic>>,
-    pub fields: Projection,
+    pub slots: Arc<[Slot]>,
+    pub statistics: Arc<BTreeMap<String, Vec<Statistic>>>,
+    pub fields: PartyFields,
 }
 impl Party {
+    pub(crate) fn slots_mut(&mut self) -> &mut [Slot] {
+        Arc::make_mut(&mut self.slots)
+    }
+
+    pub(crate) fn set_heroes(&mut self, order: Vec<u32>, missing: &'static str) -> Result<(), String> {
+        self.fields.set_order(&order, missing)?;
+        self.heroes = order;
+        Ok(())
+    }
+
     pub fn import(doc: &Document, runtime: &RuntimeInput) -> Result<Self, String> {
         let fields = Schema::registered()?.project(doc);
         Self::import_inner(doc, runtime, fields, false)
@@ -630,9 +699,51 @@ impl Party {
             moving_left: *moving_left,
             retreat_room: *retreat_room,
             hunger_room_buffer: i32_value(&fields, "/base_root/party/hunger_room_buffer")?,
-            slots,
-            statistics,
-            fields,
+            slots: slots.into(),
+            statistics: Arc::new(statistics),
+            fields: PartyFields::new(fields),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_schema::{Kind, Known};
+
+    fn projection(order: Vec<u32>) -> Projection {
+        let field = Known {
+            kind: Kind::Words,
+            value: Value::Words(order),
+            source_calls: vec!["source".into()],
+        };
+        Projection {
+            known: BTreeMap::from([(HERO_ORDER.into(), field)]),
+            unknown: vec![],
+            invalid: vec![],
+        }
+    }
+
+    #[test]
+    fn hero_order_isolated_across_forks_and_round_trips() {
+        let original = PartyFields::new(projection(vec![1, 2]));
+        let mut moved = original.clone();
+        moved.set_order(&[2, 1], "missing").unwrap();
+        assert_ne!(moved, original);
+        assert!(moved.current.get().is_none());
+        let mut fallen = moved.clone();
+        let serialize = |v: &PartyFields| serde_json::to_value(v).unwrap();
+        assert_eq!(serialize(&moved), serde_json::to_value(projection(vec![2, 1])).unwrap());
+        assert_eq!(moved, PartyFields::new(projection(vec![2, 1])));
+        fallen.set_order(&[2], "missing").unwrap();
+        assert_eq!(fallen.known[HERO_ORDER].value, Value::Words(vec![2]));
+        assert_eq!(moved.known[HERO_ORDER].value, Value::Words(vec![2, 1]));
+        moved.set_order(&[1, 2], "missing").unwrap();
+        assert_eq!(moved, original);
+        assert_eq!(serialize(&moved), serialize(&original));
+        assert!(moved.current.get().is_none());
+        let mut invalid = projection(vec![]);
+        invalid.known.clear();
+        assert_eq!(PartyFields::new(invalid).set_order(&[], "missing").unwrap_err(), "missing");
     }
 }

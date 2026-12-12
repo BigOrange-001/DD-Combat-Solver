@@ -216,7 +216,7 @@ fn finish_battle(
     }
     for actor in state.actors.iter().filter(|a| a.key.side == Side::Monsters) {
         if actor.hero.is_some() { return Err("无法预测: controlled Hero at battle end".into()); }
-        let doc = game.monster_document(&actor.class)?;
+        let doc = game.monster_document_ref(&actor.class)?;
         let unoccupied_controller = state.input_context.boss_rules()
             && state.actors.iter().all(|a| a.key.side != Side::Monsters || a.hero.is_none());
         let linked_death = defeated_master(state, actor)?;

@@ -72,6 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = format!("{:x}", Sha256::digest(fs::read(std::env::current_exe()?)?));
     let mut importer = Importer::for_live_prediction(root);
     let mut routes = Session::default();
+    #[cfg(feature = "long-combat-benchmark")]
+    if let Ok(raw) = std::env::var("DD_ROUTE_BENCHMARK_SEED") {
+        let seed = u64::from_str_radix(raw.trim_start_matches("0x"), 16)?;
+        if seed == 0 {
+            return Err("pruning seed must be nonzero".into());
+        }
+        routes = Session::for_benchmark(seed);
+    }
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     let mut input = io::stdin().lock().lines();
     #[cfg(windows)]
@@ -166,6 +174,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Ok(checkpoint_miss("当前行动点与所选路线的核对点不同".into()));
             }
+            #[cfg(feature = "long-combat-benchmark")]
+            let solve_started = std::time::Instant::now();
             let (identity, mut plan) = routes.solve_with_progress(
                 &capture,
                 decision.settings,
@@ -188,6 +198,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|error| error.to_string())
                 },
             )?;
+            #[cfg(feature = "long-combat-benchmark")]
+            eprintln!("SOLVE_MS {}", solve_started.elapsed().as_secs_f64() * 1000.0);
             plan["applied_mods"] = json!(importer.applied_mods());
             if decision.shared_route_prefixes { compact_routes(&mut plan); }
             let mut reply = json!({"status":"snapshot_route","sequence":decision.sequence,"identity":identity});

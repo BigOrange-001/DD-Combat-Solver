@@ -19,14 +19,28 @@ struct BuffEntry {
     rules: Weak<ResolverData>,
     actor: Weak<Vec<Node>>,
     options: Weak<Vec<Node>>,
+    runtime: Box<[Node]>,
+    fallen_at_door: bool,
+    recovery_rows: bool,
     equipment: Option<Weak<[crate::trinket_events::EquippedBuff]>>,
     class: String,
     hero: bool,
     settlement: bool,
     value: Arc<[Buff]>,
 }
+// HP, stress and position writes replace the actor block but normally leave
+// its serialized Buff rows untouched. Weak handles prevent address reuse
+// without pinning any battle state. A collision is always a cache miss.
+struct SerializedBuff {
+    rules: Weak<ResolverData>,
+    row: Weak<crate::memory_state::NodeData>,
+    value: Buff,
+}
+const BUFF_SLOTS: usize = 128;
 thread_local! {
     static BUFF_CACHE: RefCell<Vec<BuffEntry>> = const { RefCell::new(Vec::new()) };
+    static BUFF_ROWS: RefCell<[Option<SerializedBuff>; BUFF_SLOTS]> =
+        const { RefCell::new([const { None }; BUFF_SLOTS]) };
 }
 
 fn runtime_stat_buff(row: &Node) -> bool {
@@ -56,36 +70,25 @@ fn camp_rule(state: &BattleState) -> Result<bool, String> {
 }
 
 fn string<'a>(state: &'a BattleState, actor: &Actor, path: &str) -> Result<&'a str, String> {
-    match state
-        .properties
-        .value(&actor.document, &format!("{}/{path}", actor.path))?
-    {
+    match state.properties.value_under(&actor.document, &actor.path, path)? {
         Value::String(s) => Ok(s),
         _ => Err(format!("无法预测: expected native string {path}")),
     }
 }
 fn uint(state: &BattleState, actor: &Actor, path: &str) -> Result<u32, String> {
-    match state
-        .properties
-        .value(&actor.document, &format!("{}/{path}", actor.path))?
-    {
+    match state.properties.value_under(&actor.document, &actor.path, path)? {
         Value::Uint32(n) => Ok(*n),
         _ => Err(format!("无法预测: expected native uint32 {path}")),
     }
 }
 fn boolean(state: &BattleState, actor: &Actor, path: &str) -> Result<bool, String> {
-    match state
-        .properties
-        .value(&actor.document, &format!("{}/{path}", actor.path))?
-    {
+    match state.properties.value_under(&actor.document, &actor.path, path)? {
         Value::Bool(b) => Ok(*b),
         _ => Err(format!("无法预测: expected native bool {path}")),
     }
 }
 fn float(state: &BattleState, actor: &Actor, path: &str) -> Result<f32, String> {
-    state
-        .properties
-        .float(&actor.document, &format!("{}/{path}", actor.path))
+    state.properties.float_under(&actor.document, &actor.path, path)
 }
 fn json_string<'a>(v: &'a Json, key: &str) -> Result<&'a str, String> {
     v[key]
@@ -109,8 +112,16 @@ fn number(r: &Record, name: &str, index: usize) -> Result<f32, String> {
         .text;
     crate::native_number::darkest(text)
 }
-#[derive(Debug, Clone)]
-struct Buff {
+#[derive(Debug, Clone, PartialEq)]
+struct Buff(Arc<BuffData>);
+impl std::ops::Deref for Buff {
+    type Target = BuffData;
+    fn deref(&self) -> &BuffData {
+        &self.0
+    }
+}
+#[derive(Debug, PartialEq)]
+struct BuffData {
     id: String,
     stat: String,
     sub: String,
@@ -127,7 +138,7 @@ impl Buff {
         if !raw.is_object() {
             return Err("无法预测: ambiguous original Buff definition".into());
         }
-        Ok(Self {
+        Ok(Self(Arc::new(BuffData {
             id: json_string(raw, "id")?.into(),
             stat: json_string(raw, "stat_type")?.into(),
             sub: json_string(raw, "stat_sub_type")?.into(),
@@ -157,7 +168,7 @@ impl Buff {
                 .map(|v| v.as_f64().ok_or("invalid Buff rule number"))
                 .transpose()?
                 .unwrap_or(0.0) as f32,
-        })
+        })))
     }
 }
 pub struct Resolver<'a> {
@@ -169,6 +180,7 @@ thread_local! {
     static LAST_RESOLVER: std::cell::RefCell<Option<(std::sync::Weak<GameData>, std::sync::Weak<ResolverData>)>> = const { std::cell::RefCell::new(None) };
 }
 struct ResolverData {
+    darkness: std::sync::OnceLock<Result<dd_data::lighting::Darkness, String>>,
     quirks: BTreeMap<String, Json>,
     quirk_buffs: BTreeMap<String, Result<Vec<Buff>, String>>,
     trinket_buffs: BTreeMap<String, Result<Vec<Buff>, String>>,
@@ -199,20 +211,22 @@ impl<'a> Resolver<'a> {
         state: &BattleState,
         actor: &Actor,
     ) -> Result<crate::legal_actions::RankOverrides, String> {
-        let mut ids = self.buffs(state, actor)?.iter().map(|buff| {
+        let mut ranks = crate::legal_actions::RankOverrides::from_complete_buff_ids(Some(&[]));
+        for buff in self.buffs(state, actor)?.iter() {
             // The resolver adds native:<guid>: to serialized Buff IDs.
-            buff.id.strip_prefix("native:").and_then(|id| id.split_once(':'))
-                .map_or_else(|| buff.id.clone(), |(_, id)| id.to_owned())
-        }).collect::<Vec<_>>();
+            let id = buff.id.strip_prefix("native:").and_then(|id| id.split_once(':'))
+                .map_or(buff.id.as_str(), |(_, id)| id);
+            ranks.observe_id(id);
+        }
         if let Some(rows) = state.live_runtime_buffs.get(&actor.key) {
             for row in rows {
                 let Value::String(id) = row.at("id")?.value()? else {
                     return Err("无法预测: runtime Buff id is not a string".into());
                 };
-                ids.push(id.clone());
+                ranks.observe_id(id);
             }
         }
-        Ok(crate::legal_actions::RankOverrides::from_complete_buff_ids(Some(&ids)))
+        Ok(ranks)
     }
     pub(crate) fn has_buff_stat(
         &self,
@@ -319,7 +333,7 @@ impl<'a> Resolver<'a> {
             if unit.key.side!=Side::Monsters || unit.definition.hero || state.hp(unit.key)?<=0.0
                 || (state.steam_qualification.is_none() && !state.input_context.boss_rules()
                     && unit.definition.mechanics.boss.shared_health.is_some())
-                || self.game.monster_document(&unit.class)?.records_keyed("hp_reaction").next().is_some() {
+                || self.game.monster_document_ref(&unit.class)?.records_keyed("hp_reaction").next().is_some() {
                 return Err("无法预测: Monster skill healing shared health/life/HP reaction".into());
             }
             if !self.game.overlay.steam_28385 && self.buffs(state,unit)?.iter().any(|b|
@@ -328,7 +342,7 @@ impl<'a> Resolver<'a> {
                 return Err("无法预测: modified Monster skill healing not aligned".into());
             }
         }
-        let doc=self.game.monster_document(&actor.class)?;
+        let doc=self.game.monster_document_ref(&actor.class)?;
         let records=doc.records_keyed("skill").filter(|r|dd_data::combat::text(r,"id").is_ok_and(|id|id==skill.id)).collect::<Vec<_>>();
         if records.len()!=1{return Err("无法预测: Monster heal source skill ambiguous".into())}
         // Common ActorCombatSkill ctor initializes36c=true; LoadSkill scans
@@ -436,7 +450,7 @@ impl<'a> Resolver<'a> {
         &self,
         state: &BattleState,
     ) -> Result<dd_data::lighting::LightValue, String> {
-        let table = crate::district_light011::table(state,self.game)?;
+        let table = crate::district_light011::table(state, self.game, &self.data.darkness)?;
         let light = f32::from_bits(state.context.torch_bits);
         table
             .range_table
@@ -449,7 +463,7 @@ impl<'a> Resolver<'a> {
                 }
             })
             .map(|b| b.value.clone())
-            .ok_or("无法预测: stress light band missing".into())
+            .ok_or_else(|| "无法预测: stress light band missing".into())
     }
     /// The original fractional-resolve/difficulty factor, shared without
     /// supplying a selected skill to a contextless mode call.
@@ -1232,7 +1246,7 @@ impl<'a> Resolver<'a> {
         &self, state: &BattleState, target: &Actor, kind: &str,
         modifier: impl FnOnce() -> Result<f32, String>,
     ) -> Result<f32, String> {
-        let raw = self.game.monster_document(&target.class)?;
+        let raw = self.game.monster_document_ref(&target.class)?;
         if !["stun", "bleed", "poison", "debuff", "move"].contains(&kind) {
             return Err("无法预测: Monster resistance kind/mode not aligned".into());
         }
@@ -1760,6 +1774,7 @@ impl<'a> Resolver<'a> {
                     .collect()
             };
             Ok(ResolverData {
+                darkness: Default::default(),
                 enums: serde_json::from_str(include_str!("../schema/combat-enums-28063.json"))
                     .map_err(|e| e.to_string())?,
                 quirk_buffs: prepare(&quirks, false),
@@ -1924,11 +1939,6 @@ impl<'a> Resolver<'a> {
             if state.steam_qualification.is_none() || state.route_loot.is_none() {
                 return None;
             }
-            if state.live_runtime_buffs.get(&actor.key).is_some_and(|rows| rows.iter().any(runtime_stat_buff)) {
-                // Runtime effects may update without changing the actor's
-                // persistent object, the key used by the ordinary cache.
-                return None;
-            }
             let canonical = state.actors.iter().find(|a| a.key == actor.key)?;
             if canonical.document != actor.document
                 || canonical.actor_path != actor.actor_path
@@ -1949,6 +1959,12 @@ impl<'a> Resolver<'a> {
             return self.collect_buffs(state, actor).map(Arc::from);
         };
         let settlement = state.input_context.stop_at_settlement;
+        // Runtime effects and death-door flags can change without a write to
+        // the persistent actor. Keep immutable row handles in their actual
+        // order: a subsequent edit detaches the changed node via Arc::make_mut.
+        let runtime = state.live_runtime_buffs.get(&actor.key).map_or(&[][..], Vec::as_slice);
+        let fallen_at_door = state.input_context.fallen_at_deaths_door.contains(&actor.key);
+        let recovery_rows = state.input_context.steam_recovery_rows_observed;
         let equipment = crate::trinket_events::passive_equipment(state, actor.key.guid);
         let hit = BUFF_CACHE.with_borrow(|cache| {
             cache
@@ -1967,6 +1983,10 @@ impl<'a> Resolver<'a> {
                         && e.class == actor.class
                         && e.hero == actor.hero.is_some()
                         && e.settlement == settlement
+                        && e.fallen_at_door == fallen_at_door
+                        && e.recovery_rows == recovery_rows
+                        && e.runtime.len() == runtime.len()
+                        && e.runtime.iter().zip(runtime).all(|(a, b)| a.shares_storage(b))
                 })
                 .map(|e| e.value.clone())
         });
@@ -1986,6 +2006,9 @@ impl<'a> Resolver<'a> {
                 rules: Arc::downgrade(&self.data),
                 actor: Arc::downgrade(block),
                 options: Arc::downgrade(options),
+                runtime: runtime.into(),
+                fallen_at_door,
+                recovery_rows,
                 equipment: equipment.map(Arc::downgrade),
                 class: actor.class.clone(),
                 hero: actor.hero.is_some(),
@@ -2118,8 +2141,9 @@ impl<'a> Resolver<'a> {
                 }
             }
             let quirks_path = format!("{}/quirks", actor.path);
-            for id in state.properties.children(&actor.document, &quirks_path)? {
-                let buffs = self.data.quirk_buffs.get(&id)
+            for quirk in state.properties.child_nodes(&actor.document, &quirks_path)? {
+                let id = &quirk.name;
+                let buffs = self.data.quirk_buffs.get(id)
                     .ok_or_else(|| format!("missing native Hero quirk {id}"))?;
                 out.extend_from_slice(buffs.as_ref().map_err(Clone::clone)?);
             }
@@ -2169,10 +2193,10 @@ impl<'a> Resolver<'a> {
             .collect::<Result<Vec<_>, String>>()?;
         runtime.sort_unstable_by_key(|(guid, _)| *guid);
         let mut runtime = runtime.into_iter().peekable();
-        for id in state
-            .properties
-            .children(&actor.document, &format!("{}/buff_group", actor.actor_path))?
-        {
+        let local = actor.actor_path.strip_suffix("/actor") == Some(actor.path.as_str());
+        let cache_rows = local && state.route_loot.is_some() && state.steam_qualification.is_some();
+        for row in state.properties.buff_rows(actor)? {
+            let id = &row.name;
             if runtime.peek().is_some() {
                 let guid = id.parse::<u32>().map_err(|_| "invalid serialized Buff GUID")?;
                 while let Some((_, runtime_id)) = runtime.next_if(|(runtime_guid, _)| *runtime_guid < guid) {
@@ -2182,8 +2206,33 @@ impl<'a> Resolver<'a> {
                     return Err("无法预测: duplicate runtime stat Buff GUID".into());
                 }
             }
-            let path = format!("actor/buff_group/{id}");
-            let definition_id = string(state, actor, &format!("{path}/id"))?;
+            let address = Arc::as_ptr(row.storage());
+            let slot = (address.addr() >> 4) % BUFF_SLOTS;
+            if cache_rows && let Some(buff) = BUFF_ROWS.with_borrow(|cache| {
+                let entry = cache[slot].as_ref()?;
+                (entry.row.as_ptr() == address && entry.rules.as_ptr() == Arc::as_ptr(&self.data))
+                    .then(|| entry.value.clone())
+            }) {
+                out.push(buff);
+                continue;
+            }
+            // A group has a fixed parent for all nine columns. Fall back to
+            // the full lookup for noncanonical layouts and native diagnostics.
+            let column = |name: &str| if local { row.field(name) } else { None };
+            let path = |name: &str| format!("actor/buff_group/{id}/{name}");
+            let text = |name: &str| match column(name) {
+                Some(Value::String(s)) => Ok(s.as_str()),
+                _ => string(state, actor, &path(name)),
+            };
+            let number = |name: &str| match column(name) {
+                Some(Value::Uint32(n)) => Ok(*n),
+                _ => uint(state, actor, &path(name)),
+            };
+            let amount = |name: &str| match column(name) {
+                Some(Value::Float32 { bits, .. }) => Ok(f32::from_bits(*bits)),
+                _ => float(state, actor, &path(name)),
+            };
+            let definition_id = text("id")?;
             let attack_effects = match self.data.buffs.get(definition_id) {
                 Some(Ok(entry)) => entry.attack_effects.clone(),
                 Some(Err(reason)) if self.game.buffs.get(definition_id)
@@ -2192,21 +2241,30 @@ impl<'a> Resolver<'a> {
                 }
                 _ => None,
             };
-            let b = Buff {
+            let b = Buff(Arc::new(BuffData {
                 id: format!("native:{id}:{definition_id}"),
-                stat: self.enum_name(
-                    "stat_type",
-                    uint(state, actor, &format!("{path}/stat_type"))?,
-                )?.into(),
-                sub: string(state, actor, &format!("{path}/stat_sub_type"))?.into(),
-                riposte_source: uint(state, actor, &format!("{path}/source"))? == 14,
+                stat: self.enum_name("stat_type", number("stat_type")?)?.into(),
+                sub: text("stat_sub_type")?.into(),
+                riposte_source: number("source")? == 14,
                 attack_effects,
-                amount: float(state, actor, &format!("{path}/amount"))?,
-                rule: self.enum_name("rule_type", uint(state, actor, &format!("{path}/rule"))?)?.into(),
-                invert: boolean(state, actor, &format!("{path}/is_false_rule"))?,
-                text: string(state, actor, &format!("{path}/ruledata_string"))?.into(),
-                threshold: float(state, actor, &format!("{path}/ruledata_number"))?,
-            };
+                amount: amount("amount")?,
+                rule: self.enum_name("rule_type", number("rule")?)?.into(),
+                invert: match column("is_false_rule") {
+                    Some(Value::Bool(b)) => *b,
+                    _ => boolean(state, actor, &path("is_false_rule"))?,
+                },
+                text: text("ruledata_string")?.into(),
+                threshold: amount("ruledata_number")?,
+            }));
+            if cache_rows {
+                BUFF_ROWS.with_borrow_mut(|cache| {
+                    cache[slot] = Some(SerializedBuff {
+                        rules: Arc::downgrade(&self.data),
+                        row: Arc::downgrade(row.storage()),
+                        value: b.clone(),
+                    });
+                });
+            }
             out.push(b);
         }
         for (_, id) in runtime { add_library(&mut out, id)?; }
@@ -2380,10 +2438,8 @@ impl<'a> Resolver<'a> {
     // separate source-and-duration check and subtype registrations have no flat slot.
     fn has_registered_buff(&self, state: &BattleState, actor: &Actor, name: &str) -> Result<bool, String> {
         if name == "riposte" {
-            let path = format!("{}/buff_group", actor.actor_path);
-            let group = state.properties.subtree(&actor.document, &path)?;
             let mut active = false;
-            for row in group.children()? {
+            for row in state.properties.buff_rows(actor)? {
                 if row.at("source")?.value()? == &Value::Uint32(14) {
                     let Value::Int32(duration) = *row.at("duration")?.value()? else {
                         return Err("invalid native Riposte Buff duration type".into());
@@ -2598,16 +2654,16 @@ impl<'a> Resolver<'a> {
         // For ordinary actor layouts the group is exactly the parent of both
         // fields. Malformed rows still go through the original diagnostic path.
         if actor.actor_path.strip_suffix("/actor") == Some(actor.path.as_str())
-            && let Some(rows) = state.properties.object_block(&actor.document, &format!("{}/buff_group", actor.actor_path))
+            && let Ok(rows) = state.properties.buff_rows(actor)
         {
             for buff in rows.iter() {
-                let index = match buff.at("stat_type").and_then(|node| node.value()) {
-                    Ok(Value::Uint32(n)) => *n,
+                let index = match buff.field("stat_type") {
+                    Some(Value::Uint32(n)) => *n,
                     _ => uint(state, actor, &format!("actor/buff_group/{}/stat_type", buff.name))?,
                 };
                 if self.enum_name("stat_type", index)? == stat {
-                    let amount = match buff.at("amount").and_then(|node| node.value()) {
-                        Ok(Value::Float32 { bits, .. }) => f32::from_bits(*bits),
+                    let amount = match buff.field("amount") {
+                        Some(Value::Float32 { bits, .. }) => f32::from_bits(*bits),
                         _ => float(state, actor, &format!("actor/buff_group/{}/amount", buff.name))?,
                     };
                     if amount > 0.0 { return Ok(true); }
@@ -2699,9 +2755,9 @@ impl<'a> Resolver<'a> {
     }
     pub(crate) fn base_initiative_speed(&self, actor: &Actor) -> Result<f32, String> {
         let doc = if actor.hero.is_some() {
-            self.game.hero_document(&actor.class)?.clone()
+            self.game.hero_document(&actor.class)?
         } else {
-            self.game.monster_document(&actor.class)?
+            self.game.monster_document_ref(&actor.class)?
         };
         if let Some(hero) = &actor.hero {
             let id = format!("{}_weapon_{}", actor.class, hero.weapon_rank);
@@ -2799,8 +2855,8 @@ impl<'a> Resolver<'a> {
         &self, state: &BattleState, actor: &Actor, skill: &Skill,
     ) -> Result<bool, String> {
         let hero = actor.hero.as_deref();
-        let doc=if hero.is_some(){self.game.hero_document(&actor.class)?.clone()}
-            else{self.game.monster_document(&actor.class)?};
+        let doc=if hero.is_some(){self.game.hero_document(&actor.class)?}
+            else{self.game.monster_document_ref(&actor.class)?};
         let riposte=self.riposte_actor==Some(actor.key);
         if riposte&&hero.is_none(){return Err("无法预测: untargeted Monster counterattack damage gate".into());}
         let level=if riposte {Some(0)} else {hero.map(|h|h.skills.iter().find(|s|s.id==skill.id)
@@ -2893,9 +2949,9 @@ impl<'a> Resolver<'a> {
         let buffs = self.buffs(state, actor)?;
         let target_buffs = self.buffs(state, target)?;
         let doc = if actor.hero.is_some() {
-            self.game.hero_document(&actor.class)?.clone()
+            self.game.hero_document(&actor.class)?
         } else {
-            self.game.monster_document(&actor.class)?
+            self.game.monster_document_ref(&actor.class)?
         };
         let is_riposte = self.riposte_actor == Some(actor.key);
         let level = if is_riposte {
@@ -3041,7 +3097,7 @@ impl<'a> Resolver<'a> {
                 Ok(if steam && damage { resolved.clamp(0.0, f32::MAX) } else { resolved })
             };
         // Read fractional light directly; the legacy Lighting helper takes u8.
-        let light = crate::district_light011::table(state,self.game)?;
+        let light = crate::district_light011::table(state, self.game, &self.data.darkness)?;
         let torch = f32::from_bits(state.context.torch_bits);
         let band = light
             .range_table
@@ -3233,6 +3289,24 @@ mod deathdoor_cache_tests {
             .unwrap()
             .clone();
         let original = resolver.buffs(&state, &actor).unwrap();
+        // None of these changes rewrites the persistent actor block.
+        let mut runtime = state.clone();
+        let key = actor.key;
+        let id = resolver.data.buffs.iter().find(|(_, b)| b.is_ok()).unwrap().0;
+        let mut row = crate::skill_buffs::stat_buff_node(2, "speed", 1.0, 3, 18, 0, "");
+        row.name = u32::MAX.to_string();
+        row.at_mut("id").unwrap().set(Value::String(id.clone())).unwrap();
+        runtime.live_runtime_buffs.entry(key).or_default().push(row);
+        let with_runtime = resolver.buffs(&runtime, &actor).unwrap();
+        assert_eq!(with_runtime.len(), original.len() + 1);
+        assert!(Arc::ptr_eq(&with_runtime, &resolver.buffs(&runtime, &actor).unwrap()));
+        let mut bad = runtime.clone();
+        bad.live_runtime_buffs.get_mut(&key).unwrap().last_mut().unwrap()
+            .at_mut("id").unwrap().set(Value::String("__missing_buff__".into())).unwrap();
+        assert_eq!(resolver.buffs(&bad, &actor).unwrap_err(), resolver.collect_buffs(&bad, &actor).unwrap_err());
+        assert!(Arc::ptr_eq(&with_runtime, &resolver.buffs(&runtime, &actor).unwrap()));
+        runtime.input_context.steam_recovery_rows_observed = !runtime.input_context.steam_recovery_rows_observed;
+        assert!(!Arc::ptr_eq(&with_runtime, &resolver.buffs(&runtime, &actor).unwrap()));
         let mut next = state.clone();
         assert!(Arc::ptr_eq(
             &original,
@@ -3276,6 +3350,12 @@ mod deathdoor_cache_tests {
                 Value::Bool(true),
             )
             .unwrap();
+        // Steam still reads a fallen source until it is detached. Exercise
+        // both paths: the cached live query and the stricter archive guard.
+        let attached = resolver.buffs(&next, &actor).unwrap();
+        assert!(!Arc::ptr_eq(&attached, &at_door));
+        assert_eq!(attached.as_ref(), resolver.collect_buffs(&next, &actor).unwrap());
+        next.route_loot = None;
         assert_eq!(
             resolver.buffs(&next, &actor).unwrap_err(),
             resolver.collect_buffs(&next, &actor).unwrap_err()

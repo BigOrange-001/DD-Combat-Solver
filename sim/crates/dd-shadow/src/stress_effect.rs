@@ -350,8 +350,8 @@ mod steam_threshold_tests {
     }
 
     /// Beast-form Abomination pressure at phase26 uses the shared Steam
-    /// boundary: onset at 100 and accumulation under a trait. Its heart attack
-    /// reaches the unaligned beast Death's Door hook and refuses explicitly.
+    /// boundary: onset at 100, accumulation under a trait and a heart attack
+    /// at 200. The archive path still refuses the beast-mode entry hook.
     #[test]
     #[ignore = "requires the Steam beast-form Abomination battle and copied profile"]
     fn steam_beast_turn_pressure_crosses_resolve_and_heart_boundaries() {
@@ -365,6 +365,10 @@ mod steam_threshold_tests {
         // pressure depends only on the class and the beast mode identifier.
         base.properties.set(&hero.document, &format!("{}/current_mode_id", hero.actor_path),
             Value::Uint32(dd_data::dson013::hash("beast"))).unwrap();
+        let mut archive = base.clone();
+        archive.route_loot = None;
+        assert_eq!(crate::death_door::plan_entry(&archive, &capture.game, &hero).err().as_deref(),
+            Some("无法预测: Death-door mode entry hook"));
         for (affliction, start) in [("", 96.0), ("fearful", 50.0), ("fearful", 197.0)] {
             let mut prepared = base.clone();
             set(&mut prepared, &hero, "affliction_type_id", Value::String(affliction.into()));
@@ -381,13 +385,6 @@ mod steam_threshold_tests {
                     Err(reason) => { refusals.insert(reason); }
                 }
             }
-            if start == 197.0 {
-                // The heart attack enters Death's Door, whose beast-mode
-                // hook is not aligned: the branch must refuse, never settle.
-                assert!(settled.is_none(), "{affliction} {start}: settled past the mode hook");
-                assert_eq!(refusals.into_iter().collect::<Vec<_>>(), ["无法预测: Death-door mode entry hook"]);
-                continue;
-            }
             let state = settled.unwrap_or_else(|| panic!("{affliction} {start}: phase26 never reached {refusals:?}"));
             assert_eq!(state.context.phase, 29);
             assert!(state.input_context.pending_virtue.is_none() && state.input_context.queued_resolves.is_empty());
@@ -402,6 +399,31 @@ mod steam_threshold_tests {
                 (_, 50.0) => {
                     assert!(after > 50.0 && after < 100.0, "{after}");
                     assert_eq!(text(&state, &hero, "affliction_type_id"), "fearful");
+                }
+                (_, 197.0) => {
+                    assert_eq!(heart, &Value::Bool(true));
+                    assert_eq!(state.hp(hero.key).unwrap(), 0.0);
+                    // The heart attack resets stress, then entry at Death's Door
+                    // rolls party pressure (including the entering Hero).
+                    let resolver = crate::combat_stats::Resolver::new(&capture.game).unwrap();
+                    let mut expected = resolver.heart_attack_stress_after(&prepared, &hero).unwrap();
+                    let label = format!("Death-door pressure {:?} (46c940)", hero.key);
+                    let mut rolls = state.rng.records().iter().filter(|r| r.semantic == label);
+                    let roll = rolls.next().expect("missing self-pressure draw");
+                    assert_eq!(roll.stream, "Rules");
+                    assert!(rolls.next().is_none());
+                    let rules = &capture.game.rules.stress;
+                    let light = resolver.critical_stress_light(&state).unwrap().stress_chance_increase;
+                    let chance = rules.deaths_door_self_stress_chance_repeat as f32 + light as f32 / 100.0;
+                    if chance > roll.value.parse::<f32>().unwrap() {
+                        expected += resolver.contextless_stress_from(&state, &hero, &hero,
+                            rules.deaths_door_self_stress_dmg_repeat as f32, "deaths_door").unwrap();
+                    }
+                    assert_eq!(after, expected);
+                    assert_eq!(state.properties.value(&hero.document,
+                        &format!("{}/current_mode_id", hero.actor_path)).unwrap(),
+                        &Value::Uint32(dd_data::dson013::hash("beast")));
+                    continue;
                 }
                 _ => unreachable!(),
             }
@@ -437,7 +459,7 @@ mod steam_threshold_tests {
             set(&mut state, &hero, "m_Stress", float(195.0));
             if !virtue.is_empty() {
                 let history = state.input_context.trait_history.as_mut().unwrap()
-                    .heroes.iter_mut().find(|entry| entry.actor == hero.key).unwrap();
+                    .heroes_mut().iter_mut().find(|entry| entry.actor == hero.key).unwrap();
                 history.permanent_virtue_buffs.clear();
             }
             let applied = match super::apply(&mut state, &capture.game, &skill, &pending, &monster, &hero) {

@@ -34,8 +34,16 @@ impl std::ops::DerefMut for Node {
     }
 }
 impl Node {
-    pub(crate) fn same_values(&self, other: &Self) -> bool {
+    pub(crate) fn storage(&self) -> &Arc<NodeData> {
+        &self.0
+    }
+
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn same_values(&self, other: &Self) -> bool {
+        self.shares_storage(other)
             || self.name == other.name && match (&self.body, &other.body) {
                 (Body::Primitive(left), Body::Primitive(right)) => left == right,
                 (Body::Object(left), Body::Object(right)) => Arc::ptr_eq(left, right)
@@ -84,24 +92,31 @@ impl Node {
             _ => Err("无法预测: native node is not a primitive".into()),
         }
     }
+    /// Read one field on an already resolved object, without reparsing its path.
+    pub(crate) fn field(&self, name: &str) -> Option<&Value> {
+        self.children().ok()?.iter().find(|n| n.name == name)?.value().ok()
+    }
+    // Separators are ASCII even for modded field names. Compare borrowed
+    // byte slices, preserving empty components and first-match semantics.
+    #[inline]
     pub fn at(&self, path: &str) -> Result<&Node, String> {
         let mut node = self;
-        for name in path.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+        for name in path.as_bytes().split(|&b| b == b'/').filter(|s| !s.is_empty()) {
             node = node
                 .children()?
                 .iter()
-                .find(|n| n.name == name)
+                .find(|n| n.name.as_bytes() == name)
                 .ok_or_else(|| format!("无法预测: missing native tree path {path}"))?;
         }
         Ok(node)
     }
     pub fn at_mut(&mut self, path: &str) -> Result<&mut Node, String> {
         let mut node = self;
-        for name in path.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+        for name in path.as_bytes().split(|&b| b == b'/').filter(|s| !s.is_empty()) {
             node = node
                 .children_mut()?
                 .iter_mut()
-                .find(|n| n.name == name)
+                .find(|n| n.name.as_bytes() == name)
                 .ok_or_else(|| format!("无法预测: missing native tree path {path}"))?;
         }
         Ok(node)
@@ -202,7 +217,7 @@ impl Node {
         if depth > 128
             || self.name.is_empty()
             || self.name.len() >= 511
-            || self.name.contains(['\0', '/'])
+            || self.name.bytes().any(|b| b == 0 || b == b'/')
         {
             return Err("无法预测: invalid native output node".into());
         }
@@ -211,8 +226,20 @@ impl Node {
         match &self.body {
             Body::Object(children) => {
                 let mut names = BTreeSet::new();
-                for child in children.iter() {
-                    if !names.insert(&child.name) {
+                // Small objects (including 22-field Buffs) dominate writes.
+                // A length match only triggers an exact name comparison.
+                // Keep logarithmic lookup for large or untrusted inventories.
+                let mut lengths = 0u64;
+                for (i, child) in children.iter().enumerate() {
+                    let duplicate = if children.len() <= 32 {
+                        let bit = 1u64 << (child.name.len() & 63);
+                        let seen = lengths & bit != 0;
+                        lengths |= bit;
+                        seen && children[..i].iter().any(|n| n.name == child.name)
+                    } else {
+                        !names.insert(&child.name)
+                    };
+                    if duplicate {
                         return Err("无法预测: duplicate native output child".into());
                     }
                     let (size, child_height) = child.validated_size(depth + 1)?;
@@ -238,5 +265,43 @@ impl Node {
         }
         let _ = self.validated.set((count, height));
         Ok((count, height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_keeps_empty_segments_unicode_and_first_match() {
+        let value = |n| Node::primitive("血量", Value::Uint32(n));
+        let original = Node::object("root", vec![Node::object("甲", vec![value(1), value(2)])]);
+        let mut fork = original.clone();
+        assert!(fork.at("///").unwrap().shares_storage(&original));
+        fork.at_mut("//甲//血量/").unwrap().set(Value::Uint32(3)).unwrap();
+        assert_eq!(fork.at("甲/血量").unwrap().value(), Ok(&Value::Uint32(3)));
+        assert_eq!(original.at("/甲/血量").unwrap().value(), Ok(&Value::Uint32(1)));
+        assert!(fork.at("甲/缺失").is_err());
+        assert!(fork.at("甲/血量/甲").is_err());
+        assert!(fork.validate(0).is_err());
+    }
+
+    #[test]
+    fn validation_checks_exact_names_depth_and_detached_writes() {
+        for n in [1, 22, 32, 33, 130] {
+            let mut node = Node::object("root", (0..n).map(|i| {
+                Node::primitive(&format!("field{i:03}"), Value::Bool(true))
+            }).collect());
+            assert_eq!(node.validate(127), Ok(n + 1));
+            assert!(node.validate(128).is_err());
+            let prior = node.clone();
+            let duplicate = node.children().unwrap()[0].clone();
+            node.children_mut().unwrap().push(duplicate);
+            assert!(node.validate(0).unwrap_err().contains("duplicate"));
+            assert_eq!(prior.validate(0), Ok(n + 1));
+        }
+        for name in ["", "a/b", "a\0b"] {
+            assert!(Node::primitive(name, Value::Bool(true)).validate(0).is_err());
+        }
     }
 }

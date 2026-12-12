@@ -54,19 +54,19 @@ fn duration_event(
         if own_only && actor.key != turn_actor {
             continue;
         }
-        let group_path = format!("{}/buff_group", actor.actor_path);
-        let mut group = state.properties.subtree(&actor.document, &group_path)?;
-        let stealthed = state.input_context.stop_at_settlement && group.children()?.iter().any(|buff| {
+        let source = state.properties.buff_group(actor)?;
+        let group = source.children()?;
+        let stealthed = state.input_context.stop_at_settlement && group.iter().any(|buff| {
             buff.at("stat_type").and_then(|node| node.value()) == Ok(&Value::Uint32(43))
                 && matches!(buff.at("amount").and_then(|node| node.value()), Ok(Value::Float32 { value, .. }) if *value > 0.0)
         });
         let mut edits = Vec::new();
-        for (index, buff) in group.children()?.iter().enumerate() {
+        for (index, buff) in group.iter().enumerate() {
             // The parent subtree has already passed the serialized-view check.
             // Use the regular property reader on malformed fields for its full diagnostic.
-            let buff_uint = |field| match buff.at(field).and_then(|node| node.value()) {
-                Ok(Value::Uint32(n)) => Ok(*n),
-                _ => uint(state, &actor.document, &format!("{group_path}/{}/{field}", buff.name)),
+            let buff_uint = |field| match buff.field(field) {
+                Some(Value::Uint32(n)) => Ok(*n),
+                _ => uint(state, &actor.document, &format!("{}/buff_group/{}/{field}", actor.actor_path, buff.name)),
             };
             let source = buff_uint("source")?;
             let eligible = own_only || (actor.key == turn_actor && source != 13 && source != 25)
@@ -103,6 +103,8 @@ fn duration_event(
             }
         }
         if !edits.is_empty() {
+            let group_path = format!("{}/buff_group", actor.actor_path);
+            let mut group = source.clone();
             if state.steam_qualification.is_some() && edits.iter().any(|(_, duration)| *duration == 0) {
                 refreshes.push((actor.clone(), crate::conditional_buffs::prior_stealth(state, actor)?));
             }

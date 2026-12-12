@@ -701,7 +701,7 @@ impl Importer {
         state.input_context.combat_party_walking_backwards = observed
             .get("combat_party_walking_backwards").and_then(serde_json::Value::as_bool);
         if let Some(history) = state.input_context.trait_history.as_mut() {
-            for hero in &mut history.heroes {
+            for hero in history.heroes_mut() {
                 if let Some(buffs) = virtue_buffs.get(&hero.actor.guid) {
                     hero.permanent_virtue_buffs.clone_from(buffs);
                 }
@@ -909,7 +909,7 @@ impl Importer {
             assumptions.extend(unit.definition.mechanics.assumptions.iter()
                 .map(|note| format!("{}：{note}", unit.class)));
         }
-        state.input_context.prediction_assumptions.extend(assumptions);
+        state.input_context.note_assumptions(assumptions);
         let mut hashes = BTreeMap::from([
             ("decision.i2", hash(runtime_raw)),
             ("decision.h2", hash(history_raw)),
@@ -925,7 +925,7 @@ impl Importer {
             hashes.insert("persist.town.json", hash(town));
         }
         if self.estimate_unmodeled {
-            state.input_context.prediction_assumptions.extend(self.mod_notes.iter().cloned());
+            state.input_context.note_assumptions(self.mod_notes.iter().cloned());
         }
         let capture = Capture {
             state,

@@ -17,7 +17,7 @@ use std::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputContext {
-    pub(crate) prediction_assumptions: BTreeSet<String>,
+    pub(crate) prediction_assumptions: std::sync::Arc<BTreeSet<String>>,
     /// Stop at the native phase-47 handoff before advancing initiative.
     pub(crate) stop_at_settlement: bool,
     pub(crate) steam_boss_rules: bool,
@@ -124,6 +124,20 @@ pub struct InputContext {
 }
 
 impl InputContext {
+    // Child branches inherit the capture's notes. Repeated skills often add
+    // the same assumption, which should not copy all inherited strings.
+    pub(crate) fn note_assumption(&mut self, note: String) {
+        if !self.prediction_assumptions.contains(&note) {
+            std::sync::Arc::make_mut(&mut self.prediction_assumptions).insert(note);
+        }
+    }
+
+    pub(crate) fn note_assumptions(&mut self, notes: impl IntoIterator<Item = String>) {
+        for note in notes {
+            self.note_assumption(note);
+        }
+    }
+
     pub(crate) fn boss_rules(&self) -> bool {
         self.stop_at_settlement || self.steam_boss_rules
     }
@@ -587,6 +601,18 @@ mod native_selection_tests {
         differential::compare_trace,
         native_dson::Document,
     };
+
+    #[test]
+    fn forked_assumptions_share_duplicates_and_isolate_new_notes() {
+        let mut parent = InputContext::default();
+        parent.note_assumption("mod".into());
+        let mut child = parent.clone();
+        child.note_assumptions(["mod".into(), "mod".into()]);
+        assert!(std::sync::Arc::ptr_eq(&parent.prediction_assumptions, &child.prediction_assumptions));
+        child.note_assumption("effect".into());
+        assert!(!parent.prediction_assumptions.contains("effect"));
+        assert_eq!(serde_json::to_value(&child.prediction_assumptions).unwrap(), json!(["effect", "mod"]));
+    }
 
     #[test]
     #[ignore = "requires original fixed32 plus same-boundary original33 and development data"]

@@ -137,7 +137,7 @@ pub fn capture(
             })
             .ok_or("full captor has no companion owner")?
             .clone();
-        let authored = game.monster_document(&owner.class)?;
+        let authored = game.monster_document_ref(&owner.class)?;
         let companion = authored
             .records_keyed("companion")
             .next()
@@ -351,7 +351,7 @@ fn actor_family(class: &str) -> &str {
 
 fn class_hp(state: &BattleState, game: &GameData, class: &Blueprint) -> Result<f32, String> {
     if state.input_context.steam_boss_rules && game.overlay.is_new_game_plus {
-        let doc = game.monster_document(&class.id)?;
+        let doc = game.monster_document_ref(&class.id)?;
         let stats = doc.records_keyed("stats").next().ok_or("missing captor stats")?;
         let hp = crate::native_number::darkest(dd_data::combat::text(stats, "hp")?)?;
         crate::monster_spawn::steam_scaled_hp(game, &doc, hp)

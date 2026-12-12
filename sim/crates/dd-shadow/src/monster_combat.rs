@@ -641,7 +641,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     let skill = state.current_actor()?.definition.skills.iter().find(|s| s.id == choice.skill).ok_or("NPC selected skill absent")?;
     let friendly = skill.target.friendly;
     let assumptions = skill.tactical.assumptions.clone();
-    state.input_context.prediction_assumptions.extend(assumptions);
+    state.input_context.note_assumptions(assumptions);
     if friendly { return execute_friendly(state, game, choice); }
     let results = build_selected(state, game, choice)?;
     let performer = state.current_actor()?.clone();

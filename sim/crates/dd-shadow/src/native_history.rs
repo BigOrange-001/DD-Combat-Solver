@@ -386,7 +386,7 @@ impl Input {
             origin_prepared_utc: "native atomic H1 checkpoint".into(),
             completed_decisions: 0,
             unobserved_count_upper_bound: 0,
-            heroes: histories,
+            heroes: histories.into(),
         });
         Ok(())
     }

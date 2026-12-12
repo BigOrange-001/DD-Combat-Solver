@@ -18,7 +18,7 @@ fn native_trait_map(map:&BTreeMap<String,u32>)->Result<BTreeMap<String,u32>,Stri
 }
 fn native_trait_history(history:&crate::trait_history::State)->Result<Value,String>{
     let mut heroes=Vec::with_capacity(history.heroes.len());
-    for hero in &history.heroes {
+    for hero in history.heroes.iter() {
         let mut row=serde_json::to_value(hero).map_err(|e|e.to_string())?;
         row["afflictions"]=json!(native_trait_map(&hero.afflictions)?);
         row["virtues"]=json!(native_trait_map(&hero.virtues)?);

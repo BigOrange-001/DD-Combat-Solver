@@ -381,7 +381,7 @@ fn execute(
             .ok_or("无法预测: unequipped skill")?;
         let mode_skill = crate::mode_effect::continuing_skill(state, actor, equipped_skill)?;
         let skill = mode_skill.as_ref().unwrap_or(equipped_skill);
-        next.input_context.prediction_assumptions.extend(skill.tactical.assumptions.iter().cloned());
+        next.input_context.note_assumptions(skill.tactical.assumptions.iter().cloned());
         let self_only=skill.target.ranks.is_empty();
         if self_only && mode_skill.is_none() && (!skill.tactical.mode_effects.is_empty() || skill.tactical.continue_turn) {
             return Err("无法预测: self mode effects/continue-turn execution not aligned".into());
@@ -1274,7 +1274,7 @@ fn execute(
                 crate::damage_reflect::accumulate(&mut next, &resolver, actor, target, skill, result.damage, before)?;
             }
             if next.input_context.boss_rules() && target.class == "ancestor_pod_D" && does_damage {
-                let doc = game.monster_document(&target.class)?;
+                let doc = game.monster_document_ref(&target.class)?;
                 let rows = doc.records_keyed("skill_reaction").collect::<Vec<_>>();
                 let [record] = rows.as_slice() else { return Err("gestating Heart reaction definition differs".into()); };
                 let reactions = &record.param("was_hit_performer_effects").ok_or("gestating Heart reaction list absent")?.values;

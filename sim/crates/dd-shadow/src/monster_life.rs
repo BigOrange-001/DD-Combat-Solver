@@ -236,7 +236,7 @@ pub(crate) fn dot_replacement_disabled(state:&BattleState,game:&GameData,target:
 }
 pub(crate) fn dot_kind_replacement_disabled(game:&GameData,target:&Actor,kind:u32)->Result<bool,String>{
     let key=match kind{5=>"is_valid_on_bleed_dot",7=>"is_valid_on_blight_dot",19=>"is_valid_on_burn_dot",_=>return Ok(false)};
-    let doc=game.monster_document(&target.class)?;
+    let doc=game.monster_document_ref(&target.class)?;
     let records=doc.records_keyed("death_class").collect::<Vec<_>>();
     if records.is_empty(){return Ok(true)}
     if records.len()!=1{return Err("无法预测: ambiguous Monster DOT death definition".into())}
@@ -274,7 +274,7 @@ pub(crate) fn known_critical_replacement_disabled(state:&BattleState,game:&GameD
     if state.properties.value(&target.document,&format!("{}/damage_type",target.actor_path))?!=&Value::Uint32(*kind){
         return Err("无法预测: modeled Monster damage write differs from saved damage type".into());
     }
-    let doc=game.monster_document(&target.class)?;
+    let doc=game.monster_document_ref(&target.class)?;
     let records=doc.records_keyed("death_class").collect::<Vec<_>>();
     if records.len()!=1{return Ok(false)}
     match records[0].param("is_valid_on_crit") {
@@ -358,7 +358,7 @@ pub(crate) fn pending_death_counts_for_rerank(state:&BattleState,game:&GameData,
         return Ok(false);
     }
     if state.steam_qualification.is_some() && state.route_loot.is_some() {
-        let doc = game.monster_document(&target.class)?;
+        let doc = game.monster_document_ref(&target.class)?;
         let corpse = doc.records_keyed("death_class").next().ok_or("missing replacement death class")?;
         let corpse = game.monster(dd_data::combat::text(corpse, "monster_class_id")?)?;
         if corpse.size == target.definition.size {
@@ -473,7 +473,7 @@ pub(crate) fn valid(state:&BattleState,game:&GameData,target:&Actor)->Result<boo
     } else {
         return Err("无法预测: permitted dead-target effect needs original death-class eligibility flags".into());
     };
-    let doc=game.monster_document(&target.class)?;
+    let doc=game.monster_document_ref(&target.class)?;
     let records=doc.records_keyed("death_class").collect::<Vec<_>>();
     if records.len()!=1{return Err("无法预测: selected runtime death definition absent/ambiguous".into())}
     let record=records[0];
@@ -525,7 +525,7 @@ pub(crate) fn valid(state:&BattleState,game:&GameData,target:&Actor)->Result<boo
     //remain a refusal, rather than treating every positive-HP body as alive.
     for other in state.actors.iter().filter(|a|a.key.side==Side::Monsters&&a.key!=target.key){
         if state.hp(other.key)?<=0.0{continue}
-        let d=game.monster_document(&other.class)?;let life=d.records_keyed("life_time").collect::<Vec<_>>();
+        let d=game.monster_document_ref(&other.class)?;let life=d.records_keyed("life_time").collect::<Vec<_>>();
         if life.is_empty(){return Ok(true)}
         if life.len()!=1{return Err("无法预测: death-class lifetime context ambiguous".into())}
         let rounds=crate::native_number::darkest(dd_data::combat::text(life[0],"alive_round_limit")?)?;
@@ -684,7 +684,7 @@ fn hero_kill_heal(
     if source.is_some_and(|actor| actor.hero.is_none()) {
         return Ok(None);
     }
-    let doc = game.monster_document(&victim.class)?;
+    let doc = game.monster_document_ref(&victim.class)?;
     let mut reactions = doc.records_keyed("skill_reaction")
         .filter_map(|row| row.param("was_killed_by_hero_effects"))
         .flat_map(|param| &param.values)

@@ -233,7 +233,7 @@ impl Rules {
             }).collect::<Option<BTreeMap<_, _>>>()?;
         let mut stack_room = BTreeMap::new();
         let mut empty = 0;
-        for slot in &state.party.slots {
+        for slot in state.party.slots.iter() {
             if let Some(item) = &slot.item {
                 let key = (item.item_type.clone(), item.id.clone());
                 if let Some(limit) = limits.get(&key) {
