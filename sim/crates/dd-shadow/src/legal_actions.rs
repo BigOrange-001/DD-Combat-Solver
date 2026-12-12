@@ -260,18 +260,26 @@ pub struct RankOverrides {
     pub target: Verdict,
 }
 impl RankOverrides {
+    pub(crate) fn observe_id(&mut self, id: &str) {
+        if id.starts_with("ATTACKS_ANY_LAUNCH_RANK") {
+            self.launch = Verdict::Allowed;
+        }
+        if id.starts_with("ATTACKS_ANY_TARGET_RANK") {
+            self.target = Verdict::Allowed;
+        }
+    }
+
     /// Original466700/4667c0 scans every native BuffGroup ID, with no amount,
     /// duration or active-state filter. Saved Buffs alone may be incomplete.
     pub fn from_complete_buff_ids(ids: Option<&[String]>) -> Self {
         match ids {
-            Some(ids) => Self {
-                launch: Verdict::observed(
-                    ids.iter().any(|s| s.starts_with("ATTACKS_ANY_LAUNCH_RANK")),
-                ),
-                target: Verdict::observed(
-                    ids.iter().any(|s| s.starts_with("ATTACKS_ANY_TARGET_RANK")),
-                ),
-            },
+            Some(ids) => {
+                let mut result = Self { launch: Verdict::Denied, target: Verdict::Denied };
+                for id in ids {
+                    result.observe_id(id);
+                }
+                result
+            }
             None => Self {
                 launch: Verdict::unknown("complete native Buff IDs not imported"),
                 target: Verdict::unknown("complete native Buff IDs not imported"),
@@ -341,7 +349,7 @@ pub fn prepare(game: &dd_data::combat::GameData) -> Result<Arc<Library>, String>
         for class in game.monster_ids() {
             modes.insert(
                 (Side::Monsters, class.clone()),
-                game.monster_document(class).and_then(|doc| mode_ids(&doc)),
+                game.monster_document_ref(class).and_then(mode_ids),
             );
         }
         Ok(Library {

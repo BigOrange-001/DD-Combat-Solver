@@ -230,7 +230,7 @@ pub fn party_relief_for_actor(
         }
         // MonsterClass ctor4bd350 writes1 to+f8f. Parser4bfbd5 replaces it
         // only for an explicit .can_relieve_stress_from_crit field.
-        let doc = game.monster_document(&target.class)?;
+        let doc = game.monster_document_ref(&target.class)?;
         let modifiers = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if modifiers.len() > 1 {
             return Err("无法预测: ambiguous critical battle modifier".into());
@@ -415,7 +415,7 @@ pub(crate) fn class_effects_for_result(
         .restrictions
         .no_crit_effects
     {
-        let doc = game.monster_document(&target.class)?;
+        let doc = game.monster_document_ref(&target.class)?;
         let rows = doc.records_keyed("crit").collect::<Vec<_>>();
         if rows.len() != 1
             || rows[0].params.len() != 1
@@ -458,7 +458,7 @@ pub(crate) fn steam_class_events(
                 (actor.key.side == result.target.side) == (scope == "target_group"))
                 .map(|actor| actor.key).collect(),
             _ if game.overlay.estimate_unmodeled => {
-                state.input_context.prediction_assumptions.insert(format!("{} 暴击效果 {} 的目标 {} 尚未建模", skill.id, value.text, scope));
+                state.input_context.note_assumption(format!("{} 暴击效果 {} 的目标 {} 尚未建模", skill.id, value.text, scope));
                 continue;
             }
             _ => return Err(format!("unsupported critical class target {scope}")),

@@ -30,8 +30,9 @@ struct NativeDocument {
 /// Unknown fields and type changes fail explicitly; execution never encodes.
 #[derive(Debug, Clone)]
 pub struct Properties {
+    steam: bool,
     originals: Arc<BTreeMap<String, NativeDocument>>,
-    memory: BTreeMap<String, crate::memory_state::Document>,
+    memory: BTreeMap<Arc<str>, crate::memory_state::Document>,
     templates: Arc<BTreeMap<String, Tree>>,
     roster_mirrors: Arc<Vec<crate::roster_mirror::Mirror>>,
 }
@@ -59,7 +60,7 @@ impl Properties {
                 // Search only mutates battle tile fields. Keep the original
                 // map and populate its battle view without an export template.
                 let root = Tree::steam_route_map(&source.document, &source.fields)?;
-                memory.insert(name.clone(), crate::memory_state::Document::new(root));
+                memory.insert(Arc::from(name.as_str()), crate::memory_state::Document::new(root));
                 continue;
             }
             if !source.fields.unknown.is_empty()
@@ -74,18 +75,19 @@ impl Properties {
                 ));
             }
             let tree = Tree::import(&source.document, &source.fields)?;
-            memory.insert(name.clone(), crate::memory_state::Document::new(tree.root.clone()));
+            memory.insert(Arc::from(name.as_str()), crate::memory_state::Document::new(tree.root.clone()));
             templates.insert(name.clone(), tree);
         }
         for mirror in &mut roster_mirrors {
             mirror.bind_source(
                 memory
-                    .get(&mirror.source_document)
+                    .get(mirror.source_document.as_str())
                     .ok_or("missing mirror source")?
                     .at(&mirror.source_path)?,
             )?;
         }
         Ok(Self {
+            steam,
             originals: Arc::new(documents),
             memory,
             templates: Arc::new(templates),
@@ -101,6 +103,24 @@ impl Properties {
             .ok_or_else(|| format!("无法预测: absent native document {document}"))?
             .at(path)?
             .value()
+    }
+    /// Borrow from a known parent without allocating a joined path. The full
+    /// reader still handles mirrors, missing fields and their diagnostics.
+    pub(crate) fn value_under(&self, document: &str, parent: &str, field: &str) -> Result<&Value, String> {
+        if self.mirrors_at(document, parent).next().is_none()
+            && let Some(doc) = self.memory.get(document)
+            && let Ok(node) = doc.at(parent)
+            && let Ok(value) = node.at(field).and_then(Node::value)
+        {
+            return Ok(value);
+        }
+        self.value(document, &format!("{parent}/{field}"))
+    }
+    pub(crate) fn float_under(&self, document: &str, parent: &str, field: &str) -> Result<f32, String> {
+        match self.value_under(document, parent, field)? {
+            Value::Float32 { bits, .. } => Ok(f32::from_bits(*bits)),
+            _ => Err(format!("无法预测: non-float property {document}:{parent}/{field}")),
+        }
     }
     pub fn set(&mut self, document: &str, path: &str, value: Value) -> Result<(), String> {
         #[cfg(feature = "timing-profile")]
@@ -130,10 +150,16 @@ impl Properties {
             _ => None,
         }
         .filter(|_| path.starts_with("/base_root/battle/"));
+        if let Some(other) = other && self.value(other, path)? != previous {
+            return Err("无法预测: duplicate native Battle property diverged".into());
+        }
+        // Skip repeated combat resets after validating both views. Archive
+        // qualification and campaign option writes use storage identity as
+        // an invalidation signal, even if the assigned value is unchanged.
+        if self.steam && matches!(document, "battle-heroes" | "persist.raid.json") && previous == &value {
+            return Ok(());
+        }
         if let Some(other) = other {
-            if self.value(other, path)? != previous {
-                return Err("无法预测: duplicate native Battle property diverged".into());
-            }
             self.set_one(other, path, value.clone())?;
         }
         self.set_one(document, path, value)?;
@@ -149,15 +175,35 @@ impl Properties {
     pub fn children(&self, document: &str, path: &str) -> Result<Vec<String>, String> {
         #[cfg(feature = "timing-profile")]
         let _profile = dd_data::telemetry024c::scope("memory_property_children");
-        Ok(self
-            .memory
+        Ok(self.child_names_source(document, path)?.iter().map(|n| n.name.clone()).collect())
+    }
+    pub(crate) fn child_nodes(&self, document: &str, path: &str) -> Result<&[Node], String> {
+        self.require_current_serialized_view(document, path)?;
+        self.child_names_source(document, path)
+    }
+    pub(crate) fn buff_group(&self, actor: &Actor) -> Result<&Node, String> {
+        // The common case needs neither a formatted subpath nor a cloned
+        // node. Keep the full diagnostics and mirror checks on slow paths.
+        if self.mirrors_at(&actor.document, &actor.actor_path).next().is_none()
+            && let Some(doc) = self.memory.get(actor.document.as_str())
+            && let Ok(parent) = doc.at(&actor.actor_path)
+            && let Ok(group) = parent.at("buff_group")
+        {
+            return Ok(group);
+        }
+        let path = format!("{}/buff_group", actor.actor_path);
+        self.require_current_serialized_view(&actor.document, &path)?;
+        self.memory.get(actor.document.as_str()).ok_or("无法预测: native document missing")?.at(&path)
+    }
+    pub(crate) fn buff_rows(&self, actor: &Actor) -> Result<&[Node], String> {
+        self.buff_group(actor)?.children()
+    }
+    fn child_names_source(&self, document: &str, path: &str) -> Result<&[Node], String> {
+        self.memory
             .get(document)
             .ok_or("无法预测: native document missing")?
             .at(path)?
-            .children()?
-            .iter()
-            .map(|n| n.name.clone())
-            .collect())
+            .children()
     }
     pub(crate) fn object_block(&self, document: &str, path: &str) -> Option<&Arc<Vec<Node>>> {
         self.require_current_serialized_view(document, path).ok()?;
@@ -302,7 +348,7 @@ impl Properties {
             return Err("无法预测: Roster mirror Hero absent/ambiguous in current Party".into());
         }
         self.memory
-            .get(&mirror.source_document)
+            .get(mirror.source_document.as_str())
             .ok_or("无法预测: Roster mirror source absent")?
             .at(&format!("/base_root/hero_snapshots/{}", indices[0]))
     }
@@ -349,7 +395,7 @@ impl Properties {
         self.originals
             .get(name)
             .map(|v| &v.document)
-            .ok_or("无法预测: native document absent".into())
+            .ok_or_else(|| "无法预测: native document absent".into())
     }
     /// Exact copy-on-write identity, not value hashing or DSON encoding.
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
@@ -446,9 +492,9 @@ pub struct Context {
     pub original_saved_cursor: u32,
     pub torch_bits: u32,
     pub ambush_torch_bits: u32,
-    pub saved_dlc_metadata: Vec<String>,
+    pub saved_dlc_metadata: Arc<[String]>,
     /// Historical arena metadata never enables its data or simulation.
-    pub loaded_singleplayer_content: ContentConfig,
+    pub loaded_singleplayer_content: Arc<ContentConfig>,
 }
 #[derive(Debug, Clone)]
 pub struct BattleState {
@@ -693,8 +739,10 @@ impl BattleState {
             original_saved_cursor: runtime.serialized_cursor(),
             torch_bits: runtime.torch.bits,
             ambush_torch_bits: runtime.ambush_torch_bits,
-            saved_dlc_metadata,
-            loaded_singleplayer_content: game.overlay.config.clone(),
+            // A fork can move the cursor or change the torch, but the campaign
+            // and its content selection are fixed for this entire capture.
+            saved_dlc_metadata: saved_dlc_metadata.into(),
+            loaded_singleplayer_content: Arc::new(game.overlay.config.clone()),
         };
         let rng = TracedStreams::from_states(BTreeMap::from([
             ("Rules".into(), runtime.rules_seed),
@@ -770,7 +818,7 @@ impl BattleState {
         self.actors
             .iter()
             .find(|actor| actor.key == key)
-            .ok_or("无法预测: current actor has no state".into())
+            .ok_or_else(|| "无法预测: current actor has no state".into())
     }
     pub fn hp(&self, key: ActorKey) -> Result<f32, String> {
         let actor = self
@@ -780,6 +828,57 @@ impl BattleState {
             .find(|a| a.key == key)
             .ok_or("无法预测: unknown Actor")?;
         self.properties
-            .float(&actor.document, &format!("{}/current_hp", actor.actor_path))
+            .float_under(&actor.document, &actor.actor_path, "current_hp")
+    }
+}
+
+#[cfg(test)]
+mod property_fork_tests {
+    use super::*;
+
+    const BATTLE: &str = "battle-heroes";
+    const RAID: &str = "persist.raid.json";
+    const HP: &str = "/base_root/battle/current_hp";
+
+    fn hp(number: f32) -> Value {
+        Value::Float32 { bits: number.to_bits(), value: f64::from(number) }
+    }
+
+    fn properties(steam: bool) -> Properties {
+        let mut properties = Properties::import(BTreeMap::new(), Vec::new(), steam).unwrap();
+        for doc in [BATTLE, RAID] {
+            let battle = Node::object("battle", vec![Node::primitive("current_hp", hp(0.0))]);
+            properties.memory.insert(doc.into(),
+                crate::memory_state::Document::new(Node::object("base_root", vec![battle])));
+        }
+        properties
+    }
+
+    #[test]
+    fn steam_resets_keep_storage_but_still_validate_both_views_and_float_bits() {
+        let original = properties(true);
+        let mut fork = original.clone();
+        fork.set(BATTLE, HP, hp(0.0)).unwrap();
+        assert!(fork.same_storage(&original));
+        assert!(fork.set(RAID, HP, Value::Int32(0)).is_err());
+        assert!(fork.set(RAID, HP, Value::Float32 { bits: 0, value: -0.0 }).is_err());
+        fork.set(RAID, HP, hp(-0.0)).unwrap();
+        assert!(!fork.same_storage(&original));
+        for doc in [BATTLE, RAID] {
+            assert_eq!(fork.value(doc, HP).unwrap(), &hp(-0.0));
+            assert_eq!(original.value(doc, HP).unwrap(), &hp(0.0));
+        }
+        fork.set_one(RAID, HP, hp(1.0)).unwrap();
+        assert!(fork.set(BATTLE, HP, hp(-0.0)).is_err());
+        assert_eq!(fork.value(RAID, HP).unwrap(), &hp(1.0));
+    }
+
+    #[test]
+    fn archive_writes_invalidate_qualification_even_for_the_same_value() {
+        let original = properties(false);
+        let mut fork = original.clone();
+        fork.set(RAID, HP, hp(0.0)).unwrap();
+        assert!(!fork.same_storage(&original));
+        assert!(fork.same_values(&original));
     }
 }

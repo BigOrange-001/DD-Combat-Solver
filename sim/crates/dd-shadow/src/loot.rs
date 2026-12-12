@@ -563,7 +563,7 @@ pub(crate) fn start_monster_death(state: &mut BattleState, game: &GameData, vict
 
 pub(crate) fn class_codes(game: &GameData, class: &str) -> Result<Vec<String>, String> {
     let mut codes = Vec::new();
-    for record in game.monster_document(class)?.records_keyed("loot") {
+    for record in game.monster_document_ref(class)?.records_keyed("loot") {
         // The original class parser stores raid-finish quirks separately
         // from combat loot tables. Thing From the Stars defines both.
         if record.param("code").is_none() && record.param("raid_finish_quirk_class_id").is_some() {

@@ -221,8 +221,9 @@ fn private_memory_bytes() -> usize {
     }
 }
 
+static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
 pub(super) fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -230,6 +231,19 @@ pub(super) fn pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+/// Discard losers only after the coordinator has fixed the exact ordering.
+/// Destroying a fork releases many copy-on-write blocks. Join the same pool
+/// before sampling memory or allocating the next layer.
+pub(in crate::route_search) fn discard_after<T: Send>(rows: &mut Vec<T>, keep: usize) {
+    if rows.len().saturating_sub(keep) >= 64
+        && let Some(Some(pool)) = POOL.get()
+    {
+        pool.install(|| rows.par_drain(keep..).with_min_len(4).for_each(drop));
+    } else {
+        rows.truncate(keep);
+    }
 }
 
 pub(super) enum Expansion {
@@ -337,6 +351,9 @@ impl Search<'_> {
             && let Some(pool) = pool(workers)
         {
             let stopped = AtomicBool::new(false);
+            // With many parents already in flight, keep the children local
+            // to their parent. Narrow layers need action-level parallelism.
+            let split_actions = rows.len() < pool.current_num_threads() * 2;
             let (done, wait) = mpsc::sync_channel(1);
             pool.in_place_scope(|scope| {
                 let rows = &mut rows;
@@ -344,7 +361,7 @@ impl Search<'_> {
                 scope.spawn(move |_| {
                     rows.par_iter_mut().for_each(|(route, result)| {
                         *result =
-                            self.expand(route, &|| stopped.load(Ordering::Relaxed), Some(stopped));
+                            self.expand(route, &|| stopped.load(Ordering::Relaxed), Some(stopped), split_actions);
                     });
                     let _ = done.send(());
                 });
@@ -361,7 +378,7 @@ impl Search<'_> {
             }
         } else {
             for (route, result) in &mut rows {
-                *result = self.expand(route, cancelled, None);
+                *result = self.expand(route, cancelled, None, false);
             }
         }
         rows.into_iter()
@@ -378,6 +395,7 @@ impl Search<'_> {
         route: &Route,
         cancelled: &dyn Fn() -> bool,
         parallel: Option<&AtomicBool>,
+        split_actions: bool,
     ) -> Option<Expansion> {
         if cancelled() {
             return None;
@@ -460,7 +478,7 @@ impl Search<'_> {
                 && child.summary.deficit() <= route.summary.deficit() + 120
                 && child.summary.stress() <= route.summary.stress() + 150
         };
-        let mut children = Vec::new();
+        let mut children = Vec::with_capacity(ops.len());
         let mut count = 0;
         let mut safe_move = false;
         let mut timed_out = false;
@@ -478,7 +496,7 @@ impl Search<'_> {
             timed_out |= cutoff;
             !cutoff
         };
-        if let Some(stopped) = parallel {
+        if split_actions && let Some(stopped) = parallel {
             let outcomes: Vec<_> = ops
                 .par_iter()
                 .with_min_len(2)
@@ -872,6 +890,9 @@ impl Search<'_> {
                 frontier.extend((0..tail_width).map_while(|_| deferred.pop()));
             }
         }
+        // The timer may expire with thousands of exact siblings in reserve.
+        // Join their destruction before ranking and hydrating the winners.
+        discard_after(&mut deferred, 0);
         Ok((finished.into_values().collect(), attempts))
     }
 
@@ -1552,7 +1573,7 @@ impl Search<'_> {
             if safe_ending_found && !(farm && settings.farm_segmented_search) {
                 // Whole-fight search never reopens these riskier prefixes
                 // once it has a safe finish. Release their combat states now.
-                deferred.clear();
+                discard_after(&mut deferred, 0);
             }
             // Delayed high-risk alternatives otherwise accumulate full battle states
             // across every layer. Keep a bounded reserve for unresolved long fights.
@@ -1603,7 +1624,7 @@ impl Search<'_> {
                     // original RNG and the already selected actions.
                     safe_ending_found = false;
                     partial.clear();
-                    deferred.clear();
+                    discard_after(&mut deferred, 0);
                     segment_end += FARM_SEGMENT_STEPS;
                     farm_checkpoints += 1;
                     continue;
@@ -1757,6 +1778,25 @@ impl Search<'_> {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn retirement_keeps_the_exact_prefix_and_drops_each_loser_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Item<'a>(usize, &'a AtomicUsize);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) { self.1.fetch_add(1, Ordering::Relaxed); }
+        }
+        let _ = pool(std::thread::available_parallelism().map_or(1, usize::from));
+        for keep in [0, 5, 192, 193, 256, 257] {
+            let dropped = AtomicUsize::new(0);
+            let mut rows: Vec<_> = (0..256).map(|i| Item(i, &dropped)).collect();
+            discard_after(&mut rows, keep);
+            assert!(rows.iter().map(|v| v.0).eq(0..keep.min(256)));
+            assert_eq!(dropped.load(Ordering::Relaxed), 256 - keep.min(256));
+            drop(rows);
+            assert_eq!(dropped.load(Ordering::Relaxed), 256);
+        }
+    }
 
     #[test]
     fn high_pressure_comparison_preserves_each_serious_event_count() {

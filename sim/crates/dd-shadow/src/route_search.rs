@@ -198,6 +198,14 @@ struct Leg {
 struct LegDetails {
     steps: Vec<Json>,
     after: Arc<BattleState>,
+    checkpoint: std::sync::OnceLock<ExecutionCheckpoint>,
+}
+impl LegDetails {
+    // Shared prefixes survive intermediate publications and zero-work
+    // continuations. Their immutable playback states have one exact digest.
+    fn checkpoint(&self) -> &ExecutionCheckpoint {
+        self.checkpoint.get_or_init(|| execution_checkpoint(&self.after))
+    }
 }
 impl Leg {
     fn playback(&self) -> &LegDetails {
@@ -879,7 +887,9 @@ fn grow_prepared(
         supplies: supplies.into(),
         monster_targets: monster_targets.into(),
         details: if details {
-            std::sync::OnceLock::from(Arc::new(LegDetails { steps, after: Arc::clone(next.state()) }))
+            std::sync::OnceLock::from(Arc::new(LegDetails {
+                steps, after: Arc::clone(next.state()), checkpoint: Default::default(),
+            }))
         } else { Default::default() },
         move_destination,
         optional_pass: matches!(&choice, Choice::Pass)
@@ -918,16 +928,16 @@ fn rank(route: &Route) -> (Harm, i32, usize, i64, u32, usize) {
         route.legs.len(),
     )
 }
-fn shape(route: &Route) -> (Option<Choice>, usize, i32, Vec<i32>) {
+fn shape(route: &Route) -> (Option<&Choice>, usize, i32, Vec<i32>) {
     (
-        route.legs.first().map(|l| l.choice.clone()),
+        route.legs.first().map(|l| &l.choice),
         route.summary.enemies,
         route.summary.enemy_hp / 70,
-        route.summary.health().iter().map(|v| v / 100).collect(),
+        route.summary.health().into_iter().map(|v| v / 100).collect(),
     )
 }
 fn retain(
-    mut frontier: Vec<Route>,
+    frontier: Vec<Route>,
     width: usize,
     keep_leading: bool,
     preserve_opening: bool,
@@ -940,7 +950,11 @@ fn retain(
     if frontier.len() <= width {
         return frontier;
     }
-    frontier.sort_by_cached_key(|r| {
+    // The lottery only needs indices. Leave full battle states in their
+    // original slots until all ordinary and reserved winners are known.
+    let mut order: Vec<_> = (0..frontier.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        let r = &frontier[index];
         (
             r.harm(),
             r.summary.teleport_threat,
@@ -952,87 +966,98 @@ fn retain(
             r.summary.health(),
         )
     });
-    let mut counts = BTreeMap::new();
-    for r in &frontier {
-        *counts.entry(shape(r)).or_insert(0usize) += 1;
-    }
-    let leading_harm = frontier[0].harm();
-    let frontier_had_teleport_threat = frontier.iter().any(|route| route.summary.teleport_threat.0 != 0);
+    let route = |i: usize| &frontier[order[i]];
+    let leading_harm = route(0).harm();
     let lower_half = frontier.len() / 2;
-    let mut tickets = frontier
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let weight = (1.0 + 3.0 / (1.0 + i as f64 / width as f64)) / counts[&shape(&r)] as f64;
-            (-rng.sample().ln() / weight, i, r)
-        })
-        .collect::<Vec<_>>();
-    // Keep the best enemy-reduction path moving toward victory while
-    // still taking varied openings from the remaining paths.
+    let mut counts = Vec::new();
+    let mut groups = BTreeMap::new();
+    let mut tickets = Vec::with_capacity(order.len());
+    for &index in &order {
+        let group = *groups.entry(shape(&frontier[index])).or_insert_with(|| {
+            counts.push(0usize);
+            counts.len() - 1
+        });
+        counts[group] += 1;
+        tickets.push((0.0, group));
+    }
+    for (i, (ticket, index)) in tickets.iter_mut().enumerate() {
+        let weight = (1.0 + 3.0 / (1.0 + i as f64 / width as f64)) / counts[*index] as f64;
+        *ticket = -rng.sample().ln() / weight;
+        *index = i;
+    }
+    // Keep the best enemy-reduction path and the safest teleport path.
     if keep_leading {
         tickets[0].0 = f64::NEG_INFINITY;
     }
-    if frontier_had_teleport_threat
-        && let Some((ticket, _, _)) = tickets.iter_mut()
-            .min_by_key(|(_, index, route)| (route.summary.teleport_threat, route.harm(), *index))
+    if frontier.iter().any(|r| r.summary.teleport_threat.0 != 0)
+        && let Some((ticket, _)) = tickets.iter_mut().min_by_key(|(_, i)| {
+            let r = route(*i);
+            (r.summary.teleport_threat, r.harm(), *i)
+        })
     {
         *ticket = f64::NEG_INFINITY;
     }
-    tickets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Reserve room for paths that protect the party while doing less
-    // immediate enemy damage. Prefer a different action for each slot.
+    // Explicit rank tie-break reproduces the original stable sort, including
+    // the case where both protected paths receive negative infinity.
+    tickets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut reserved = Vec::new();
     if preserve_delayed && width >= 8 {
         let mut openings = BTreeSet::new();
+        let diversity = |i| {
+            let r = route(i);
+            let leg = if preserve_opening { r.legs.first() } else { r.legs.last() }?;
+            Some((leg.actor, &leg.choice))
+        };
         let protected = tickets.iter().enumerate()
-            .filter(|(_, (ticket, _, route))| ticket.is_finite() && route.harm() == leading_harm)
-            .min_by_key(|(_, (_, index, route))| (route.summary.battle_loss(), *index))
+            .filter(|(_, (ticket, i))| ticket.is_finite() && route(*i).harm() == leading_harm)
+            .min_by_key(|(_, (_, i))| (route(*i).summary.battle_loss(), *i))
             .map(|(position, _)| position);
         if let Some(position) = protected {
-            let (_, _, route) = tickets.remove(position);
-            let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
-            if let Some(leg) = diversity {
-                openings.insert((leg.actor, leg.choice.clone()));
-            }
-            reserved.push(route);
+            let (_, i) = tickets.remove(position);
+            if let Some(key) = diversity(i) { openings.insert(key); }
+            reserved.push((i, false));
         }
-        let mut remainder = Vec::with_capacity(tickets.len());
-        for (ticket, index, mut route) in tickets {
-            let diversity = if preserve_opening { route.legs.first() } else { route.legs.last() };
-            if reserved.len() < width / 4 && index >= lower_half && route.harm() == leading_harm
-                && diversity.is_some_and(|leg| openings.insert((leg.actor, leg.choice.clone())))
+        tickets.retain(|&(_, i)| {
+            if reserved.len() < width / 4 && i >= lower_half && route(i).harm() == leading_harm
+                && diversity(i).is_some_and(|key| openings.insert(key))
             {
-                if track_setups { route.protect_setup(None); }
-                reserved.push(route);
-            } else {
-                remainder.push((ticket, index, route));
+                reserved.push((i, track_setups));
+                return false;
             }
-        }
-        tickets = remainder;
+            true
+        });
     }
     if boss_pressure {
         // Keep some paths that press the actual Farm boss even when they
-        // leave more summoned enemies alive. The configured width still caps
-        // the combined frontier, and the normal lottery keeps its other paths.
-        let mut pressure = tickets.iter().filter(|(ticket, _, route)| {
-            ticket.is_finite() && route.harm() == leading_harm && route.summary.farm_boss_progress.is_some()
-        }).collect::<Vec<_>>();
-        if let Some(least_progress) = pressure.iter().map(|(_, _, route)| route.summary.farm_boss_progress).max() {
-            pressure.sort_by_cached_key(|(_, index, route)| {
-                (route.summary.farm_boss_progress, route.summary.battle_loss(), *index)
+        // leave more summoned enemies alive. Preserve their lottery order.
+        let mut pressure: Vec<_> = tickets.iter().filter_map(|&(ticket, i)| {
+            let r = route(i);
+            (ticket.is_finite() && r.harm() == leading_harm && r.summary.farm_boss_progress.is_some())
+                .then_some(i)
+        }).collect();
+        if let Some(least_progress) = pressure.iter().map(|&i| route(i).summary.farm_boss_progress).max() {
+            pressure.sort_by_cached_key(|&i| {
+                (route(i).summary.farm_boss_progress, route(i).summary.battle_loss(), i)
             });
             let mut openings = BTreeSet::new();
-            let favored = pressure.into_iter().take_while(|(_, _, route)| {
-                route.summary.farm_boss_progress < least_progress
-            }).filter(|(_, _, route)| {
-                openings.insert((route.legs.first().map(|leg| &leg.choice), route.legs.last().map(|leg| &leg.choice)))
-            }).take(width / 4).map(|(_, index, _)| *index).collect::<BTreeSet<_>>();
-            reserved.extend(tickets.extract_if(.., |(_, index, _)| favored.contains(index))
-                .map(|(_, _, route)| route));
+            let favored = pressure.into_iter().take_while(|&i| {
+                route(i).summary.farm_boss_progress < least_progress
+            }).filter(|&i| {
+                let r = route(i);
+                openings.insert((r.legs.first().map(|leg| &leg.choice), r.legs.last().map(|leg| &leg.choice)))
+            }).take(width / 4).collect::<BTreeSet<_>>();
+            reserved.extend(tickets.extract_if(.., |(_, i)| favored.contains(i)).map(|(_, i)| (i, false)));
         }
     }
-    tickets.truncate(width - reserved.len());
-    tickets.into_iter().map(|(_, _, route)| route).chain(reserved).collect()
+    let mut slots: Vec<_> = frontier.into_iter().map(Some).collect();
+    let result = tickets.into_iter().take(width - reserved.len()).map(|(_, i)| (i, false))
+        .chain(reserved).map(|(i, protect)| {
+            let mut selected = slots[order[i]].take().expect("unique lottery winner");
+            if protect { selected.protect_setup(None); }
+            selected
+        }).collect();
+    session::discard_after(&mut slots, 0);
+    result
 }
 
 fn save_partial(partial: &mut Vec<Route>, mut route: Route, reason: &str) {

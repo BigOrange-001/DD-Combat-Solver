@@ -373,7 +373,7 @@ pub(crate) fn blocks_skill_effect(
         "BarkStressHeal" => state.input_context.queued_effect_refusals.push(target.key),
         "" => (),
         _ if game.overlay.estimate_unmodeled => {
-            state.input_context.prediction_assumptions.insert(format!("效果已被特质阻止，附带反应 {effect} 暂按无额外作用推演"));
+            state.input_context.note_assumption(format!("效果已被特质阻止，附带反应 {effect} 暂按无额外作用推演"));
         }
         _ => return Err(format!("无法预测: unmodeled trait block reaction {effect}")),
     }
@@ -853,7 +853,7 @@ fn actout_available(
         .filter(|id| *id < 15).ok_or("无法预测: previous start-turn act-out marker missing")?;
     let mut disabled = false;
     for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none()) {
-        for modifier in game.monster_document(&enemy.class)?.records_keyed("battle_modifier") {
+        for modifier in game.monster_document_ref(&enemy.class)?.records_keyed("battle_modifier") {
             disabled |= modifier.param("disabled_act_out_combat_start_turn_types")
                 .is_some_and(|p| p.values.iter().any(|v| v.text == name));
         }
@@ -896,7 +896,7 @@ fn consume_item(
     let mut highest = 0;
     let mut total = 0.0f32;
     let mut candidates = Vec::new();
-    for slot in &state.party.slots {
+    for slot in state.party.slots.iter() {
         let Some(item) = slot.item.as_ref().filter(|item| item.amount > 0) else { continue };
         let Some(&priority) = priorities.get(&(item.item_type.as_str(), item.id.as_str())) else { continue };
         if priority < highest {
@@ -1358,7 +1358,7 @@ fn change_pos(
         .ok_or("无法预测: ChangePos previous act-out missing or invalid")?;
     let mut disabled = false;
     for enemy in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters && actor.hero.is_none()) {
-        let doc = game.monster_document(&enemy.class)?;
+        let doc = game.monster_document_ref(&enemy.class)?;
         for modifier in doc.records_keyed("battle_modifier") {
             disabled |= modifier.param("disabled_act_out_combat_start_turn_types")
                 .is_some_and(|p| p.values.iter().any(|v| v.text == "change_pos"));
@@ -1490,7 +1490,7 @@ fn mark_self(
         }
     }
     for enemy in state.actors.iter().filter(|a| !steam && a.key.side == Side::Monsters) {
-        let doc = game.monster_document(&enemy.class)?;
+        let doc = game.monster_document_ref(&enemy.class)?;
         let modifiers = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if modifiers.len() > 1
             || modifiers.iter().any(|r| {
@@ -1542,7 +1542,7 @@ fn self_relief(
         return Err("无法预测: StressHealSelf effect data not aligned".into());
     }
     for enemy in state.actors.iter().filter(|a| a.key.side == Side::Monsters && a.hero.is_none()) {
-        let doc = game.monster_document(&enemy.class)?;
+        let doc = game.monster_document_ref(&enemy.class)?;
         let modifiers = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if modifiers.len() > 1 {
             return Err("无法预测: ambiguous StressHealSelf enemy battle modifiers".into());
@@ -2281,7 +2281,7 @@ fn steam_actout_movement_deathblow_and_burn() {
     let consumable = data.traits["color_madness"].as_ref().unwrap().iter()
         .find(|row| row.id == TurnKind::ConsumeItem).unwrap();
     let mut empty_bag = initial.clone();
-    std::sync::Arc::make_mut(&mut empty_bag.party).slots.clear();
+    std::sync::Arc::make_mut(&mut empty_bag.party).slots = Default::default();
     empty_bag.input_context.last_combat_actout = Some(0);
     let seeds = empty_bag.rng.snapshot();
     let consumes = actout_count(&empty_bag, &data.native_ids, "consume_item").unwrap();
@@ -2332,7 +2332,7 @@ fn steam_actout_movement_deathblow_and_burn() {
     torch.input_context.last_combat_actout = Some(0);
     torch.input_context.plain_torch = Some((true, 25.0f32.to_bits()));
     torch.input_context.tracked_supply_buffs.insert(hero.key, BTreeMap::new());
-    let slot = &mut std::sync::Arc::make_mut(&mut torch.party).slots[0];
+    let slot = &mut std::sync::Arc::make_mut(&mut torch.party).slots_mut()[0];
     let item = slot.item.as_mut().unwrap();
     item.id = "torch".into();
     let path = format!("{inventory}/{}/id", item.original_saved_index);
@@ -2380,7 +2380,7 @@ fn steam_actout_movement_deathblow_and_burn() {
     }
 
     let mut dust = torch;
-    let slot = &mut std::sync::Arc::make_mut(&mut dust.party).slots[0];
+    let slot = &mut std::sync::Arc::make_mut(&mut dust.party).slots_mut()[0];
     let item = slot.item.as_mut().unwrap();
     item.id = "spice".into();
     item.amount = 5;

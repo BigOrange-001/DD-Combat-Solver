@@ -407,13 +407,7 @@ fn store_hero_order_with_requests(
         Value::Words(guids.clone()),
     )?;
     let mut party = (*state.party).clone();
-    party.heroes = guids.clone();
-    party
-        .fields
-        .known
-        .get_mut("/base_root/party/heroes")
-        .ok_or("native Party Hero field absent")?
-        .value = Value::Words(guids);
+    party.set_heroes(guids, "native Party Hero field absent")?;
     heroes.extend(
         state
             .actors

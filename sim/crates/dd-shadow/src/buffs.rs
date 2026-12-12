@@ -173,9 +173,10 @@ pub(crate) fn append_rows(
     };
     let path = format!("{}/buff_group", target.actor_path);
     let mut group = state.properties.subtree(&target.document, &path)?;
-    let mut attached = vec![];
+    let mut attached = Vec::with_capacity(rows.len());
     for mut row in rows {
-        if group.children()?.iter().any(|n| n.name == guid.to_string()) {
+        let name = guid.to_string();
+        if group.children()?.iter().any(|n| n.name == name) {
             return Err("无法预测: duplicate Buff GUID".into());
         }
         let amount = match row.at("amount")?.value()? {
@@ -186,7 +187,7 @@ pub(crate) fn append_rows(
             Value::Int32(n) => *n,
             _ => return Err("invalid native Buff duration".into()),
         };
-        row.name = guid.to_string();
+        row.name = name;
         attached.push(Attached {
             guid,
             amount,

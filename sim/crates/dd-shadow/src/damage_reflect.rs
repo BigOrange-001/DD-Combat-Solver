@@ -105,7 +105,7 @@ pub(crate) fn settle(state: &mut BattleState, game: &GameData) -> Result<Vec<Act
             {
                 continue;
             }
-            let doc = game.monster_document(&target.class)?;
+            let doc = game.monster_document_ref(&target.class)?;
             if [
                 "shared_health",
                 "shape_shifter",

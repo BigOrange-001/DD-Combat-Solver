@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 mod expansion;
+pub(super) use expansion::discard_after;
 mod long_fight;
 use expansion::{MEMORY_LIMIT_REASON, MemoryBudget, Search};
 
@@ -394,7 +395,7 @@ struct Prior {
     routes: Vec<Route>,
     selected_rank: Option<usize>,
     settings: Settings,
-    root: Json,
+    root: Arc<Json>,
     source_root: u64,
 }
 // Protect the existing candidates, then spend the remaining shared budget on a
@@ -639,12 +640,13 @@ impl Session {
         let (_, routes) = self.compare(capture, &identity, settings, previous_published, None, None, None);
         if !routes.is_empty() {
             verified["battle"]["decision_id"] = json!(identity.snapshot_key);
-            self.remember(capture, identity, settings.clone(), routes);
+            self.remember(capture, identity, settings.clone(), routes, Arc::new(checkpoint(&capture.state)));
         }
         Ok(verified)
     }
 
-    fn remember(&mut self, capture: &Capture, identity: crate::preview006::DecisionIdentity, settings: Settings, routes: Vec<Route>) {
+    fn remember(&mut self, capture: &Capture, identity: crate::preview006::DecisionIdentity,
+        settings: Settings, routes: Vec<Route>, root: Arc<Json>) {
         let state = &capture.state;
         self.pending = Some(Prior {
             trinket_ownership: if settings.loot_preview {
@@ -652,7 +654,7 @@ impl Session {
             } else {
                 None
             },
-            identity, routes, selected_rank: None, settings, root: checkpoint(state),
+            identity, routes, selected_rank: None, settings, root,
             source_root: state.source_runtime.root,
         });
     }
@@ -950,6 +952,12 @@ impl Session {
             root
         };
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        // Benchmark processes can measure scaling with a smaller fixed pool.
+        // A process reuses the same pool for all of its decisions.
+        #[cfg(feature = "long-combat-benchmark")]
+        let workers = std::env::var("DD_ROUTE_BENCHMARK_WORKERS").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map_or(workers, |requested| requested.clamp(1, workers));
         let stable_boss_search = boss && state.steam_qualification.is_some();
         let memory = MemoryBudget::for_battle(farm);
         let search = Search {
@@ -1023,6 +1031,23 @@ impl Session {
         };
         let hydrate = |route: &Route| hydrate_from(route, None);
         let execution_root = state.steam_qualification.as_ref().map(|_| super::view::execution_checkpoint(state));
+        let prior_root = Arc::new(checkpoint(state));
+        let prepare_checks = |routes: &[Route]| -> Result<(), String> {
+            if execution_root.is_none() || workers < 2 { return Ok(()); }
+            let mut seen = BTreeSet::new();
+            let pending: Vec<_> = routes.iter().flat_map(|route| route.legs.ordered())
+                .map(|leg| leg.playback())
+                .filter(|d| d.checkpoint.get().is_none() && seen.insert(Arc::as_ptr(&d.after)))
+                .collect();
+            if pending.len() >= 4 && let Some(pool) = expansion::pool(workers) {
+                use rayon::prelude::*;
+                for batch in pending.chunks(workers.clamp(2, 16) * 2) {
+                    ensure_current()?;
+                    pool.install(|| batch.par_iter().for_each(|details| { details.checkpoint(); }));
+                }
+            }
+            Ok(())
+        };
         let farm_reward = farm.then(|| capture.game.farm_completion_reward(&state.context.quest_id).ok()).flatten();
         let base_plan = || {
             let mut plan = json!({"schema":"dd-solver-plan/0","seq":0,"settings":settings,
@@ -1079,11 +1104,12 @@ impl Session {
                 plan["solve"]["round_limit"] = json!(limit);
             }
             hydrate(route)?;
-            let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new());
+            prepare_checks(std::slice::from_ref(route))?;
+            let mut row = display(route, &initial, 1, &settings, &[], execution_root.as_ref());
             add_farm_outcome(&mut row, route);
             plan["routes"] = json!([row]);
             progress(SearchProgress::ImprovedRoute(plan))?;
-            session.remember(capture, identity.clone(), settings.clone(), vec![route.clone()]);
+            session.remember(capture, identity.clone(), settings.clone(), vec![route.clone()], Arc::clone(&prior_root));
             published_rank = Some(priority);
             Ok(())
         };
@@ -1124,8 +1150,9 @@ impl Session {
                                 let mut plan = base_plan();
                                 plan["status"] = json!("ready");
                                 plan["solve"] = json!({"seconds":start.elapsed().as_secs_f64(),"timelines":attempts,"shown":1,"distinct_routes":1});
-                                plan["routes"] = json!([display(&child, &initial, 1, &settings, &[], execution_root.as_ref(), &mut BTreeMap::new())]);
-                                self.remember(capture, identity.clone(), settings.clone(), vec![child.clone()]);
+                                prepare_checks(std::slice::from_ref(&child))?;
+                                plan["routes"] = json!([display(&child, &initial, 1, &settings, &[], execution_root.as_ref())]);
+                                self.remember(capture, identity.clone(), settings.clone(), vec![child.clone()], Arc::clone(&prior_root));
                                 progress(SearchProgress::ImprovedRoute(plan))?;
                                 finished = vec![child];
                             }
@@ -1146,7 +1173,7 @@ impl Session {
                 // The probe sequence changes on a manual recalculation. Seed
                 // pruning from the combat state so an identical position
                 // starts with the same search.
-                let hash = Sha256::digest(checkpoint(state).to_string());
+                let hash = Sha256::digest(prior_root.to_string());
                 PruningRng(u64::from_le_bytes(hash[..8].try_into().unwrap()) | 1)
             } else {
                 PruningRng((start.elapsed().as_nanos() as u64 ^ 0x78f23e41d4788937) | 1)
@@ -1380,6 +1407,41 @@ impl Session {
         for route in &alternatives {
             hydrate_from(route, Some(&mut fork_summaries))?;
         }
+        #[cfg(feature = "long-combat-benchmark")]
+        if std::env::var_os("DD_ROUTE_BENCHMARK_VERIFY").is_some() {
+            // Re-run each published line independently of the shared history.
+            // Compare speculative execution with the detailed playback states,
+            // including the full RNG streams after every player decision.
+            let mut decisions = 0usize;
+            let mut verified = 0usize;
+            for (index, route) in alternatives.iter().enumerate() {
+                if route.reused { continue; }
+                let mut cursor = replay_root.clone();
+                for (step, leg) in route.legs.ordered().into_iter().enumerate() {
+                    ensure_current()?;
+                    let matrix = crate::route_qualification::for_route_state(cursor.state(), &capture.game)?;
+                    let prepared = prepare_supplies(&cursor, &capture.game, &leg.supplies, false)?;
+                    let next = grow_prepared(
+                        &cursor, leg.choice.clone(), &matrix, &capture.game, &resolver,
+                        boss, &settings, !leg.optional_pass, &leg.supplies,
+                        &leg.monster_targets, prepared.as_ref(), false, None,
+                    ).map_err(GrowError::reason)?;
+                    let expected = &leg.playback().after;
+                    if next.harm() != leg.harm || !next.state().rng.same_future(&expected.rng)
+                        || checkpoint(next.state()) != checkpoint(expected)
+                    {
+                        return Err(format!("route {} diverged at decision {}", index + 1, step + 1));
+                    }
+                    decisions += 1;
+                    cursor = next;
+                }
+                if cursor.summary != route.summary || cursor.loot != route.loot {
+                    return Err(format!("route {} final summary or loot diverged", index + 1));
+                }
+                verified += 1;
+            }
+            eprintln!("VERIFIED {verified} {decisions}");
+        }
         let hydrated = Instant::now();
         let reused = alternatives.iter().any(|r| r.reused);
         let status = if alternatives.first().is_some_and(|r| r.ended) {
@@ -1431,23 +1493,7 @@ impl Session {
             plan["solve"]["loot_search_seconds"] = json!(number(time.as_secs_f32()));
         }
         plan["unknown_actions"] = json!(refusals);
-        let mut checkpoints = BTreeMap::new();
-        if loot_choices && execution_root.is_some() && alternatives.len() > 1 && workers > 1
-            && let Some(pool) = expansion::pool(workers)
-        {
-            use rayon::prelude::*;
-            let mut seen = BTreeSet::new();
-            let states: Vec<_> = alternatives.iter().flat_map(|route| route.legs.ordered())
-                .map(|leg| &leg.playback().after)
-                .filter(|state| seen.insert(Arc::as_ptr(state)))
-                .collect();
-            for batch in states.chunks(workers.clamp(2, 16) * 2) {
-                ensure_current()?;
-                let values = pool.install(|| batch.par_iter()
-                    .map(|state| super::view::execution_checkpoint(state)).collect::<Vec<_>>());
-                checkpoints.extend(batch.iter().zip(values).map(|(state, cp)| (Arc::as_ptr(state), cp)));
-            }
-        }
+        prepare_checks(&alternatives)?;
         let checked = Instant::now();
         let trinket_entries = if settings.loot_preview && alternatives.iter().any(|route| {
             route.loot.as_ref().is_some_and(|loot| loot.keys().any(|(kind, _)| kind == "trinket"))
@@ -1467,7 +1513,7 @@ impl Session {
                 if score.is_some_and(|value| value.premium > 0) {
                     tags.push("jackpot");
                 }
-                let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref(), &mut checkpoints);
+                let mut row = display(route, &initial, i + 1, &settings, &tags, execution_root.as_ref());
                 add_farm_outcome(&mut row, route);
                 if settings.loot_preview && route.ended && let Some(loot) = &route.loot {
                     row["loot_filter"] = json!(loot_priority::filter_score(
@@ -1517,7 +1563,7 @@ impl Session {
             plan["solve"]["loot_ranking_error"] = json!(reason);
         }
         ensure_current()?;
-        self.remember(capture, identity.clone(), settings, alternatives);
+        self.remember(capture, identity.clone(), settings, alternatives, prior_root);
         Ok((json!(identity), plan))
     }
 
@@ -1592,7 +1638,7 @@ impl Session {
         });
         let action_observed = observed_move.is_some() || observed_skill.is_some();
         let actual = checkpoint(&capture.state);
-        if actual == prior.root {
+        if actual == *prior.root {
             let mut routes = prior.routes.clone();
             for (index, route) in routes.iter_mut().enumerate() {
                 route.reused = true;

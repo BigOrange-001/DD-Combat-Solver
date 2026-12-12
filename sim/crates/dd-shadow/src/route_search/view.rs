@@ -147,27 +147,27 @@ pub(super) fn statuses(
     resolver: &Resolver<'_>,
 ) -> Result<Vec<Status>, String> {
     let mut result = Vec::new();
-    for row in buffs(state, a)? {
-        let path = format!("{}/buff_group/{row}", a.actor_path);
-        let id = match field(state, a, &path, "stat_type") {
+    for row in state.properties.buff_rows(a)? {
+        let id = match row.field("stat_type") {
             Some(Value::Uint32(4)) => "blight",
             Some(Value::Uint32(5)) => "bleed",
             Some(Value::Uint32(36)) => "restoration",
             Some(Value::Uint32(88)) => "burn",
             _ => continue,
         };
-        let rounds = match field(state, a, &path, "duration") {
+        let rounds = match row.field("duration") {
             Some(Value::Int32(n)) if id != "burn" => Some(*n),
             _ => None,
         };
-        let amount = state
-            .properties
-            .float(&a.document, &format!("{path}/amount"))?;
+        let amount = match row.field("amount") {
+            Some(Value::Float32 { bits, .. }) => f32::from_bits(*bits),
+            _ => state.properties.float(&a.document, &format!("{}/buff_group/{}/amount", a.actor_path, row.name))?,
+        };
         result.push(Status::Stack { id, rounds, amount: number(amount) });
     }
     if let Ok(timer) = state
         .properties
-        .float(&a.document, &format!("{}/stunned", a.actor_path))
+        .float_under(&a.document, &a.actor_path, "stunned")
         && timer > 0.0
     {
         result.push(Status::Timer { id: "stun", rounds: number(timer) });
@@ -902,28 +902,26 @@ pub(super) fn display(
     settings: &Settings,
     tags: &[&str],
     execution_root: Option<&ExecutionCheckpoint>,
-    checkpoints: &mut BTreeMap<*const BattleState, ExecutionCheckpoint>,
 ) -> Json {
     let mut steps = Vec::new();
     let mut decision_steps = Vec::new();
-    let mut checkpoint = execution_root.cloned();
+    let mut checkpoint = execution_root;
     for leg in route.legs.ordered() {
         let mut decision = json!({
             "round": leg.round, "cursor": leg.cursor, "actor_guid": leg.actor.guid,
             "step": steps.len(),
         });
         if let Some(current) = checkpoint.take() {
-            let after = checkpoints.entry(std::sync::Arc::as_ptr(&leg.playback().after))
-                .or_insert_with(|| execution_checkpoint(&leg.playback().after));
+            let after = leg.playback().checkpoint();
             decision["checkpoint"] = json!(current.playback);
             decision["exact_checkpoint"] = json!(current.exact);
-            decision["checkpoint_details"] = current.details;
+            decision["checkpoint_details"] = current.details.clone();
             decision["after_action_checkpoint"] = json!(after.playback);
             decision["keep_selected"] = json!(matches!(leg.choice, super::Choice::Skill(_, _, true, _)));
             if matches!(leg.choice, super::Choice::Skill(..)) {
                 decision["selection_phase"] = json!(current.phase);
             }
-            checkpoint = Some(after.clone());
+            checkpoint = Some(after);
         }
         decision_steps.push(decision);
         for step in &leg.playback().steps {

@@ -452,7 +452,7 @@ pub(crate) fn skill_summon(
         let key = ActorKey { side: Side::Monsters, guid: allocation.guid };
         let controller = state.actors.iter().find(|actor| actor.key == pending.performer)
             .ok_or("summon performer is absent")?;
-        let class_doc = game.monster_document(class)?;
+        let class_doc = game.monster_document_ref(class)?;
         if let Some(companion) = class_doc.records_keyed("companion").next() {
             if dd_data::combat::text(companion, "monster_class")? != controller.definition.mechanics.family
                 || crate::native_number::darkest(dd_data::combat::text(companion, "heal_per_turn_percent")?)? != 0.0
@@ -501,7 +501,7 @@ fn skill_spawn(
     let key = ActorKey { side: Side::Monsters, guid: allocation.guid };
     let controller = state.actors.iter().find(|actor| actor.key == performer)
         .ok_or("summon performer is absent")?;
-    let class_doc = game.monster_document(class)?;
+    let class_doc = game.monster_document_ref(class)?;
     if let Some(companion) = class_doc.records_keyed("companion").next() {
         if dd_data::combat::text(companion, "monster_class")? != controller.definition.mechanics.family
             || native_number::darkest(dd_data::combat::text(companion, "heal_per_turn_percent")?)? != 0.0
@@ -768,7 +768,7 @@ fn remove_one_summon_rank(
     let mut remove = None;
     for (index, (actor, row)) in rows.iter().enumerate() {
         if actor.hero.is_some() { continue; }
-        let doc = game.monster_document(&actor.class)?;
+        let doc = game.monster_document_ref(&actor.class)?;
         let replaceable = doc.records_keyed("battle_modifier").any(|r| {
             r.param("can_be_summon_rank").is_some_and(|p| {
                 p.values.len() == 1 && p.values[0].text.eq_ignore_ascii_case("true")
@@ -963,7 +963,7 @@ pub fn select_stall(state: &mut BattleState, game: &GameData) -> Result<Formatio
             return Err("无法预测: invalid original stall formation/weight".into());
         }
         for class in &classes {
-            game.monster_document(class)?;
+            game.monster_document_ref(class)?;
         }
         total += weight;
         rows.push((row.line, weight, classes));

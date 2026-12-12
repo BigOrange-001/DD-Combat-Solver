@@ -63,7 +63,7 @@ fn class_spawn_node(
         return Err("无法预测: Monster birth in an unaligned game mode".into());
     }
     let definition = crate::prepared_data::monster(game, class)?;
-    let doc = game.monster_document(class)?;
+    let doc = game.monster_document_ref(class)?;
     let crystal = state.input_context.boss_rules()
         && matches!(class, "corpse_crystal_A" | "corpse_crystal_B" | "corpse_crystal_C");
     if definition.hero
@@ -496,11 +496,11 @@ pub(crate) fn carry_health_death(
     if state.hp(key)? > 0.0 || !crate::monster_life::valid(state, game, actor)? {
         return Ok(false);
     }
-    let doc = game.monster_document(&actor.class)?;
+    let doc = game.monster_document_ref(&actor.class)?;
     let death = doc.records_keyed("death_class").next().ok_or("missing health-carrying death class")?;
     let class = dd_data::combat::text(death, "monster_class_id")?;
     let next = crate::prepared_data::monster(game, class)?;
-    let next_doc = game.monster_document(class)?;
+    let next_doc = game.monster_document_ref(class)?;
     let minimum = crate::native_number::darkest(dd_data::combat::text(death, "carry_over_hp_min_percent")?)?;
     if next.size != actor.definition.size || next_doc.records_keyed("death_class").next().is_some()
         || !actor.definition.mechanics.boss.death.change_effects.is_empty()
@@ -851,7 +851,7 @@ pub(crate) fn death_phase(
     use dd_data::combat::text;
     validate_death_phase(actor, skill)?;
     let definition = &actor.definition.mechanics.boss.death;
-    let doc = game.monster_document(&actor.class)?;
+    let doc = game.monster_document_ref(&actor.class)?;
     let death = doc.records_keyed("death_class").next().ok_or("missing class transition definition")?;
     let class = text(death, "monster_class_id")?;
     let new_definition = crate::prepared_data::monster(game, class)?;

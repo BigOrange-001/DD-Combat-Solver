@@ -368,7 +368,7 @@ pub(crate) fn record_deaths(
         if wave.excluded_classes.contains(&hash(&actor.class)) {
             continue;
         }
-        let doc = game.monster_document(&actor.class)?;
+        let doc = game.monster_document_ref(&actor.class)?;
         let mut flags = doc
             .records_keyed("battle_modifier")
             .filter(|row| row.param("can_be_summon_rank").is_some());

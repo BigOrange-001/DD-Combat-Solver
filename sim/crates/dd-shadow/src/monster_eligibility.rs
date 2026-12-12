@@ -74,9 +74,9 @@ pub(crate) fn battle_valid(state:&BattleState,game:&GameData,actor:&Actor,skill:
         let (doc, tag, rank) = if let Some(hero) = &actor.hero {
             let rank = hero.skills.iter().find(|entry| entry.id == skill.id)
                 .ok_or("controlled Hero HP-gate skill absent")?.trained_rank.to_string();
-            (game.hero_document(&actor.class)?.clone(), "combat_skill", Some(rank))
+            (game.hero_document(&actor.class)?, "combat_skill", Some(rank))
         } else {
-            (game.monster_document(&actor.class)?, "skill", None)
+            (game.monster_document_ref(&actor.class)?, "skill", None)
         };
         let records = doc.records_keyed(tag).filter(|r| {
             dd_data::combat::text(r, "id").ok() == Some(skill.id.as_str())
@@ -126,7 +126,7 @@ pub(crate) fn friendly_targets(state:&BattleState,game:&GameData,actor:&Actor,sk
     let controlled_hero = state.input_context.steam_boss_rules && actor.hero.is_some();
     if actor.key.side!=Side::Monsters || !skill.target.friendly || skill.target.multi && !live || skill.target.random
         || skill.tactical.requires_burning || !controlled_hero && !skill.tactical.mode_effects.is_empty()
-        || !live && (game.monster_document(&actor.class)?.records_keyed("mode").next().is_some()
+        || !live && (game.monster_document_ref(&actor.class)?.records_keyed("mode").next().is_some()
         || state.properties.value(&actor.document,&format!("{}/current_mode_id",actor.actor_path))?!=&Value::Uint32(0)) {
         return Err("无法预测: friendly Monster target mode/burn/multi qualification".into());
     }
@@ -154,7 +154,7 @@ pub(crate) fn friendly_targets(state:&BattleState,game:&GameData,actor:&Actor,sk
             }
             continue;
         }
-        let doc=game.monster_document(&target.class)?;
+        let doc=game.monster_document_ref(&target.class)?;
         let modifiers=doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if modifiers.len()>1 || !live && modifiers.is_empty() {
             return Err("无法预测: friendly Monster class qualification absent/ambiguous".into());

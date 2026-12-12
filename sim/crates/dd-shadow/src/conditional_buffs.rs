@@ -45,15 +45,7 @@ pub(crate) fn consume_on_rule(
         Ok(row.at("rule")?.value()? == &Value::Uint32(rule)
             && consumes_on_activation(game, buff_name(row)?))
     };
-    let path = format!("{}/buff_group", actor.actor_path);
-    let group;
-    let rows = match state.properties.object_block(&actor.document, &path) {
-        Some(rows) => rows.as_ref(),
-        None => {
-            group = state.properties.subtree(&actor.document, &path)?;
-            group.children()?
-        }
-    };
+    let rows = state.properties.buff_rows(actor)?;
     let live = state.live_runtime_buffs.get(&actor.key).into_iter().flatten();
     for row in rows.iter().chain(live) {
         if matches(row)? {
@@ -112,31 +104,14 @@ fn stealth_from_rows(rows: &[Node]) -> Result<bool, String> {
 }
 
 pub(crate) fn stealthed(state: &BattleState, actor: &Actor) -> Result<bool, String> {
-    let path = format!("{}/buff_group", actor.actor_path);
-    if let Some(rows) = state.properties.object_block(&actor.document, &path) {
-        return stealth_from_rows(rows.as_ref());
-    }
-    stealth_from_rows(
-        state
-            .properties
-            .subtree(&actor.document, &path)?
-            .children()?,
-    )
+    stealth_from_rows(state.properties.buff_rows(actor)?)
 }
 
 pub(crate) fn prior_stealth(state: &BattleState, actor: &Actor) -> Result<Option<bool>, String> {
     if state.steam_qualification.is_none() {
         return Ok(None);
     }
-    let path = format!("{}/buff_group", actor.actor_path);
-    let group;
-    let rows = match state.properties.object_block(&actor.document, &path) {
-        Some(rows) => rows.as_ref(),
-        None => {
-            group = state.properties.subtree(&actor.document, &path)?;
-            group.children()?
-        }
-    };
+    let rows = state.properties.buff_rows(actor)?;
     for row in rows {
         if stealth_gated(row)? {
             return stealth_from_rows(rows).map(Some);
@@ -184,15 +159,7 @@ pub(crate) fn refresh(
     if state.steam_qualification.is_none() {
         return Ok(());
     }
-    let path = format!("{}/buff_group", actor.actor_path);
-    let group;
-    let rows = match state.properties.object_block(&actor.document, &path) {
-        Some(rows) => rows.as_ref(),
-        None => {
-            group = state.properties.subtree(&actor.document, &path)?;
-            group.children()?
-        }
-    };
+    let rows = state.properties.buff_rows(actor)?;
     let mut clear = BTreeSet::new();
     let mut dependent = false;
     for row in rows {

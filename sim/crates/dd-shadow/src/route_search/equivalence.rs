@@ -128,6 +128,10 @@ pub(super) fn merge(routes: Vec<Route>) -> Vec<Route> {
             route.legs.len() == prior.legs.len()
                 && route.summary == prior.summary
                 && route.played_anchor == prior.played_anchor
+                // Different expiry baselines can prune different continuations
+                // even when every combat value and RNG stream is identical.
+                && route.setup_trial == prior.setup_trial
+                && route.loot_choice == prior.loot_choice
                 && route.tail == prior.tail
                 && route.skipped_finish == prior.skipped_finish
                 && route.has_pass() == prior.has_pass()

@@ -108,7 +108,73 @@ fn float(n: f32) -> Value {
         value: f64::from(n),
     }
 }
+// All fields of an unattached row are a pure function of these inputs. The
+// caller writes GUID and duration through Node's copy-on-write interface.
+// Bound both the number of cached rows and retained mod-provided strings.
+struct StatTemplate {
+    numbers: (u32, u32, i32, u32, u32),
+    sub: String,
+    ruletext: String,
+    row: Node,
+}
+
+thread_local! {
+    static STAT_TEMPLATES: std::cell::RefCell<Vec<StatTemplate>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn stat_buff_node(
+    stat: u32,
+    sub: &str,
+    amount: f32,
+    duration: i32,
+    source: u32,
+    rule: u32,
+    ruletext: &str,
+) -> Node {
+    let numbers = (stat, amount.to_bits(), duration, source, rule);
+    if let Some(row) = STAT_TEMPLATES.with_borrow(|cache| {
+        cache.iter().rev().find(|e| {
+            e.numbers == numbers && e.sub == sub && e.ruletext == ruletext
+        }).map(|e| e.row.clone())
+    }) {
+        return row;
+    }
+    let row = build_stat_buff(stat, sub, amount, duration, source, rule, ruletext);
+    if sub.len() <= 128 && ruletext.len() <= 128 {
+        STAT_TEMPLATES.with_borrow_mut(|cache| {
+            if cache.len() == 32 {
+                cache.remove(0);
+            }
+            cache.push(StatTemplate {
+                numbers, sub: sub.into(), ruletext: ruletext.into(), row: row.clone(),
+            });
+        });
+    }
+    row
+}
+
+#[test]
+fn stat_template_keys_keep_float_bits_and_detach_writes() {
+    let make = || stat_buff_node(2, "speed", -0.0, 3, 4, 5, "text");
+    let original = make();
+    let mut fork = make();
+    assert!(original.shares_storage(&fork));
+    fork.name = "12".into();
+    fork.at_mut("duration").unwrap().set(Value::Int32(1)).unwrap();
+    assert_eq!(make().name, "unattached");
+    assert_eq!(make().field("duration"), Some(&Value::Int32(3)));
+    for row in [
+        stat_buff_node(2, "speed", 0.0, 3, 4, 5, "text"),
+        stat_buff_node(2, "other", -0.0, 3, 4, 5, "text"),
+        stat_buff_node(2, "speed", -0.0, 3, 4, 5, ""),
+        stat_buff_node(2, "speed", -0.0, 3, 4, 6, "text"),
+        stat_buff_node(2, "speed", -0.0, 3, 6, 5, "text"),
+    ] {
+        assert!(!original.same_values(&row));
+    }
+}
+
+fn build_stat_buff(
     stat: u32,
     sub: &str,
     amount: f32,
@@ -316,7 +382,12 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
 fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
     // Original66c00 registers these ten fields;4aac30 iterates that order,
     // inserting add before multiply for each one, skipping zero amounts.
-    const STATS: [&str; 10] = [
+    macro_rules! stat_fields {
+        ($($id:literal),+ $(,)?) => {
+            [$(($id, concat!($id, "_add"), concat!($id, "_multiply"))),+]
+        };
+    }
+    const STATS: [(&str, &str, &str); 10] = stat_fields![
         "damage_low",
         "damage_high",
         "defense_rating",
@@ -356,7 +427,7 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
             if !allowed.contains(&p.name.as_str())
                 && !STATS
                     .iter()
-                    .any(|s| p.name == format!("{s}_add") || p.name == format!("{s}_multiply"))
+                    .any(|&(_, add, multiply)| p.name == add || p.name == multiply)
             {
                 return Err(format!(
                     "无法预测: instant effect {} .{} not implemented",
@@ -404,13 +475,12 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
         } else {
             (0, "")
         };
-        for stat in STATS {
-            for (suffix, kind) in [("add", 2), ("multiply", 3)] {
-                let name = format!("{stat}_{suffix}");
-                if r.param(&name).is_none() {
+        for (stat, add, multiply) in STATS {
+            for (name, kind) in [(add, 2), (multiply, 3)] {
+                if r.param(name).is_none() {
                     continue;
                 }
-                let amount = number(r, &name)?;
+                let amount = number(r, name)?;
                 if amount != 0.0 {
                     out.push(stat_buff_node(
                         kind, stat, amount, n as i32, 2, rule, ruletext,

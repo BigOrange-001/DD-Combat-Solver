@@ -73,7 +73,7 @@ fn set_stress(state: &mut BattleState, hero: &Actor, value: f32) -> Result<(), S
 
 fn expire_virtue(state: &mut BattleState, hero: &Actor) -> Result<(), String> {
     let history = state.input_context.trait_history.as_mut()
-        .and_then(|state| state.heroes.iter_mut().find(|entry| entry.actor == hero.key))
+        .and_then(|state| state.heroes_mut().iter_mut().find(|entry| entry.actor == hero.key))
         .ok_or("无法预测: expiring virtue lacks history")?;
     history.permanent_virtue_buffs.clear();
     clear_pending(state, hero.key);
@@ -799,7 +799,7 @@ fn finish_one(
             .trait_history
             .as_mut()
             .unwrap()
-            .heroes
+            .heroes_mut()
             .iter_mut()
             .find(|h| h.actor == hero.key)
             .unwrap();
@@ -894,7 +894,7 @@ fn finish_one(
         .trait_history
         .as_mut()
         .unwrap()
-        .heroes
+        .heroes_mut()
         .iter_mut()
         .find(|h| h.actor == hero.key)
         .unwrap();

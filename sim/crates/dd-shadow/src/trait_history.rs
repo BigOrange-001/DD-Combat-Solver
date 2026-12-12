@@ -42,7 +42,41 @@ pub struct State {
     pub origin_prepared_utc: String,
     pub completed_decisions: usize,
     pub unobserved_count_upper_bound: u32,
-    pub heroes: Vec<HeroHistory>,
+    // The decision counter changes every turn. Only a trait transition or
+    // rekey needs a private copy of the per-Hero maps and permanent Buffs.
+    pub heroes: std::sync::Arc<[HeroHistory]>,
+}
+impl State {
+    pub(crate) fn heroes_mut(&mut self) -> &mut [HeroHistory] {
+        std::sync::Arc::make_mut(&mut self.heroes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_a_virtue_does_not_change_sibling_branches() {
+        let original = State {
+            process_birth: 1, root: 2,
+            origin_input_sha256: String::new(), origin_prepared_utc: String::new(),
+            completed_decisions: 0, unobserved_count_upper_bound: 0,
+            heroes: vec![HeroHistory {
+                actor: ActorKey { side: Side::Heroes, guid: 3 },
+                afflictions: BTreeMap::new(), virtues: BTreeMap::new(),
+                permanent_virtue_buffs: vec![],
+            }].into(),
+        };
+        let mut child = original.clone();
+        child.completed_decisions += 1;
+        assert!(std::sync::Arc::ptr_eq(&original.heroes, &child.heroes));
+        child.heroes_mut()[0].virtues.insert("stalwart".into(), 1);
+        assert!(original.heroes[0].virtues.is_empty());
+        let json = serde_json::to_value(&child).unwrap();
+        assert_eq!(json["heroes"][0]["virtues"]["stalwart"], 1);
+        assert_eq!(serde_json::from_value::<State>(json).unwrap(), child);
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -12,7 +12,7 @@ long-combat-benchmark = []
 [dependencies]
 dd-data = { path = "../dd-data" }
 dd-rng-exact = { path = "../dd-rng-exact" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 rayon = "1.11"

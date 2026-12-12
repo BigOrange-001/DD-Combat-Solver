@@ -562,7 +562,7 @@ fn count_gate(state: &BattleState, game: &GameData, d: &Desire, performing: u32)
                 monster_size += actor.formation_mask.count_ones();
                 continue;
             }
-            let doc = game.monster_document(&actor.class)?;
+            let doc = game.monster_document_ref(&actor.class)?;
             let rows = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
             if rows.len() > 1 || rows.is_empty() && !state.input_context.boss_rules() {
                 return Err("无法预测: Monster brain size qualification absent/ambiguous".into());
@@ -741,7 +741,7 @@ fn ally_gate(state: &BattleState, game: &GameData, performer: &Actor, d: &Desire
         if needs_count {
             // e02844 gates both count and size with Class+fb2. The count
             // itself increments once; it is not formation-mask popcount.
-            let doc=game.monster_document(&other.class)?;
+            let doc=game.monster_document_ref(&other.class)?;
             let rows=doc.records_keyed("battle_modifier").collect::<Vec<_>>();
             if rows.len()!=1{return Err("无法预测: Monster ally count qualification absent/ambiguous".into())}
             let enabled=match rows[0].param("does_count_as_monster_size_for_monster_brain") {

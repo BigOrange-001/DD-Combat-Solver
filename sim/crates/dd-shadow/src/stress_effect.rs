@@ -459,7 +459,7 @@ mod steam_threshold_tests {
             set(&mut state, &hero, "m_Stress", float(195.0));
             if !virtue.is_empty() {
                 let history = state.input_context.trait_history.as_mut().unwrap()
-                    .heroes.iter_mut().find(|entry| entry.actor == hero.key).unwrap();
+                    .heroes_mut().iter_mut().find(|entry| entry.actor == hero.key).unwrap();
                 history.permanent_virtue_buffs.clear();
             }
             let applied = match super::apply(&mut state, &capture.game, &skill, &pending, &monster, &hero) {

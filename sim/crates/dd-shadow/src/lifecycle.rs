@@ -413,7 +413,7 @@ pub(crate) fn killing_blow_against(
         // class before the ordinary killing-blow relief gate.
         return Ok(());
     }
-    let doc = game.monster_document(&victim.class)?;
+    let doc = game.monster_document_ref(&victim.class)?;
     let modifiers = doc.records_keyed("battle_modifier").collect::<Vec<_>>();
     if modifiers.len() > 1 {
         return Err("无法预测: ambiguous Monster battle modifiers".into());
@@ -844,7 +844,7 @@ fn clear_after_damage_with_credit_policy(
         }
         if !actor.is_corpse() {
             let released = state.input_context.boss_rules() && crate::captor011::release_on_death(state, game, actor)?;
-            let doc = game.monster_document(&actor.class)?;
+            let doc = game.monster_document_ref(&actor.class)?;
             // No inference from Blueprint.corpse=None: unknown death_class
             // types can produce that same legacy value.
             if [
@@ -1023,7 +1023,7 @@ fn clear_after_damage_with_credit_policy(
                 {
                     return Err(format!("无法预测: corpse transformation with existing DOT/mode ({})", actor.class));
                 }
-                let corpse_doc = game.monster_document(class)?;
+                let corpse_doc = game.monster_document_ref(class)?;
                 let stat = corpse_doc
                     .records_keyed("stats")
                     .next()

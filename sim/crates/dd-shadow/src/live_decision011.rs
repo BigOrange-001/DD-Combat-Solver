@@ -564,13 +564,7 @@ pub(crate) fn take_control(
         Value::Words(guids.clone()),
     )?;
     let party = Arc::make_mut(&mut state.party);
-    party.heroes = guids.clone();
-    party
-        .fields
-        .known
-        .get_mut("/base_root/party/heroes")
-        .ok_or("live Party list absent")?
-        .value = Value::Words(guids);
+    party.set_heroes(guids, "live Party list absent")?;
     for slot in &mut state.queue {
         if slot.actor == Some(target) {
             slot.actor = Some(ActorKey {
@@ -678,7 +672,7 @@ fn rekey_hero_state(state: &mut BattleState, from: ActorKey, to: ActorKey) {
         ctx.horror_stress_sources.insert((to, key.1), source);
     }
     if let Some(history) = &mut ctx.trait_history
-        && let Some(hero) = history.heroes.iter_mut().find(|hero| hero.actor == from)
+        && let Some(hero) = history.heroes_mut().iter_mut().find(|hero| hero.actor == from)
     {
         hero.actor = to;
     }

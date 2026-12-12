@@ -3,12 +3,29 @@ use crate::{battle_state::{Actor,ActorKey,BattleState,Side},effects::{Applied,Pe
 use crate::combat_stats::Resolver;
 use dd_data::combat::{GameData,Skill};
 
-fn uint(state:&BattleState,actor:&Actor,path:&str)->Result<u32,String>{
-    match state.properties.value(&actor.document,path)?{Value::Uint32(n)=>Ok(*n),_=>Err("无法预测: guard field type".into())}
+use crate::memory_state::Node;
+
+fn buffs<'a>(state: &'a BattleState, actor: &Actor) -> Result<&'a [Node], String> {
+    state.properties.buff_rows(actor)
+}
+
+fn field(state: &BattleState, actor: &Actor, row: &Node, name: &str) -> Result<u32, String> {
+    let value = match row.field(name) {
+        Some(value) => value,
+        None => {
+            // Keep the full native path in diagnostics for malformed rows.
+            let path = format!("{}/buff_group/{}/{name}", actor.actor_path, row.name);
+            state.properties.value(&actor.document, &path)?
+        }
+    };
+    match value {
+        Value::Uint32(n) => Ok(*n),
+        _ => Err("无法预测: guard field type".into()),
+    }
 }
 pub(crate) fn is_guarded(state:&BattleState,actor:&Actor)->Result<bool,String>{
-    for id in state.properties.children(&actor.document,&format!("{}/buff_group",actor.actor_path))?{
-        if uint(state,actor,&format!("{}/buff_group/{id}/stat_type",actor.actor_path))?==27{return Ok(true)}
+    for row in buffs(state, actor)? {
+        if field(state, actor, row, "stat_type")? == 27 { return Ok(true); }
     }Ok(false)
 }
 pub(crate) fn has_guards(state:&BattleState)->Result<bool,String>{
@@ -19,9 +36,8 @@ pub(crate) fn require_existing(state:&BattleState)->Result<(),String>{
         if !is_guarded(state,actor)?{continue}
         if actor.key.side==Side::Monsters{crate::monster_life::guard_is_dead(state,actor)?;}
         require_plain_guard_stats(state,actor)?;
-        for id in state.properties.children(&actor.document,&format!("{}/buff_group",actor.actor_path))?{
-            let path=format!("{}/buff_group/{id}",actor.actor_path);
-            if uint(state,actor,&format!("{path}/stat_type"))?==27 && uint(state,actor,&format!("{path}/source"))?!=13 {
+        for row in buffs(state, actor)? {
+            if field(state, actor, row, "stat_type")? == 27 && field(state, actor, row, "source")? != 13 {
                 return Err("无法预测: existing guard outside ordinary source13".into())
             }
         }
@@ -39,8 +55,8 @@ pub(crate) fn attack_targets(
     let caster=state.actors.iter().find(|a|a.key==performer).ok_or("guard caster absent")?;
     let steam = state.steam_qualification.is_some();
     if !steam {
-        for id in state.properties.children(&caster.document,&format!("{}/buff_group",caster.actor_path))? {
-            if uint(state,caster,&format!("{}/buff_group/{id}/stat_type",caster.actor_path))?==87 {
+        for row in buffs(state, caster)? {
+            if field(state, caster, row, "stat_type")? == 87 {
                 return Err("无法预测: conditional DoesIgnoreGuard stat87 not aligned".into());
             }
         }
@@ -52,10 +68,9 @@ pub(crate) fn attack_targets(
             continue;
         }
         let mut providers=vec![];
-        for id in state.properties.children(&target.document,&format!("{}/buff_group",target.actor_path))?{
-            let path=format!("{}/buff_group/{id}",target.actor_path);
-            if uint(state,target,&format!("{path}/stat_type"))?!=27{continue}
-            let guid=uint(state,target,&format!("{path}/guarded_guid"))?;
+        for row in buffs(state, target)? {
+            if field(state, target, row, "stat_type")? != 27 { continue; }
+            let guid = field(state, target, row, "guarded_guid")?;
             let Some(provider)=state.actors.iter().find(|a|a.key.side==key.side&&a.key.guid==guid) else {continue};
             let dead=if provider.hero.is_some(){crate::lifecycle::hero_is_dead(state,provider)?}
                 else{crate::monster_life::guard_is_dead(state,provider)?};
@@ -105,12 +120,10 @@ pub(crate) fn install_mode_guards(
     }
     let source = state.actors.iter().find(|actor| actor.key == provider)
         .ok_or("mode guard provider absent")?;
-    let group = format!("{}/buff_group", source.actor_path);
     let mut reverse_guards = Vec::new();
-    for id in state.properties.children(&source.document, &group)? {
-        let path = format!("{group}/{id}");
-        if uint(state, source, &format!("{path}/stat_type"))? == 27 {
-            reverse_guards.push(uint(state, source, &format!("{path}/guarded_guid"))?);
+    for row in buffs(state, source)? {
+        if field(state, source, row, "stat_type")? == 27 {
+            reverse_guards.push(field(state, source, row, "guarded_guid")?);
         }
     }
     let protected = state.actors.iter().filter(|actor| {
@@ -129,9 +142,9 @@ pub(crate) fn install_mode_guards(
 }
 pub(crate) fn is_guarding(state:&BattleState,key:ActorKey)->Result<bool,String>{
     for actor in state.actors.iter().filter(|a|a.key.side==key.side&&a.key!=key){
-        for id in state.properties.children(&actor.document,&format!("{}/buff_group",actor.actor_path))?{
-            let path=format!("{}/buff_group/{id}",actor.actor_path);
-            if uint(state,actor,&format!("{path}/stat_type"))?==27&&uint(state,actor,&format!("{path}/guarded_guid"))?==key.guid{return Ok(true)}
+        for row in buffs(state, actor)? {
+            if field(state, actor, row, "stat_type")? == 27
+                && field(state, actor, row, "guarded_guid")? == key.guid { return Ok(true); }
         }
     }Ok(false)
 }
@@ -139,8 +152,8 @@ fn require_plain_guard_stats(state:&BattleState,actor:&Actor)->Result<(),String>
     if steam_guard_rules(state) {
         return Ok(());
     }
-    for id in state.properties.children(&actor.document,&format!("{}/buff_group",actor.actor_path))?{
-        let stat=uint(state,actor,&format!("{}/buff_group/{id}/stat_type",actor.actor_path))?;
+    for row in buffs(state, actor)? {
+        let stat = field(state, actor, row, "stat_type")?;
         if matches!(stat, 44 | 78 | 79) {
             return Err("无法预测: blocked/modified guard eligibility or duration not aligned".into());
         }
@@ -215,7 +228,7 @@ pub(crate) fn targets(state:&BattleState,game:&GameData,actor:&Actor,skill:&Skil
             continue;
         }
         if state.hp(target.key)?<=0.0{continue}
-        let doc=game.monster_document(&target.class)?;
+        let doc=game.monster_document_ref(&target.class)?;
         let records=doc.records_keyed("battle_modifier").collect::<Vec<_>>();
         if records.len()!=1{return Err("无法预测: Monster guard target flags absent/ambiguous".into())}
         if records[0].param("is_valid_friendly_target").is_some(){

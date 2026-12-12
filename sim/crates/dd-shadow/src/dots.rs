@@ -409,7 +409,7 @@ fn hp_ticks(
 }
 fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
     if actor.hero.is_none() && actor.key.side == Side::Monsters {
-        let raw = game.monster_document(&actor.class)?;
+        let raw = game.monster_document_ref(&actor.class)?;
         if ["shared_health", "shape_shifter", "controller", "companion", "captor_empty", "captor_full", "hp_reaction"]
             .iter().any(|name| raw.records_keyed(name).next().is_some()
                 && !(state.input_context.steam_boss_rules && match *name {
@@ -670,7 +670,7 @@ fn monster_death_wildfire(
     // this death spread, irrespective of the victim's current class.
     let replacement = match damage {
         4 | 5 | 7 | 13 | 14 | 16 | 17 | 18 => {
-            game.monster_document(&actor.class)?.records_keyed("death_class").next().is_some()
+            game.monster_document_ref(&actor.class)?.records_keyed("death_class").next().is_some()
                 && crate::monster_life::valid(state, game, actor)?
         },
         _ => return Ok(None),

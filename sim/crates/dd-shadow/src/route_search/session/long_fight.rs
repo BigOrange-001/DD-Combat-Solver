@@ -230,10 +230,10 @@ pub(super) fn completion_frontier(
         4 * (4 * primary_hp(r, targets) + i64::from(r.summary.enemy_hp))
             + i64::from(r.summary.battle_loss())
     });
+    discard_after(&mut other, width - kept.len());
     kept.extend(
         other
             .into_iter()
-            .take(width - kept.len())
             .map(|(_, score, mut route)| {
                 if score > best_score {
                     route.protect_setup(Some(primary_hp(&route, targets)));
@@ -314,7 +314,9 @@ pub(super) fn first_win_frontier(routes: Vec<Route>, targets: &[ActorKey], width
         selected.extend(remaining.into_iter().take(width - selected.len()));
     }
     let mut routes: Vec<_> = routes.into_iter().map(Some).collect();
-    selected.into_iter().map(|i| routes[i].take().unwrap()).collect()
+    let kept = selected.into_iter().map(|i| routes[i].take().unwrap()).collect();
+    discard_after(&mut routes, 0);
+    kept
 }
 
 #[cfg(test)]

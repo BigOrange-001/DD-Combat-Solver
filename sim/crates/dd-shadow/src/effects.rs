@@ -570,7 +570,7 @@ fn actor(state: &BattleState, key: ActorKey) -> Result<Actor, String> {
         .iter()
         .find(|a| a.key == key)
         .cloned()
-        .ok_or("无法预测: queued effect actor absent".into())
+        .ok_or_else(|| "无法预测: queued effect actor absent".into())
 }
 ///4aae10's independent trait gate, shared by direct/cached/instant effects.
 /// The effect's result roll is separate from this provided-generator draw.
@@ -802,7 +802,7 @@ pub(crate) fn target_eligible(
                 crate::monster_life::valid(state,game,target)?
             }else if target.key.side==Side::Monsters
                 && crate::monster_life::ordinary_corpse_raid(state)?
-                && game.monster_document(&target.class)?.records_keyed("death_class").any(|record|dd_data::combat::text(record,"type").is_ok_and(|kind|kind=="corpse"))
+                && game.monster_document_ref(&target.class)?.records_keyed("death_class").any(|record|dd_data::combat::text(record,"type").is_ok_and(|kind|kind=="corpse"))
                 && crate::victory::all_enemies_dead(state)? {
                 // Linux Monster::GetIsDeathClassValid always returns false
                 // without another living enemy in an ordinary non-wave raid,
@@ -1216,7 +1216,7 @@ fn apply_recipient(
                 return Ok(applied);
             }
             Err(reason) if unmodeled_operation(&reason) => {
-                state.input_context.prediction_assumptions.insert(format!(
+                state.input_context.note_assumption(format!(
                     "{} / {} 暂按无额外作用推演（{}）", skill.id, p.name,
                     reason.trim_start_matches("无法预测: ")));
                 return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
