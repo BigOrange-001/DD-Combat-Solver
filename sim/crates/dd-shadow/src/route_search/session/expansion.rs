@@ -971,10 +971,17 @@ impl Search<'_> {
                 width = NonZeroU8::new(width.get() - 1).unwrap();
             }
             let can_widen = width > measured_width && !self.timed_out();
+            let lost_hero = win.summary.dead() > root.summary.dead();
             *incumbent = Some((win, found_at, if can_widen { width.get() } else { 0 }));
             if !can_widen {
                 phases[0].widening_memory_limited = width == measured_width && width < requested;
-                return Ok(phases);
+                // A first-win scout stops as soon as it sees a victory, even
+                // one with deaths. Keep that fallback, but if memory alone
+                // prevents widening, run the normal survivor search at the
+                // measured width under the same deadline and memory checks.
+                if farm || !lost_hero || !phases[0].widening_memory_limited {
+                    return Ok(phases);
+                }
             }
         }
         if self.timed_out() { return Ok(phases); }
