@@ -753,6 +753,7 @@ pub(crate) mod tests {
         mini.put("effects/x.effects.darkest", "same");
         mini.put(&format!("{p}/effects/x.effects.darkest"), "same");
         mini.put("scripts/raid_settings.json", "invalid-json-base");
+        mini.put("scripts/noncombat.json", "invalid-json");
         mini.put(
             &format!("{p}/scripts/raid_settings.json"),
             "invalid-json-dlc",
@@ -768,8 +769,11 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("conflict")
         );
+        // Farmstead combat reads raid_settings. Its conflicting sources are
+        // a collision, whereas unrelated scripts stay outside read scope.
+        assert!(o.read("scripts/raid_settings.json").unwrap_err().contains("conflict"));
         assert!(
-            o.read("scripts/raid_settings.json")
+            o.read("scripts/noncombat.json")
                 .unwrap_err()
                 .contains("outside combat")
         );

@@ -305,9 +305,19 @@ mod ranks_tests {
         dormant["id"] = "plowhorse_A".into();
         dormant["skill_selection_desires"] = serde_json::json!([{"type":"specific_skill", "data":{"base_chance":0,"combat_skill_id":"stumble"}}]);
         let mut dormant: crate::mechanics::Brain = serde_json::from_value(dormant).unwrap();
-        assert!(dormant.validate(&["kick".into()]).is_err());
+        // A specific skill with no base or per-round weight can never be
+        // selected. An absent skill with a positive future weight is invalid.
+        assert!(dormant.validate(&["kick".into()]).is_ok());
         assert!(dormant.validate_candidates(&["kick".into()], true).is_ok());
         dormant.skill_selection_desires[0].data.combat_skill_id = "unknown_zero_weight".into();
+        assert!(dormant.validate_candidates(&["kick".into()], true).is_ok());
+        dormant.skill_selection_desires[0].data.predicates
+            .insert("per_round_chance".into(), serde_json::json!(1));
+        assert!(dormant.validate(&["kick".into()]).is_err());
+        assert!(dormant.validate_candidates(&["kick".into()], true).is_err());
+        dormant.skill_selection_desires[0].data.predicates.remove("per_round_chance");
+        dormant.skill_selection_desires[0].data.base_chance = 1.0;
+        assert!(dormant.validate(&["kick".into()]).is_err());
         assert!(dormant.validate_candidates(&["kick".into()], true).is_err());
         let mut invalid = brain;
         invalid["ignore_desires_on_single_valid_skill"] = "false".into();
