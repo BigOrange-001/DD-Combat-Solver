@@ -19,7 +19,32 @@ try {
     $env:PYTHONPATH = $deps
     New-Item -ItemType Directory -Path $licenses -Force | Out-Null
     $base = python -B -c 'import sys; print(sys.base_prefix)'
-    Copy-Item -LiteralPath (Join-Path $base 'LICENSE.txt') -Destination (Join-Path $licenses 'Python-LICENSE.txt')
+    # Third-party installers can replace the interpreter's top-level LICENSE.txt.
+    # Only use the Windows distribution's notice for the exact runtime we ship.
+    @'
+from io import BytesIO
+from pathlib import Path
+import sys
+from urllib.request import urlopen
+from zipfile import ZipFile
+
+base = Path(sys.base_prefix)
+license_file = base / "LICENSE.txt"
+notice = license_file.read_bytes() if license_file.is_file() else b""
+marker = b"PYTHON SOFTWARE FOUNDATION LICENSE"
+if marker not in notice:
+    version = ".".join(map(str, sys.version_info[:3]))
+    dll = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
+    url = f"https://www.python.org/ftp/python/{version}/python-{version}-embed-amd64.zip"
+    with urlopen(url, timeout=60) as response, ZipFile(BytesIO(response.read())) as dist:
+        if dist.read(dll) != (base / dll).read_bytes():
+            raise SystemExit("Python distribution does not match the installed runtime.")
+        notice = dist.read("LICENSE.txt")
+if marker not in notice:
+    raise SystemExit("Missing Python Software Foundation notice.")
+(Path(sys.argv[1]) / "Python-LICENSE.txt").write_bytes(notice)
+'@ | python -B - $licenses
+    if ($LASTEXITCODE -ne 0) { throw 'Python license collection failed.' }
     Copy-Item -LiteralPath (Join-Path $deps 'pillow-12.1.1.dist-info/licenses/LICENSE') -Destination (Join-Path $licenses 'Pillow-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $deps 'websocket_client-1.9.2.dist-info/licenses/LICENSE') -Destination (Join-Path $licenses 'websocket-client-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $deps 'pyinstaller-6.22.3.dist-info/licenses/COPYING.txt') -Destination (Join-Path $licenses 'PyInstaller-COPYING.txt')
@@ -43,6 +68,19 @@ try {
     )
     python -B $guard --expected-bytes 1200000000 -- python -B -m PyInstaller @argsForPack
     if ($LASTEXITCODE -ne 0) { throw 'Launcher packaging failed.' }
+
+    # Refresh both release attachments with every successful launcher build.
+    $release = Join-Path $root 'work/release'
+    $notices = Join-Path $release 'THIRD-PARTY-LICENSES.txt'
+    $sections = @('Third-party notices for DD Combat Solver for Windows',
+                  'Source: https://github.com/pyinstaller/pyinstaller/tree/v6.22.3 (PyInstaller and its bootloader)')
+    foreach ($file in (Get-ChildItem -LiteralPath $licenses -File -Filter '*.txt' | Sort-Object Name)) {
+        $sections += "===== $($file.Name) =====`r`n`r`n" + [IO.File]::ReadAllText($file.FullName).TrimEnd()
+    }
+    [IO.File]::WriteAllText($notices, ($sections -join "`r`n`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+    Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release 'DD-Combat-Solver.exe'), $notices |
+        ForEach-Object { $_.Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($_.Path) } |
+        Set-Content -LiteralPath (Join-Path $release 'SHA256SUMS.txt') -Encoding ascii
 } finally {
     $env:PYTHONPATH = $oldPythonPath
     Pop-Location

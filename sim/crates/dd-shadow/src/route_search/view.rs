@@ -906,11 +906,21 @@ pub(super) fn display(
     let mut steps = Vec::new();
     let mut decision_steps = Vec::new();
     let mut checkpoint = execution_root;
+    // Leg counters include any already consumed prefix of a reused route.
+    let last = route.legs.last().map(|leg| leg.harm).unwrap_or_default();
+    let mut previous = (initial.dead(), last.2.saturating_sub(route.doors),
+                        last.4.saturating_sub(route.afflictions));
     for leg in route.legs.ordered() {
         let mut decision = json!({
             "round": leg.round, "cursor": leg.cursor, "actor_guid": leg.actor.guid,
             "step": steps.len(),
         });
+        let mut risks = Vec::new();
+        if leg.harm.0 > previous.0 { risks.push("death"); }
+        if leg.harm.2 > previous.1 { risks.push("door"); }
+        if leg.harm.4 > previous.2 { risks.push("affliction"); }
+        if !risks.is_empty() { decision["risks"] = json!(risks); }
+        previous = (leg.harm.0, leg.harm.2, leg.harm.4);
         if let Some(current) = checkpoint.take() {
             let after = leg.playback().checkpoint();
             decision["checkpoint"] = json!(current.playback);

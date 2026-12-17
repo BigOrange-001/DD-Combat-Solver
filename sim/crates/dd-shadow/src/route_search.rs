@@ -38,6 +38,8 @@ pub struct Settings {
     pub reverse_targets: Option<BTreeSet<String>>,
     pub loot_preview: bool,
     pub prefer_blood: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loot_budget: Option<LootBudget>,
     // Old worker requests and replay settings may still contain this field.
     #[serde(rename = "courtyard_loot_tail", skip_serializing, deserialize_with = "ignore_legacy_loot_setting")]
     _legacy_loot_setting: (),
@@ -56,6 +58,33 @@ pub struct Settings {
     pub supply_policy: BTreeMap<String, SupplyPolicy>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub heirloom_priority: BTreeSet<Heirloom>,
+}
+
+/// Maximum extra cost relative to the lowest-loss safe finish, in whole units.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LootBudget {
+    hp: u16,
+    stress: u16,
+    rounds: u16,
+}
+
+impl LootBudget {
+    fn allows(self, hp_lost: i32, stress_added: i32, rounds_added: u32) -> bool {
+        hp_lost <= i32::from(self.hp) * 10
+            && stress_added <= i32::from(self.stress) * 10
+            && rounds_added <= u32::from(self.rounds)
+    }
+}
+
+#[test]
+fn loot_budget_uses_independent_limits_and_tenths() {
+    let b = LootBudget { hp: 3, stress: 4, rounds: 2 };
+    assert!(b.allows(30, 40, 2));
+    assert!(!b.allows(31, -50, 0));
+    assert!(!b.allows(-80, 41, 0));
+    assert!(!b.allows(0, 0, 3));
+    assert!(serde_json::from_str::<Settings>("{}").unwrap().loot_budget.is_none());
 }
 
 fn ignore_legacy_loot_setting<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
@@ -141,6 +170,7 @@ impl Default for Settings {
         Self {
             loot_preview: false,
             prefer_blood: false,
+            loot_budget: None,
             _legacy_loot_setting: (),
             farm_segmented_search: true,
             avoid_stall_reinforcements: false,

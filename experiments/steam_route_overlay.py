@@ -43,7 +43,7 @@ DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DD Combat Solve
 WORK = DATA_ROOT / "work/task012"
 TMP = DATA_ROOT / "work/tmp"
 BINARIES = ROOT / "work/task012" if BUNDLED else WORK
-SETTINGS = WORK / "steam-route-settings.json"
+SETTINGS = WORK / "steam-route-settings-v2.json"
 WEBVIEW_DATA = WORK / "steam-webview"
 OVERLAY = BINARIES / "steam-overlay/DDRouteOverlay.exe"
 LOCAL_WORKER = BINARIES / "steam-overlay/steam-route-worker.exe"
@@ -361,8 +361,8 @@ def run_worker(worker, scratch, sample, memory, sequence, profile, settings, pre
     if verify_only:
         request["verify_only"] = True
         request["playback_interval"] = playback_interval
-        if playback_route_rank is not None:
-            request["playback_route_rank"] = playback_route_rank
+    if playback_route_rank is not None:
+        request["playback_route_rank"] = playback_route_rank
     started = time.monotonic()
     try:
         worker.stdin.write(json.dumps(request) + "\n")
@@ -491,6 +491,23 @@ def start_worker(game_root, scratch):
     return worker
 
 
+def final_cost(route):
+    # Compare absolute end states, not remaining damage across two different turns.
+    if route.get("coverage") != "complete" or not route.get("party_end"):
+        return None
+    party = route["party_end"]
+    return (sum(h.get("alive") is False for h in party),
+            round(sum(h["stress"] - h["hp"] for h in party), 1))
+
+
+def mark_replan(plan, reference):
+    if reference is not None:
+        for route in plan.get("routes", ()):
+            cost = final_cost(route)
+            if cost is not None and cost > reference:
+                route["worse"] = True
+
+
 def publish_search_wait(server, visible=None, *, live_turn=None, stopped=False):
     """End the progress display while retaining a route for the same decision."""
     if visible is not None:
@@ -538,6 +555,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                     )
             pending = None
             pending_best_plan = None
+            last_cost = search_reference = frozen_rank = None
             requested = None
             requested_sample = None
             completed = None
@@ -579,8 +597,24 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                     while not pending_loot.empty():
                         loot_progress = pending_loot.get_nowait()
                 command = server.take_control() if server is not None else None
-                if command and command[0] == "start":
-                    start_request = command[1], command[2], battle_root
+                if command and command[0] in ("freeze", "adopt"):
+                    kind, expected, route, _, _ = command
+                    if (visible and visible.get("battle") == expected and preview_turn is None
+                            and any(row is route for row in visible["routes"])
+                            and (pending is None or visible is pending_best_plan)):
+                        if pending is not None:
+                            cancel.touch(exist_ok=True)
+                            completed = requested
+                        halted = None
+                        visible = dict(visible, routes=[route], solve=dict(visible["solve"], shown=1),
+                                       frozen=kind == "freeze", adopted=kind == "adopt")
+                        last_cost = final_cost(route)
+                        pending_best_plan = visible
+                        server.publish(visible["status"], data=visible)
+                    else:
+                        server.set_auto(False, "局面已变化，请重新选择路线。")
+                elif command and command[0] == "start":
+                    start_request = command[1], command[2], battle_root, command[3], command[4]
                     server.set_auto(True, "正在确认所选路线…")
                 elif command:
                     if start_request is not None:
@@ -631,6 +665,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         if phase and playback is None and server is not None:
                             server.set_auto(False, None)
                         battle_root = root if phase else None
+                        last_cost = search_reference = frozen_rank = None
                         halted = None
                         if server is not None:
                             server.reset_stall_rule(battle_root is not None)
@@ -704,6 +739,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             settings = read_settings(server.settings if server else saved_settings)
                             settings.pop("combat_speed")
                             settings.pop("fast_finish")
+                            settings.pop("pause_on")
                             default_reinforcements = settings.pop("default_reinforcements")
                             stall_rule = server.stall_rule if server is not None else None
                             avoid_reinforcements = (
@@ -762,19 +798,22 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                 if not awaiting_verification and decision != candidate:
                     candidate, candidate_since = decision, observed_at
                 if start_request is not None:
-                    expected, route, requested_root = start_request
+                    expected, route, requested_root, scope, pause_on = start_request
                     try:
                         if battle_root != requested_root or preview_turn is not None:
                             raise ValueError("当前行动已更换，请重新选择路线。")
                         if decision is not None and hero_turn is not None:
                             source = expected["decision_id"]
                             if (not Playback.same_turn(hero_turn, expected) or visible is None
-                                    or visible["battle"]["decision_id"] != source):
+                                    or visible["battle"]["decision_id"] != source
+                                    or not any(row is route for row in visible["routes"])
+                                    or tuple(server.settings["pause_on"]) != pause_on):
                                 raise ValueError("当前行动已更换，请重新选择路线。")
                             playback = Playback(route, root, decision.settings["search_seconds"],
                                                 decision.settings["supply_policy"],
                                                 profile_snapshot=lambda: playback_profile(profile, profile_cache),
-                                                source_decision=source)
+                                                source_decision=source, scope=scope, pause_on=pause_on)
+                            last_cost = final_cost(route)
                             visible = dict(visible, routes=[route], solve=dict(visible["solve"], shown=1))
                             server.publish(visible["status"], data=visible)
                             halted = None
@@ -813,6 +852,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             pending_best_plan = pending_improvements.get_nowait()
                         if not pending.done():
                             visible = pending_best_plan
+                            mark_replan(visible, search_reference)
                             visible_sample = requested_sample
                             previous_published = visible["battle"]["decision_id"]
                             preview_turn = None
@@ -896,6 +936,12 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             result = {"status": "unavailable", "status_reason": pending_timeout_reason}
                         if result["status"] != "ready" and pending_best_plan is not None:
                             result = pending_best_plan
+                        if result.get("routes"):
+                            mark_replan(result, search_reference)
+                            first = result["routes"][0]
+                            if frozen_rank is not None and first.get("continued_from") == frozen_rank:
+                                result["frozen"] = True
+                            last_cost = final_cost(first)
                         if probe:
                             output(result)
                             return 0 if result["status"] == "ready" else 4
@@ -942,6 +988,10 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         requested_sample = sample
                         requested_playback = playback
                         requested_position = playback_position
+                        if not verify_only:
+                            search_reference = last_cost
+                            frozen_rank = (visible["routes"][0]["rank"] if visible and visible.get("frozen")
+                                           and previous_published == visible["battle"]["decision_id"] else None)
                         if retry_decision != requested:
                             retry_decision = None
                         cancel.unlink(missing_ok=True)
@@ -958,8 +1008,8 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                                 previous_published, expected_checkpoints, verify_only,
                                 playback.replay_interval(hero_turn) if verify_only else None,
                                 pending_loot, improved_route,
-                                playback.rank if verify_only and previous_published == playback.source_decision
-                                else None)
+                                (playback.rank if previous_published == playback.source_decision else None)
+                                if verify_only else frozen_rank)
                         pending = executor.submit(run_worker, *args)
                         pending.add_done_callback(lambda _: wake.set())
                         pending_timeout = decision.settings["search_seconds"] + decision.settings["loot_seconds"] + 30
@@ -983,6 +1033,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                 fast_finish = playback is not None and server.settings["fast_finish"]
                 input_phase = phase in (SELECT_SKILL_PHASE, SELECT_TARGET_PHASE)
                 if playback is not None:
+                    playback.pause_on = server.settings["pause_on"]
                     try:
                         can_accelerate = (phase and root == playback.root
                                           and playback.stage != "manual_item" and not playback.manual_boss_target)
@@ -1023,7 +1074,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                         combat_speed.restore()
                         if message == "已执行路线的最后一步。" and playback.root == root:
                             finished_route = playback.route
-                        if message not in ("已执行路线的最后一步。", "已停止自动执行。", "战斗补给数量已变化，正在按当前背包重新规划。"):
+                        if not playback.planned_stop and message not in ("已执行路线的最后一步。", "已停止自动执行。", "战斗补给数量已变化，正在按当前背包重新规划。"):
                             record_route_failure(
                                 failure_log, "playback", pid=memory.pid, sequence=sequence,
                                 reason=message, route=playback.rank, step=playback.index + 1,
@@ -1053,6 +1104,9 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             except (OSError, ValueError, storage_budget.StorageLimitError) as error:
                                 print(f"无法保存自动执行对拍摘要：{error}", file=sys.stderr, flush=True)
                         hud.cancel_action()
+                        if playback.planned_stop:
+                            completed = halted = visible = preview_turn = None
+                            server.publish("computing", "核对下一行动点")
                         if rejection is not None or playback.mismatch is not None:
                             # Stop issuing commands, then search again from the observed state.
                             halted = completed = previous_published = None
