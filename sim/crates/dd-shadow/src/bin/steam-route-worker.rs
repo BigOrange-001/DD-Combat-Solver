@@ -132,7 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "reason": reason,
                 "actual": Session::playback_checkpoint(&capture),
             });
-            if decision.verify_only && !cancel.exists()
+            // Frozen manual routes also restrict continuation to the selected
+            // published line. Normal checkpoint matching still applies.
+            if !cancel.exists()
                 && let Some((source, rank)) = decision.previous_published.as_deref().zip(decision.playback_route_rank)
             {
                 routes.select_playback_route(source, rank);

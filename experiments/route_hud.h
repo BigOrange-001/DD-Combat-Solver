@@ -33,10 +33,13 @@ HDC drawable = nullptr;
 HGLRC gameContext = nullptr, hudContext = nullptr;
 GLuint texture = 0;
 float scale = 1;
+float zoom = 1, dragZoom = 1;
+POINT resizeOrigin{};
 POINT preferred{Margin, Margin}, position{Margin, Margin}, dragOffset{};
 constexpr wchar_t LayoutKey[] = L"Software\\DDCombatSolver\\SteamHUD";
 constexpr wchar_t OriginValue[] = L"ClientOrigin";
-enum class Capture { None, Page, Panel };
+constexpr wchar_t ZoomValue[] = L"PanelZoom";
+enum class Capture { None, Page, Panel, Resize };
 Capture capture = Capture::None;
 bool shown = true, toggleHeld = false, hadHover = false;
 bool reported = false;
@@ -55,6 +58,11 @@ bool Configure(const wchar_t* tag) {
             saved.x >= 0 && saved.y >= 0 && saved.x <= 32767 && saved.y <= 32767) {
             preferred = saved;
         }
+        DWORD percent = 100;
+        bytes = sizeof(percent);
+        if (RegGetValueW(HKEY_CURRENT_USER, LayoutKey, ZoomValue, RRF_RT_REG_DWORD,
+                         nullptr, &percent, &bytes) == ERROR_SUCCESS && percent >= 55 && percent <= 160)
+            zoom = static_cast<float>(percent) / 100.0f;
     } else CloseHandle(handle);
     return shared != nullptr;
 }
@@ -82,11 +90,27 @@ POINT PagePoint(POINT client) {
             static_cast<LONG>(static_cast<float>(client.y - position.y) / scale)};
 }
 
+// Only the compact and expanded pages have a grip. The mini page is at
+// most 600 CSS px (900 frame pixels). Scale the existing texture locally:
+// dragging never waits on the browser or changes hit-test coordinates.
+bool ResizeGrip(POINT point) {
+    const RECT& panel = displayed.panel;
+    return panel.right - panel.left > 900 && PtInRect(&panel, point) &&
+           point.x >= panel.right - 28 && point.y >= panel.bottom - 28;
+}
+
+void SaveZoom() {
+    const DWORD percent = static_cast<DWORD>(zoom * 100.0f + 0.5f);
+    RegSetKeyValueW(HKEY_CURRENT_USER, LayoutKey, ZoomValue, REG_DWORD,
+                    &percent, sizeof(percent));
+}
+
 void ReleasePointer(HWND hwnd, POINT point) {
     const auto previous = capture;
     capture = Capture::None;
     if (GetCapture() == hwnd) ReleaseCapture();
     if (previous == Capture::Page) Post(2, point);
+    if (previous == Capture::Resize) SaveZoom();
     if (previous == Capture::Panel) {
         RegSetKeyValueW(HKEY_CURRENT_USER, LayoutKey, OriginValue, REG_BINARY,
                        &preferred, sizeof(preferred));
@@ -100,8 +124,12 @@ LRESULT CALLBACK Input(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     }
     if (Enabled() && message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
         POINT mouse{};
-        if (capture == Capture::Panel || (capture == Capture::None && GetCursorPos(&mouse) &&
-            ScreenToClient(hwnd, &mouse) && PtInRect(&displayed.grip, PagePoint(mouse)))) {
+        const bool hover = capture == Capture::None && GetCursorPos(&mouse) && ScreenToClient(hwnd, &mouse);
+        if (capture == Capture::Resize || (hover && ResizeGrip(PagePoint(mouse)))) {
+            SetCursor(LoadCursor(nullptr, IDC_SIZENWSE));
+            return TRUE;
+        }
+        if (capture == Capture::Panel || (hover && PtInRect(&displayed.grip, PagePoint(mouse)))) {
             SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
             return TRUE;
         }
@@ -111,6 +139,18 @@ LRESULT CALLBACK Input(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         POINT mouse{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
         if (message == WM_MOUSEWHEEL) ScreenToClient(hwnd, &mouse);
         const auto pt = PagePoint(mouse);
+        if (capture == Capture::Resize) {
+            if (message == WM_MOUSEMOVE || message == WM_LBUTTONUP) {
+                const float dx = static_cast<float>(mouse.x - resizeOrigin.x);
+                const float dy = static_cast<float>(mouse.y - resizeOrigin.y);
+                const float width = static_cast<float>(displayed.panel.right);
+                const float height = static_cast<float>(displayed.panel.bottom);
+                zoom = max(0.55f, min(1.6f, dragZoom + (dx * width + dy * height) /
+                    (width * width + height * height)));
+            }
+            if (message == WM_LBUTTONUP) ReleasePointer(hwnd, pt);
+            return 0;
+        }
         if (capture == Capture::Panel) {
             if (message == WM_MOUSEMOVE || message == WM_LBUTTONUP) {
                 RECT client{};
@@ -127,7 +167,11 @@ LRESULT CALLBACK Input(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             if (inside || capture == Capture::Page || hadHover) Post(0, pt);
             hadHover = inside;
         } else if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && inside) {
-            if (PtInRect(&displayed.grip, pt)) {
+            if (ResizeGrip(pt)) {
+                capture = Capture::Resize;
+                resizeOrigin = mouse;
+                dragZoom = scale;
+            } else if (PtInRect(&displayed.grip, pt)) {
                 capture = Capture::Panel;
                 dragOffset = {mouse.x - position.x, mouse.y - position.y};
             } else {
@@ -140,6 +184,11 @@ LRESULT CALLBACK Input(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             ReleasePointer(hwnd, pt);
             return 0;
         } else if (message == WM_MOUSEWHEEL && inside) {
+            if (wParam & MK_CONTROL) {
+                zoom = max(0.55f, min(1.6f, scale + (GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 0.05f : -0.05f)));
+                SaveZoom();
+                return 0;
+            }
             Post(3, pt, -static_cast<short>(HIWORD(wParam)));
             return 0;
         }
@@ -173,8 +222,6 @@ void Draw() {
         toggleHeld = pressed;
     } else toggleHeld = false;
     if (!shown || GetTickCount() - shared->frame.tick >= 2500) return;
-    scale = min(1.0f, min(static_cast<float>(client.right - 2 * Margin) / Width,
-                         static_cast<float>(client.bottom - 2 * Margin) / Height));
     if (dc != drawable || context != gameContext) {
         if (hudContext) wglDeleteContext(hudContext);
         hudContext = wglCreateContext(dc);
@@ -188,14 +235,21 @@ void Draw() {
     if (!fresh && !Enabled()) return;
     if (!hudContext || !wglMakeCurrent(dc, hudContext)) return;
     if (fresh) {
-        if (!texture) glGenTextures(1, &texture);
+        const bool allocate = !texture;
+        if (allocate) glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, Width, Height, 0, GL_RGBA, GL_UNSIGNED_BYTE, staging);
+        if (allocate) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, Width, Height, 0, GL_RGBA, GL_UNSIGNED_BYTE, staging);
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Width, Height, GL_RGBA, GL_UNSIGNED_BYTE, staging);
+        }
         if (glGetError() == GL_NO_ERROR) displayed = frame;
     }
     if (Enabled()) {
+        scale = min(zoom, min(static_cast<float>(client.right - 2 * Margin) / Width,
+                              static_cast<float>(client.bottom - 2 * Margin) / Height));
         position = BoundOrigin(preferred, client, displayed.panel, scale);
         const auto left = static_cast<GLfloat>(position.x), top = static_cast<GLfloat>(position.y);
         const GLfloat right = left + Width * scale, bottom = top + Height * scale;

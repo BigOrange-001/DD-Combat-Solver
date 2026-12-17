@@ -17,10 +17,13 @@ ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).r
 SHARED = ROOT / "work"
 ASSETS = ROOT / "experiments/route_overlay"
 
+PAUSE_REASONS = {"death": "阵亡", "door": "进入死门", "affliction": "折磨", "worse": "重算后战损增加"}
 DEFAULTS = {"reverse_targets": None, "reverse_courtyard": False, "loot_preview": False, "prefer_blood": False, "max_routes": 3, "search_width": 1,
+            "pause_on": list(PAUSE_REASONS), "loot_budget": None,
             "search_seconds": 60, "loot_seconds": 5, "supply_policy": {}, "heirloom_priority": [], "combat_speed": None, "fast_finish": False,
             "default_reinforcements": True, "farm_segmented_search": True, "round_limit": None}
 SETTINGS_BYTES = 65536
+SEARCH_KEYS = DEFAULTS.keys() - {"pause_on", "fast_finish", "combat_speed", "default_reinforcements"}
 
 
 def read_settings(value):
@@ -29,6 +32,15 @@ def read_settings(value):
     value = dict(DEFAULTS, **value)
     # Accept profiles saved before courtyard drops joined the common search.
     value.pop("courtyard_loot_tail", None)
+    pauses = value["pause_on"]
+    if not isinstance(pauses, list) or any(type(k) is not str or k not in PAUSE_REASONS for k in pauses):
+        raise ValueError("暂停条件无效")
+    value["pause_on"] = [k for k in PAUSE_REASONS if k in pauses]
+    budget = value["loot_budget"]
+    if budget is not None and (not isinstance(budget, dict) or set(budget) != {"hp", "stress", "rounds"}
+            or any(type(n) is not int or not 0 <= n <= maximum for n, maximum in
+                   ((budget["hp"], 100), (budget["stress"], 200), (budget["rounds"], 20)))):
+        raise ValueError("战利品预算无效")
     if (type(value["loot_preview"]) is not bool
             or type(value["fast_finish"]) is not bool
             or type(value["reverse_courtyard"]) is not bool
@@ -79,7 +91,7 @@ def read_settings(value):
 
 # Panel layout survives restarts. The page origin changes each launch, so
 # browser storage cannot keep it.
-UI_DEFAULTS = {"mode": "strip", "tab": "routes", "alpha": 88, "chime": True}
+UI_DEFAULTS = {"mode": "strip", "tab": "timeline", "alpha": 88, "chime": True}
 UI_BYTES = 512
 
 
@@ -88,7 +100,7 @@ def read_ui(value):
         raise ValueError("界面状态无效")
     value = dict(UI_DEFAULTS, **value)
     if (value["mode"] not in ("mini", "strip", "full")
-            or value["tab"] not in ("routes", "timeline", "party", "supplies", "settings")
+            or value["tab"] not in ("routes", "timeline", "party", "battle", "loot", "supplies", "settings")
             or type(value["alpha"]) is not int or not 40 <= value["alpha"] <= 100
             or type(value["chime"]) is not bool):
         raise ValueError("界面状态无效")
@@ -114,6 +126,11 @@ def play_chime():
 
 def load_settings(path):
     no_redirect(path)
+    if path.name == "steam-route-settings-v2.json" and not path.exists():
+        # The previous release rejects unknown keys. Read its preferences once
+        # as defaults, but never write the new budget/pause keys to its file.
+        path = path.with_name("steam-route-settings.json")
+        no_redirect(path)
     if not path.is_file():
         return read_settings({})
     with path.open("rb") as stream:
@@ -123,9 +140,14 @@ def load_settings(path):
     return read_settings(json.loads(raw))
 
 
+def start_risks(route, pause_on):
+    first = next(iter(route.get("decision_steps", ())), {})
+    return [k for k in pause_on if k in first.get("risks", ()) or k == "worse" and route.get("worse")]
+
+
 def hud_timeline(route):
     return {"steps": route.get("steps", []),
-            "decision_steps": [{key: decision[key] for key in ("round", "cursor", "actor_guid", "step")
+            "decision_steps": [{key: decision[key] for key in ("round", "cursor", "actor_guid", "step", "risks")
                                 if key in decision} for decision in route.get("decision_steps", [])]}
 
 
@@ -134,6 +156,7 @@ def hud_routes(routes):
     result = []
     for index, route in enumerate(routes):
         row = dict(route)
+        row["first_risks"] = next(iter(route.get("decision_steps", ())), {}).get("risks", [])
         if index == 0 or not re.fullmatch(r"r[0-9]+", route.get("id", "")):
             row.update(hud_timeline(route))
         else:
@@ -193,12 +216,14 @@ class RouteServer(ThreadingHTTPServer):
                 os.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
-            changed_round_limit = self.settings["round_limit"] != value["round_limit"]
+            changed_search = any(self.settings[k] != value[k] for k in SEARCH_KEYS)
             self.settings = value
             self.plan = dict(self.plan, settings=dict(value), seq=self.plan["seq"] + 1)
-            if changed_round_limit and self.plan.get("battle"):
-                self.plan.update(status="computing", status_reason=None, routes=[], solve={},
+            if changed_search and self.plan.get("battle"):
+                self.plan.update(status="computing", status_reason=None, routes=[], solve={}, can_pin=False,
                                  route_version=self.plan["route_version"] + 1)
+                if self.auto["running"] or self.command:
+                    self.command = ("recalculate", None, None)
                 if "auto" in self.plan:
                     self.plan["auto"] = dict(self.plan["auto"], available=False)
             self.revised.notify_all()
@@ -252,19 +277,26 @@ class RouteServer(ThreadingHTTPServer):
                 value["confirm_display"] = True
             if data is not None:
                 value.update(data)
-            if value["routes"] and value.get("solve", {}).get("round_limit") != self.settings["round_limit"]:
+            # Older worker replies may arrive after the player updates a
+            # strategy. Never enable a command for those search conditions.
+            applied = value.get("settings")
+            if value["routes"] and (
+                    value.get("solve", {}).get("round_limit") != self.settings["round_limit"]
+                    or applied is not None and any(applied.get(k, DEFAULTS[k]) != self.settings[k] for k in SEARCH_KEYS)):
                 value.update(status="computing", status_reason=None, routes=[], solve={})
             if self.wake_controls:
                 value["controls"] = True
-                available = self.allow_auto and bool(
+                current = bool(
                     value.get("battle", {}).get("checkpoint") and value["routes"]
-                    and value.get("battle_progress") != "resolving" and not value.get("live_turn")
+                    and value.get("battle_progress") not in ("resolving", "checking", "planning")
+                    and not value.get("live_turn")
                     and not value.get("search_stopped"))
+                value["can_pin"] = current and not self.auto["running"]
+                available = self.allow_auto and current
                 if available and not value.get("battle_progress") and self.auto_stopped_without_routes:
                     self.auto = {"running": False, "message": None}
                     self.auto_stopped_without_routes = False
                 value["auto"] = dict(self.auto, supported=self.allow_auto, available=available)
-            # A displayed prior route can stay visible during a settings change.
             value["settings"] = dict(self.settings)
             if self.stall_rule is not None:
                 value["stall_rule"] = self.stall_rule
@@ -286,29 +318,34 @@ class RouteServer(ThreadingHTTPServer):
                 "battle": secrets.token_hex(8),
                 "enabled": not self.settings["default_reinforcements"],
             } if active else None
-            self.plan = dict(self.plan, stall_rule=self.stall_rule,
+            self.plan = dict(self.plan, stall_rule=self.stall_rule, can_pin=False,
                              auto=dict(self.plan["auto"], available=False), seq=self.plan["seq"] + 1)
             self.revised.notify_all()
 
     def submit_control(self, command):
         kind = command["kind"]
         with self.lock:
-            if kind == "start":
+            if kind in ("start", "freeze", "adopt"):
                 plan = self.plan
-                if (not plan["auto"]["available"] or self.auto["running"]
+                if (not plan.get("can_pin") or self.auto["running"]
+                        or kind == "start" and not plan["auto"]["available"]
+                        or kind == "adopt" and not plan.get("search_request")
                         or command["version"] != plan["route_version"]):
                     raise ValueError("route no longer current")
                 route = next((r for r in plan["routes"] if r["id"] == command["route"]), None)
                 if route is None or self.command is not None:
                     raise ValueError("route unavailable")
-                self.command = (kind, plan["battle"], route)
+                if kind == "start" and start_risks(route, self.settings["pause_on"]) and not command.get("confirmed"):
+                    raise ValueError("confirm risk first")
+                self.command = (kind, plan["battle"], route, command.get("scope", "all"),
+                                tuple(self.settings["pause_on"]))
             elif kind == "stall_rule":
                 if self.stall_rule is None or self.stall_rule["battle"] != command["battle"]:
                     raise ValueError("battle no longer current")
                 if self.stall_rule["enabled"] == command["enabled"]:
                     return
                 self.stall_rule = dict(self.stall_rule, enabled=command["enabled"])
-                self.plan = dict(self.plan, stall_rule=self.stall_rule,
+                self.plan = dict(self.plan, stall_rule=self.stall_rule, can_pin=False,
                                  auto=dict(self.plan["auto"], available=False),
                                  route_version=self.plan["route_version"] + 1, seq=self.plan["seq"] + 1)
                 self.revised.notify_all()
@@ -343,7 +380,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        cache_image = kind == "image/png" and not self.server.mod_roots
+        self.send_header("Cache-Control", "private, max-age=3600" if cache_image else "no-store")
         if etag is not None:
             self.send_header("ETag", etag)
         self.send_header("Referrer-Policy", "no-referrer")
@@ -412,8 +450,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("control size")
                 command = json.loads(self.rfile.read(size))
                 kind = command["kind"]
-                if kind == "start":
-                    if (set(command) != {"kind", "route", "version"}
+                if kind in ("start", "freeze", "adopt"):
+                    options = {"scope", "confirmed"} if kind == "start" else set()
+                    if (set(command) - options != {"kind", "route", "version"}
+                            or command.get("scope", "all") not in ("all", "step", "round")
+                            or type(command.get("confirmed", False)) is not bool
                             or type(command["version"]) is not int or type(command["route"]) is not str):
                         raise ValueError("invalid route request")
                 elif kind == "stall_rule":

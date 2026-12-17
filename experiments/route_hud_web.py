@@ -166,6 +166,8 @@ class GameHud:
 
         with TemporaryDirectory(prefix="hud-browser-", dir=self.work, ignore_cleanup_errors=True) as profile:
             command = [str(EDGE), "--headless=new", "--remote-debugging-port=0", "--no-first-run",
+                       "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                       "--disable-background-timer-throttling", "--disable-gpu",
                        "--disable-background-networking", "--disable-sync", "--disable-component-update",
                        "--no-default-browser-check", f"--user-data-dir={profile}", "about:blank"]
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -182,13 +184,20 @@ class GameHud:
                 port = int(port_file.read_text(encoding="ascii").splitlines()[0])
                 with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
                     tab = next(item for item in json.load(response) if item["type"] == "page")
-                socket = create_connection(tab["webSocketDebuggerUrl"], timeout=3, suppress_origin=True)
+                # recv() already decodes text frames strictly in C. Avoid the
+                # additional byte-by-byte Python pass over every base64 PNG.
+                socket = create_connection(tab["webSocketDebuggerUrl"], timeout=3, suppress_origin=True,
+                                           skip_utf8_validation=True)
                 try:
                     page = Page(socket)
                     page.call("Emulation.setDeviceMetricsOverride", width=PAGE_WIDTH, height=PAGE_HEIGHT,
                               deviceScaleFactor=ZOOM, mobile=False)
                     page.call("Page.navigate", url=url + "?hud=1")
-                    self.frames(page, Image)
+                    inputs = create_connection(tab["webSocketDebuggerUrl"], timeout=3, suppress_origin=True)
+                    try:
+                        self.frames(page, Image, Page(inputs))
+                    finally:
+                        inputs.close()
                     socket.send(json.dumps({"id": 0, "method": "Browser.close"}))
                 finally:
                     socket.close()
@@ -236,27 +245,47 @@ class GameHud:
             changed = True
         return changed, interactive
 
-    def frames(self, page, image):
-        next_frame = 0
+    def frames(self, page, image, inputs):
+        # A PNG reply can be much larger than an input acknowledgement.
+        # Keep a separate CDP channel so clicks never queue behind that reply.
+        done = Event()
+        failures = []
+
+        def dispatch():
+            try:
+                while not done.wait(.005) and not self.stop.is_set():
+                    changed, interactive = self.pointer(inputs)
+                    if interactive or changed and self.buttons:
+                        self.repaint.set()
+            except Exception as error:
+                failures.append(error)
+                self.repaint.set()
+
+        thread = Thread(target=dispatch, daemon=True)
+        thread.start()
+        try:
+            self.capture_frames(page, image, failures)
+        finally:
+            done.set()
+            thread.join()
+
+    def capture_frames(self, page, image, failures):
         painted = None
-        repaint = False
         heartbeat = 0
         while not self.stop.is_set():
-            self.repaint.wait(.016)
-            notified = self.repaint.is_set()
+            notified = self.repaint.wait(.1 if painted is not None else .02)
             if notified:
                 self.repaint.clear()
+            if failures:
+                raise failures[0]
             if self.stop.is_set():
                 break
-            pointer_changed, interactive = self.pointer(page)
-            repaint = pointer_changed or repaint
             now = time.monotonic()
             if painted is not None and now >= heartbeat:
                 struct.pack_into("<I", self.shared, TICK_OFFSET, K.GetTickCount64() & 0xffffffff)
                 heartbeat = now + .25
-            if not notified and not interactive and (now < next_frame or (painted is not None and not repaint)):
+            if not notified and painted is not None:
                 continue
-            next_frame = now + .08
             state = page.call("Runtime.evaluate", returnByValue=True, expression="""(() => {
                 const panel = [...document.querySelectorAll('.panel')].find(node => node.getClientRects().length);
                 if (!panel || typeof window.hudRevision !== 'number') return null;
@@ -270,18 +299,32 @@ class GameHud:
             if not state:
                 continue
             revision, *bounds = state
-            if revision == painted and not repaint:
+            if revision == painted:
                 continue
+            # Capture only the visible panel plus its frame. Even CSS sizes
+            # yield integral pixel edges at 1.5x. Keep the shared ABI fixed.
+            width = min(PAGE_WIDTH, math.ceil((bounds[2] + 12) / 2) * 2)
+            height = min(PAGE_HEIGHT, math.ceil((bounds[3] + 12) / 2) * 2)
+            options = {}
+            if (width, height) != (PAGE_WIDTH, PAGE_HEIGHT):
+                options = dict(clip=dict(x=0, y=0, width=width, height=height, scale=1),
+                               captureBeyondViewport=False)
             for attempt in range(2):
                 if painted is None or attempt:
                     # Navigation can reset the override before the first HUD frame.
                     page.call("Emulation.setDefaultBackgroundColorOverride", color={"r": 0, "g": 0, "b": 0, "a": 0})
-                capture = page.call("Page.captureScreenshot", format="png", fromSurface=True, optimizeForSpeed=True)
+                capture = page.call("Page.captureScreenshot", format="png", fromSurface=True,
+                                    optimizeForSpeed=True, **options)
                 with image.open(BytesIO(base64.b64decode(capture["data"]))) as png:
-                    if png.size != (WIDTH, HEIGHT):
+                    if png.size != (round(width * ZOOM), round(height * ZOOM)):
                         raise RuntimeError(f"游戏内面板渲染尺寸不符 {png.size}")
                     if png.mode == "RGBA":
-                        pixels = png.tobytes()
+                        if png.size == (WIDTH, HEIGHT):
+                            pixels = png.tobytes()
+                        else:
+                            canvas = image.new("RGBA", (WIDTH, HEIGHT))
+                            canvas.paste(png, (0, 0))
+                            pixels = canvas.tobytes()
                         break
             else:
                 raise RuntimeError("游戏内面板渲染未保留透明通道")
@@ -293,4 +336,3 @@ class GameHud:
             self.frame += 2
             struct.pack_into("<I", self.shared, 0, self.frame)
             painted = revision
-            repaint = False

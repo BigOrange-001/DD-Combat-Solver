@@ -1306,7 +1306,24 @@ impl Session {
         });
         let mut order = if loot_choices { (0..finished.len()).collect() }
             else { completed_order(&finished, loot_rules.is_some()) };
-        let mut first_loot_band = if loot_rules.is_some() {
+        // Promote the best drops within the user's single reference budget.
+        // Never chain tolerances between candidates or cross the safety boundary.
+        let budget = settings.loot_budget.filter(|_| loot_rules.is_some()
+            && order.first().is_some_and(|&i| eligible_loot_route(&finished[i])));
+        let mut first_loot_band = if let Some(budget) = budget {
+            let baseline = &finished[order[0]].summary;
+            let hp = baseline.hp();
+            let stress = baseline.stress();
+            let allowed = |r: &Route| eligible_loot_route(r) && budget.allows(
+                hp - r.summary.hp(), r.summary.stress() - stress,
+                r.summary.round.saturating_sub(baseline.round));
+            let count = order.iter().filter(|&&i| allowed(&finished[i])).count();
+            order.sort_by_cached_key(|&i| {
+                let r = &finished[i];
+                std::cmp::Reverse(allowed(r).then(|| loot_score(r)))
+            });
+            count
+        } else if loot_rules.is_some() {
             order_by_loot_bands(&mut order, &finished, loot_score)
         } else {
             0
@@ -1348,7 +1365,7 @@ impl Session {
         alternatives.extend(repeated);
         let max_routes = settings.max_routes.clamp(1, 10);
         let mut reward_slots=0u16;
-        if !loot_choices && loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
+        if budget.is_none() && !loot_choices && loot_rules.is_some() && !farm && !initial.exposed() && max_routes>1
             && alternatives.len()>max_routes && alternatives[..max_routes].iter().all(|r|r.safe_ending() && r.loot.is_some())
             && fully_recovered_loot(&alternatives[0],&initial) {
             let covers=|idx:usize| (0..max_routes).fold(0u16,|mask,old| {
@@ -1379,10 +1396,11 @@ impl Session {
         let mut pinned_slot = None;
         if !loot_choices && let Some((win, _, _)) = &incumbent {
             // Retain the exact scout route even when ordinary ranking removes
-            // it as a near duplicate. With one slot, allow only a verified upgrade.
+            // it as a near duplicate. A user-selected safe loot budget takes
+            // precedence when there is only one display slot.
             if let Some(index) = alternatives.iter().position(|r| same_line(r, win)) {
                 pinned_slot = Some(index);
-            } else if max_routes > 1 || alternatives.first().is_none_or(|r|
+            } else if max_routes > 1 || budget.is_none() && alternatives.first().is_none_or(|r|
                 !r.ended || !preserves_reference(r, win, settings.loot_preview)) {
                 let index = alternatives.iter().take_while(|r| r.ended).count().min(max_routes - 1);
                 alternatives.truncate(max_routes - 1);
@@ -1391,7 +1409,7 @@ impl Session {
                 reward_slots &= (1u16 << index) - 1;
                 pinned_slot = Some(index);
             }
-            if let Some(index) = pinned_slot && index > 0
+            if budget.is_none() && let Some(index) = pinned_slot && index > 0
                 && preserves_reference(win, &alternatives[0], settings.loot_preview)
                 && !preserves_reference(&alternatives[0], win, settings.loot_preview)
             {
@@ -1510,6 +1528,9 @@ impl Session {
                 if i == 0 && first_loot_band > 1 {
                     tags = vec!["loot_priority"];
                 }
+                if budget.is_some() && i < first_loot_band {
+                    tags.push("within_budget");
+                }
                 if score.is_some_and(|value| value.premium > 0) {
                     tags.push("jackpot");
                 }
@@ -1522,7 +1543,9 @@ impl Session {
                     ));
                 }
                 if i > 0 && alternatives[0].ended {
-                    row["rank_reason"] = json!(if i < max_routes && reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
+                    row["rank_reason"] = json!(if budget.is_some() && first_loot_band > 0 {
+                        if i < first_loot_band { "预算内按战利品排序" } else { "未进入预算内的安全候选" }
+                    } else if i < max_routes && reward_slots & (1u16<<i)!=0 {"已验证的其他战利品选择"} else if i < first_loot_band && eligible_loot_route(route) {
                         loot_band_rank_reason(score, first_loot_score)
                     } else if first_loot_band > 1 && eligible_loot_route(route) {
                         "按掉血与压力分组，首选所在组优先"

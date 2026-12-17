@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import struct
 
+from route_overlay012 import PAUSE_REASONS
 from steam_live_snapshot import (
     BAG_STRIDE, SELECT_SKILL_PHASE, SELECT_TARGET_PHASE, capture_runtime,
     captured_skill_use_count, friendly_target_status_keys, read_hero_turn,
@@ -131,8 +132,11 @@ def remaining_timeline(route, start):
 
 class Playback:
     def __init__(self, route, root, search_seconds, supply_policy=None, profile_snapshot=None,
-                 source_decision=None):
+                 source_decision=None, scope="all", pause_on=()):
         self.actions = route_actions(route)
+        self.scope = scope
+        self.pause_on = pause_on
+        self.planned_stop = False
         self.route = route
         self.route_start = 0
         self.rank = route["rank"]
@@ -158,6 +162,21 @@ class Playback:
         self.selection_check_started = False
         self.manual_boss_target = None
         self.last_target_ms = None
+
+    def stop_before_next(self):
+        # Called after a verified hero decision. Free items and its main action
+        # are one unit. Never cut off a target selection or an item settlement.
+        if self.index + 1 >= len(self.actions):
+            return None
+        following = self.actions[self.index + 1][0]
+        if self.scope == "step":
+            return "已执行一步，交还控制。"
+        if self.scope == "round" and following["round"] != self.actions[0][0]["round"]:
+            return "本回合已执行完毕。"
+        risks = [PAUSE_REASONS[k] for k in self.pause_on if k in following.get("risks", ())]
+        if risks:
+            return "已暂停，下一步预计发生" + "、".join(risks) + "。"
+        return None
 
     def progress(self, turn=None):
         if self.manual_boss_target:
@@ -308,6 +327,10 @@ class Playback:
                 return "当前 Boss 已击败，路线结束。"
             if not self.settlement_observed(turn) or fresh is None:
                 return None
+            reason = self.stop_before_next()
+            if reason:
+                self.planned_stop = True
+                return reason
             self.index += 1
             if self.index == len(self.actions):
                 return "已到路线停点。" if not self.complete_route else "实机仍有行动，自动执行已停止。"
