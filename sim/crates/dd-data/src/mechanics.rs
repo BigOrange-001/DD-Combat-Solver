@@ -14,6 +14,8 @@ pub struct Buff {
     pub clearable: bool,
     #[serde(default)]
     pub force_positive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_negative: Option<bool>,
     pub id: String,
     pub stat_type: String,
     pub stat_sub_type: String,
@@ -230,13 +232,13 @@ impl Buff {
         {
             return Err("invalid context Buff threshold".into());
         }
+        // The empty ID is a real target of clear_buffs_on_rule_active:
+        // anonymous, inline Buff instances store the empty string (hash 0).
         if self
             .activation
-            .attack_additional_effect_ids
-            .iter()
-            .chain(&self.activation.clear_buffs_on_rule_active)
+            .skill_effect_ids()
             .any(|id| id.is_empty())
-            || self.activation.attack_additional_effect_ids.len() > 64
+            || self.activation.skill_effect_ids().count() > 64
         {
             return Err("invalid activation references".into());
         }
@@ -260,7 +262,7 @@ impl Buff {
             || self.amount.abs() > 1000.
             || self.duration.is_some_and(|n| n == 0 || n > 10000)
             || self.duration_type.as_ref().is_some_and(|t| {
-                !["combat_end", "quest_end", "round", "before_turn"].contains(&t.as_str())
+                !["combat_end", "quest_end", "round", "after_turn", "before_turn", "none"].contains(&t.as_str())
             })
         {
             return Err(format!("{}: invalid Buff value/duration", self.id));
@@ -274,15 +276,59 @@ impl Buff {
 pub struct Activation {
     pub remove_if_not_active: bool,
     pub attack_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub friendly_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub melee_attack_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranged_attack_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attack_crit_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub riposte_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub riposte_crit_additional_effect_ids: Vec<String>,
     pub clear_buffs_on_rule_active: Vec<String>,
     pub consume_on_rule_active: bool,
     pub remove_on_battle_complete: bool,
+}
+impl Activation {
+    /// Skill dispatcher slots in collection order. Kill and movement have
+    /// distinct callers and must not be attached to ordinary attacks.
+    pub const SKILL_EFFECT_FIELDS: [&'static str; 7] = [
+        "friendly_additional_effect_ids",
+        "attack_additional_effect_ids",
+        "melee_attack_additional_effect_ids",
+        "ranged_attack_additional_effect_ids",
+        "attack_crit_additional_effect_ids",
+        "riposte_additional_effect_ids",
+        "riposte_crit_additional_effect_ids",
+    ];
+    pub fn skill_effect_ids(&self) -> impl Iterator<Item = &String> {
+        [
+            &self.friendly_additional_effect_ids,
+            &self.attack_additional_effect_ids,
+            &self.melee_attack_additional_effect_ids,
+            &self.ranged_attack_additional_effect_ids,
+            &self.attack_crit_additional_effect_ids,
+            &self.riposte_additional_effect_ids,
+            &self.riposte_crit_additional_effect_ids,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 impl Default for Activation {
     fn default() -> Self {
         Self {
             remove_if_not_active: false,
             attack_additional_effect_ids: vec![],
+            friendly_additional_effect_ids: vec![],
+            melee_attack_additional_effect_ids: vec![],
+            ranged_attack_additional_effect_ids: vec![],
+            attack_crit_additional_effect_ids: vec![],
+            riposte_additional_effect_ids: vec![],
+            riposte_crit_additional_effect_ids: vec![],
             clear_buffs_on_rule_active: vec![],
             consume_on_rule_active: false,
             remove_on_battle_complete: true,
@@ -615,12 +661,11 @@ impl TraitDef {
                 || !(0. ..=1e6).contains(&a.chance)
                 || !a.data.number_value.is_finite()
                 || a.data.number_value.abs() > 1000.
-                || a.raid_limit.is_some_and(|n| n == 0)
             {
                 return Err(format!("{}: invalid act-out parameters", self.id));
             }
             if a.chance > 0.
-                && (matches!(a.id, TurnKind::RetreatFromCombat) || a.raid_limit.is_some())
+                && (matches!(a.id, TurnKind::RetreatFromCombat) || a.raid_limit.is_some_and(|n| n > 0))
             {
                 return Err(format!(
                     "{}: enabled inventory/raid-limited act-out {:?} is outside combat scope",
@@ -677,6 +722,10 @@ impl TraitDef {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StressRules {
+    // This switch defaults to true. Read the JSON
+    // override. Keep the serialized identity of modes with the default.
+    #[serde(default = "dots_lethal_by_default", skip_serializing_if = "dots_lethal_default_value")]
+    pub dots_can_deathblow: bool,
     #[serde(default = "default_virtue_can_lose_from_stress", skip_serializing_if = "virtue_can_lose_from_stress_is_default")]
     pub virtue_can_lose_from_stress: bool,
     pub affliction_base_onset_chance: f64,
@@ -705,6 +754,10 @@ pub struct StressRules {
     #[serde(default = "default_stress_dmg_buff_max", skip_serializing_if = "uses_default_stress_dmg_buff_max")]
     pub stress_dmg_buff_max: f64,
 }
+
+fn dots_lethal_by_default() -> bool { true }
+
+fn dots_lethal_default_value(enabled: &bool) -> bool { *enabled }
 
 fn default_virtue_can_lose_from_stress() -> bool {
     true
@@ -857,8 +910,15 @@ fn read_buff_domain(
         "rule_data",
         "is_clear_debuff_valid",
         "force_positive",
+        "force_negative",
         "remove_if_not_active",
         "attack_additional_effect_ids",
+        "friendly_additional_effect_ids",
+        "melee_attack_additional_effect_ids",
+        "ranged_attack_additional_effect_ids",
+        "attack_crit_additional_effect_ids",
+        "riposte_additional_effect_ids",
+        "riposte_crit_additional_effect_ids",
         "clear_buffs_on_rule_active",
         "consume_on_rule_active",
         "remove_on_battle_complete",
@@ -874,6 +934,12 @@ fn read_buff_domain(
     for key in [
         "remove_if_not_active",
         "attack_additional_effect_ids",
+        "friendly_additional_effect_ids",
+        "melee_attack_additional_effect_ids",
+        "ranged_attack_additional_effect_ids",
+        "attack_crit_additional_effect_ids",
+        "riposte_additional_effect_ids",
+        "riposte_crit_additional_effect_ids",
         "clear_buffs_on_rule_active",
         "consume_on_rule_active",
         "remove_on_battle_complete",

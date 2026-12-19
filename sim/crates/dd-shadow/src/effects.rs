@@ -471,12 +471,9 @@ pub(crate) fn plan_vector_results(
                 continue;
             }
             let targets = match dd_data::combat::text(r, "target")? {
-                "performer_group" if state.steam_qualification.is_some() && queued_party_buff(r)? => state
-                    .actors
-                    .iter()
-                    .filter(|a| a.key.side == performer.side)
-                    .map(|a| a.key)
-                    .collect::<Vec<_>>(),
+                "performer_group" if state.steam_qualification.is_some() && queued_party_buff(r)? =>
+                    vec![roll.target],
+                "performer_group_other" if state.steam_qualification.is_some() => vec![roll.target],
                 "performer_group_other" => state
                     .actors
                     .iter()
@@ -527,39 +524,49 @@ pub(crate) fn plan_vector_results(
     }
     Ok(out)
 }
-/// 479470 appends active Buff effects after the skill/class effect list,
-/// using this TargetData's hit, crit, and cached effect chance.
+/// Freeze one TargetData's active Buff list before executing any entries.
+/// The result pass and ordinary pass collect separately.
+pub(crate) fn skill_buff_entries(
+    state: &BattleState, game: &GameData, skill: &Skill, performer: ActorKey,
+    roll: &crate::action::EffectRoll, result_stage: bool, counter: bool,
+) -> Result<Vec<Pending>, String> {
+    if state.steam_qualification.is_none() { return Ok(Vec::new()); }
+    let resolver = if counter { Resolver::for_riposte(game, performer)? } else { Resolver::new(game)? };
+    let mut pending = Vec::new();
+    for name in resolver.attack_buff_effects(
+        state, performer, roll.target, skill, roll.critical, counter && !result_stage,
+    )? {
+        let raw = game.effect_source(&name)?;
+        let early = !skill.target.friendly && raw.param("apply_with_result").is_some()
+            && flag(raw, "apply_with_result")?;
+        if early != result_stage || !flag(raw, if roll.hit { "on_hit" } else { "on_miss" })? {
+            continue;
+        }
+        if raw.param("requires_kill_target").is_some() && flag(raw, "requires_kill_target")? {
+            return Err(format!("无法预测: kill-sensitive skill Buff effect ({name})"));
+        }
+        pending.push(Pending {
+            resolved_chance: None, individual_roll: false,
+            name, performer, target: roll.target, roll: roll.roll, critical: roll.critical,
+            critical_multiplier: roll.critical_multiplier,
+        });
+    }
+    Ok(pending)
+}
+
+/// The separate controlled-action shortcut only handles immediate single
+/// targets. Keep rejecting other combinations until that route has a FIFO.
 pub(crate) fn plan_attack_buff_effects(
     state: &BattleState, game: &GameData, skill: &Skill, performer: ActorKey,
     target: ActorKey, result: &crate::combat_rolls::AttackResult,
 ) -> Result<Vec<Pending>, String> {
-    if state.steam_qualification.is_none() || skill.target.friendly {
-        return Ok(Vec::new());
-    }
-    let resolver = Resolver::new(game)?;
-    let mut pending = Vec::new();
-    for name in resolver.attack_buff_effects(state, performer, target, skill)? {
-        let raw = game.effect_source(&name)?;
-        let enabled = flag(raw, if result.hit { "on_hit" } else { "on_miss" })?;
-        if !enabled {
-            continue;
+    let roll = crate::action::EffectRoll::attack(target, result);
+    let pending = skill_buff_entries(state, game, skill, performer, &roll, false, false)?;
+    for p in &pending {
+        let raw = game.effect_source(&p.name)?;
+        if dd_data::combat::text(raw, "target")? != "target" || flag(raw, "queue")? || flag(raw, "apply_once")? {
+            return Err(format!("无法预测: alternate attack Buff effect dispatch ({})", p.name));
         }
-        if dd_data::combat::text(raw, "target")? != "target"
-            || ["apply_once", "apply_with_result", "requires_kill_target"].iter()
-                .any(|flag| raw.param(flag).is_some())
-            || flag(raw, "queue")?
-        {
-            return Err(format!("无法预测: alternate attack Buff effect dispatch ({name})"));
-        }
-        pending.push(Pending {
-            resolved_chance: None, individual_roll: false,
-            name,
-            performer,
-            target,
-            roll: result.target_roll,
-            critical: result.critical,
-            critical_multiplier: result.critical_multiplier,
-        });
     }
     Ok(pending)
 }
@@ -689,8 +696,7 @@ pub(crate) fn apply_health_damage_blocks(
         "queue", "apply_once", "crit_doesnt_apply_to_roll", "apply_with_result", "has_description"];
     let charges = number(r, "health_damage_blocks")?;
     if state.steam_qualification.is_none()
-        || !matches!(dd_data::combat::text(r, "target")?, "performer" | "target" | "performer_group" |
-            "performer_group_other" | "target_group" | "target_enemy_group" | "global")
+        || !crate::effect_dispatch::actor_scope(dd_data::combat::text(r, "target")?)
         || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         || charges <= 0.0 || charges >= u32::MAX as f32 || charges.fract() != 0.0
     {
@@ -720,27 +726,7 @@ pub fn apply(
 pub(crate) fn apply_hero_party_effect(
     state: &mut BattleState, game: &GameData, skill: &Skill, pending: &Pending,
 ) -> Result<Vec<Applied>, String> {
-    let raw = game.effect_source(&pending.name)?;
-    let scope = dd_data::combat::text(raw, "target")?;
-    if scope == "target" && state.input_context.settled_result_deaths.contains(&pending.target) {
-        match state.actors.iter().find(|actor| actor.key == pending.target) {
-            Some(actor) if target_eligible(state, game, actor, raw)? => {}
-            _ => return Ok(Vec::new()),
-        }
-    }
-    if !crate::effect_dispatch::party_scope(scope)
-        || !crate::effect_dispatch::skill_reenumerates_party(state, game, skill, pending.performer)
-    {
-        return apply(state, game, skill, pending).map(|result| vec![result]);
-    }
-    let mut recipients = Vec::new();
-    crate::effect_dispatch::for_each_recipient(state, scope, pending.performer, pending.target, |key| {
-        recipients.push(key);
-    });
-    let individual = raw.param("individual_target_actor_rolls").is_some() && flag(raw, "individual_target_actor_rolls")?;
-    recipients.into_iter().enumerate().map(|(index, target)| {
-        apply(state, game, skill, &Pending { target, individual_roll: individual && index != 0, ..pending.clone() })
-    }).collect()
+    crate::effect_dispatch::dispatch(state, game, skill, pending, "Battle", true)
 }
 pub(crate) fn apply_with_stream(
     state: &mut BattleState,
@@ -749,27 +735,34 @@ pub(crate) fn apply_with_stream(
     p: &Pending,
     stream: &str,
 ) -> Result<Applied, String> {
-    apply_internal(state, game, skill, p, stream, true)
+    apply_internal(state, game, skill, p, stream, true, false)
+}
+
+/// The dispatcher has already selected this actor and checked the native
+/// death permissions against the pre-operation snapshot of the party.
+pub(crate) fn apply_selected(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    stream: &str, settle_torch_barks: bool,
+) -> Result<Applied, String> {
+    apply_internal(state, game, skill, p, stream, settle_torch_barks, true)
 }
 
 pub(crate) fn consume_duelist_dodge(
     state: &mut BattleState,
     resolver: &Resolver<'_>,
-    hero: &Actor,
+    defender: &Actor,
 ) -> Result<(), String> {
-    if hero.hero.is_none() || hero.class != "duelist" || resolver.status(state, hero, "stunned")? {
-        return Ok(());
-    }
-    // Steam ApplyMiss 5baf0f removes every Buff with this prefix on a
-    // successful dodge (positive defense, no stun).
-    let path = format!("{}/buff_group", hero.actor_path);
-    let mut buffs = state.properties.subtree(&hero.document, &path)?;
-    let rows = buffs.children_mut()?;
-    let before = rows.len();
-    rows.retain(|row| !matches!(row.at("id").and_then(|id| id.value()),
-        Ok(crate::native_schema::Value::String(id)) if id.starts_with("DUELIST_TOUCHE_DODGE")));
-    if rows.len() != before {
-        state.properties.replace_subtree(&hero.document, &path, buffs)?;
+    // Remove the prefix before checking the Hero interface.
+    // Test only the beginning of the ID, without a trailing '_'.
+    let consumes = |row: &crate::native_tree::Node| {
+        matches!(row.field("id"), Some(crate::native_schema::Value::String(id))
+            if id.starts_with("DUELIST_TOUCHE_DODGE"))
+    };
+    let live = state.live_runtime_buffs.get(&defender.key).into_iter().flatten();
+    if state.properties.buff_rows(defender)?.iter().chain(live).any(consumes)
+        && !resolver.status(state, defender, "stunned")?
+    {
+        crate::buffs::remove_status(state, resolver.game, defender, |row| Ok(consumes(row)))?;
     }
     Ok(())
 }
@@ -777,7 +770,7 @@ pub(crate) fn consume_duelist_dodge(
 pub(crate) fn apply_in_battle_queue(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
 ) -> Result<Applied, String> {
-    apply_internal(state, game, skill, p, "Battle", false)
+    apply_internal(state, game, skill, p, "Battle", false, false)
 }
 
 /// EffectGetTargetActors4c41f0 checks death permission before dispatch.
@@ -1087,7 +1080,7 @@ pub(crate) fn apply_death_reaction(
 
 fn apply_internal(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
-    stream: &str, settle_torch_barks: bool,
+    stream: &str, settle_torch_barks: bool, selected_recipient: bool,
 ) -> Result<Applied, String> {
     let r = game.effect_source(&p.name)?;
     let skipped = |p: &Pending| -> Result<Applied, String> {
@@ -1096,7 +1089,7 @@ fn apply_internal(
             accepted: false, stress_before: None, stress_after: None, buff: None })
     };
     let selected;
-    let p = if state.steam_qualification.is_some() && let Ok(scope) = dd_data::combat::text(r, "target")
+    let p = if !selected_recipient && state.steam_qualification.is_some() && let Ok(scope) = dd_data::combat::text(r, "target")
         && dd_data::combat::steam_random_effect_target(scope)
     {
         let Some(target) = crate::effect_dispatch::random_target(state, game, r, scope, p.performer, p.target)?
@@ -1106,7 +1099,7 @@ fn apply_internal(
     } else { p };
     let mut performer = actor(state, p.performer)?;
     let mut target = actor(state, p.target)?;
-    if !target_eligible(state, game, &target, r)? {
+    if !selected_recipient && !target_eligible(state, game, &target, r)? {
         return skipped(p);
     }
     let independent;
@@ -1136,28 +1129,12 @@ fn apply_internal(
         swapped=Pending{performer:performer.key,target:target.key,..p.clone()};
         &swapped
     } else {p};
-    let mut spawn_effects = Vec::new();
-    let result = apply_recipient(
-        state, game, skill, p, stream, settle_torch_barks, r, performer, target, &mut spawn_effects,
-    )?;
-    for pending in spawn_effects {
-        let raw = game.effect_source(&pending.name)?;
-        let scope = dd_data::combat::text(raw, "target")?;
-        let mut recipients = Vec::new();
-        crate::effect_dispatch::for_each_recipient(state, scope, pending.performer, pending.target, |target| {
-            recipients.push(target);
-        });
-        for target in recipients {
-            apply(state, game, skill, &Pending { target, ..pending.clone() })?;
-        }
-    }
-    Ok(result)
+    apply_recipient(state, game, skill, p, stream, settle_torch_barks, r, performer, target)
 }
 
 fn apply_recipient(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending, stream: &str,
     settle_torch_barks: bool, r: &Record, performer: Actor, target: Actor,
-    spawn_effects: &mut Vec<Pending>,
 ) -> Result<Applied, String> {
     if game.overlay.steam_28385 && ["requires_status", "requires_bsrc", "requires_burning_target", "requires_not_burning_target"]
         .iter().any(|field| r.param(field).is_some()) && !steam_requirements(state, game, &target, r)? {
@@ -1186,15 +1163,17 @@ fn apply_recipient(
         resolved = Pending { resolved_chance: Some(chance), ..p.clone() };
         &resolved
     } else { p };
+    let forced_gate = if game.overlay.steam_28385 {
+        forced_resistance(state, game, &performer, &target, skill, p, r)?
+    } else { None };
     let forced;
-    let p = if game.overlay.steam_28385 && let Some((roll, threshold)) =
-        forced_resistance(state, game, &performer, &target, skill, p, r)? {
+    let p = if let Some((roll, threshold)) = forced_gate {
         if roll > threshold {
             return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: roll, threshold,
                 accepted: false, stress_before: None, stress_after: None, buff: None });
         }
-        // A passed forced resistance supplies -FLT_MAX as the replacement
-        // cached roll for the remaining operations. No second Draw occurs.
+        // Also clear a separate AddQuirk resistance flag. Keep
+        // this distinct from the sentinel and from an unknown selector.
         forced = Pending { roll: f32::MIN, ..p.clone() };
         &forced
     } else { p };
@@ -1208,11 +1187,10 @@ fn apply_recipient(
     // HP, Buff GUIDs or a guessed RNG draw into the remaining effect queue.
     if game.overlay.estimate_unmodeled {
         let mut candidate = state.clone();
-        let mut callbacks = Vec::new();
-        match apply_operation(&mut candidate, game, skill, p, stream, settle_torch_barks, r, performer, target, &mut callbacks) {
+        match apply_operation(&mut candidate, game, skill, p, stream, settle_torch_barks, r,
+            forced_gate.is_some(), performer, target) {
             Ok(applied) => {
                 *state = candidate;
-                spawn_effects.extend(callbacks);
                 return Ok(applied);
             }
             Err(reason) if unmodeled_operation(&reason) => {
@@ -1226,7 +1204,8 @@ fn apply_recipient(
             Err(reason) => return Err(reason),
         }
     }
-    apply_operation(state, game, skill, p, stream, settle_torch_barks, r, performer, target, spawn_effects)
+    apply_operation(state, game, skill, p, stream, settle_torch_barks, r,
+        forced_gate.is_some(), performer, target)
 }
 
 fn unmodeled_operation(reason: &str) -> bool {
@@ -1238,18 +1217,37 @@ fn unmodeled_operation(reason: &str) -> bool {
 
 fn apply_operation(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending, stream: &str,
-    settle_torch_barks: bool, r: &Record, performer: Actor, target: Actor,
-    spawn_effects: &mut Vec<Pending>,
+    settle_torch_barks: bool, r: &Record, forced_passed: bool, performer: Actor, target: Actor,
 ) -> Result<Applied, String> {
-    if game.overlay.steam_28385 && let Some(parts) = dd_data::combat::steam_status_operations(r)? {
+    // The same enemy rank mask both filters the original reference and
+    // clears the resolved recipient's marks. This happens after swapping
+    // source/target and before named Buffs. Push/pull own their clear step.
+    let mut rank_payload;
+    let r = if state.steam_qualification.is_some() && r.param("clear_rank_target").is_some()
+        && dd_data::combat::text(r, "target")? == "target_enemy_rank"
+        && r.param("buff_ids").is_some() && r.param("push").is_none() && r.param("pull").is_none()
+    {
+        if p.base_chance(r)? > adjusted_roll(game, r, p)? {
+            crate::support_effect::clear_rank_targets(state, target.key, dd_data::combat::text(r, "clear_rank_target")?)?;
+        }
+        rank_payload = r.clone();
+        rank_payload.params.retain(|param| param.name != "clear_rank_target");
+        &rank_payload
+    } else { r };
+    if game.overlay.steam_28385 && let Some(parts) = dd_data::combat::steam_status_operations(r)?
+        .or(if state.steam_qualification.is_some() && state.route_loot.is_some() {
+            dd_data::combat::steam_health_operations(r)?
+        } else { None }) {
         let mut result = Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
             threshold: r.param("chance").map(|_| number(r, "chance")).transpose()?.unwrap_or(1.0),
             accepted: false, stress_before: None, stress_after: None, buff: None };
         for part in parts {
             let outcome = apply_operation(state, game, skill, p, stream, settle_torch_barks,
-                &part, performer.clone(), target.clone(), spawn_effects)?;
+                &part, forced_passed, performer.clone(), target.clone())?;
             result.accepted |= outcome.accepted;
             result.threshold = outcome.threshold;
+            if result.stress_before.is_none() { result.stress_before = outcome.stress_before; }
+            if outcome.stress_after.is_some() { result.stress_after = outcome.stress_after; }
             if outcome.buff.is_some() { result.buff = outcome.buff; }
         }
         return Ok(result);
@@ -1342,18 +1340,19 @@ fn apply_operation(
         return crate::restoration011::attach_record(state,game,skill,p,&performer,&target,r);
     }
     if ["guard","clearguarding","clearguarded"].iter().any(|k|r.param(k).is_some()){
-        return crate::guarding::apply(state,game,skill,p,&performer,&target);
+        return crate::guarding::apply(state,game,skill,p,&performer,&target,r);
     }
     if r.param("set_mode").is_some() {
         return crate::mode_effect::apply(state, game, p, &performer, &target, skill);
     }
-    if r.param("initiative_change").is_some() && r.param("bonus_action_next_turn").is_some() {
+    if r.param("initiative_change").is_some() && r.param("bonus_action_next_turn").is_some()
+        && flag(r, "bonus_action_next_turn")? && number(r, "initiative_change")? > 0.0 {
         let allowed = ["name", "target", "chance", "initiative_change", "bonus_action_next_turn",
-            "on_hit", "on_miss", "queue", "requires_kill_target"];
-        if state.steam_qualification.is_none() || target.key.side != Side::Heroes
-            || target.key != performer.key || dd_data::combat::text(r, "target")? != "performer"
-            || number(r, "initiative_change")? != 1.0 || !flag(r, "bonus_action_next_turn")?
-            || !flag(r, "requires_kill_target")? || !flag(r, "queue")?
+            "on_hit", "on_miss", "queue", "requires_kill_target", "apply_once", "has_description",
+            "curio_result_type", "buff_source_type", "crit_doesnt_apply_to_roll"];
+        let change = number(r, "initiative_change")?;
+        if state.steam_qualification.is_none() || !change.is_finite() || change.fract() != 0.0
+            || change >= i32::MAX as f32
             || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         {
             return Err("无法预测: unsupported immediate initiative effect".into());
@@ -1362,7 +1361,7 @@ fn apply_operation(
         let roll = adjusted_roll(game, r, p)?;
         let accepted = threshold > roll;
         if accepted {
-            crate::initiative::insert_next_hero_turn(state, target.key)?;
+            crate::initiative::insert_next_turns(state, &target, change as u32)?;
         }
         return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
             threshold, accepted, stress_before: None, stress_after: None, buff: None });
@@ -1431,7 +1430,7 @@ fn apply_operation(
         }
         let mut applied = burn(state, game, Some(skill), r, &performer, &target, p)?;
         if named_burn {
-            let named = crate::named_buffs::apply(state, game, skill, p, &performer, &target)?;
+            let named = crate::named_buffs::apply_in_context(state, game, Some(skill), p, &performer, &target, r)?;
             applied.accepted |= named.accepted;
             applied.buff = named.buff;
         }
@@ -1527,7 +1526,7 @@ fn apply_operation(
     if r.param("heal").is_some() || state.steam_qualification.is_some()
         && state.route_loot.is_some() && r.param("heal_percent").is_some()
     {
-        return crate::feed_effects::heal(state, game, skill, p, &performer, &target);
+        return crate::feed_effects::heal(state, game, skill, p, &performer, &target, r, stream);
     }
     if simple_cure(skill, r) {
         return apply_simple_cure(state, game, skill, p, &performer, &target, r);
@@ -1653,7 +1652,8 @@ fn apply_operation(
         && r.param("initiative_change").is_some() && number(r, "initiative_change")? > 0.0
     {
         let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
-            "apply_once", "has_description", "curio_result_type", "duration", "buff_source_type"];
+            "apply_once", "has_description", "curio_result_type", "duration", "buff_source_type",
+            "bonus_action_next_turn", "crit_doesnt_apply_to_roll", "requires_kill_target"];
         let change = number(r, "initiative_change")?;
         if !change.is_finite() || change.fract() != 0.0 || change > u32::MAX as f32
             || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
@@ -1664,12 +1664,7 @@ fn apply_operation(
         let roll = adjusted_roll(game, r, p)?;
         let accepted = threshold > roll;
         if accepted {
-            let instant_source = r.param("buff_source_type").map(|_| {
-                crate::steam_buff_registry::index(
-                    crate::steam_buff_registry::SOURCES, dd_data::combat::text(r, "buff_source_type")?,
-                )
-            }).transpose()? == Some(2);
-            crate::initiative::add_effect_turns(state, game, &target, change as u32, instant_source)?;
+            crate::initiative::add_effect_turns(state, game, &target, change as u32)?;
         }
         return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: roll,
             threshold, accepted, stress_before: None, stress_after: None, buff: None });
@@ -1678,7 +1673,7 @@ fn apply_operation(
         && r.param("initiative_change").is_some() && number(r, "initiative_change")? < 0.0
     {
         let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
-            "apply_once", "has_description"];
+            "apply_once", "has_description", "bonus_action_next_turn", "crit_doesnt_apply_to_roll"];
         let change = number(r, "initiative_change")?;
         let scope = dd_data::combat::text(r, "target")?;
         let monster_self = state.input_context.boss_rules()
@@ -1689,7 +1684,8 @@ fn apply_operation(
             && performer.key.side == target.key.side && performer.key != target.key
             && matches!(scope, "performer_group_other" | "performer_group" | "target")
             && state.current_actor()?.key != target.key;
-        if !(monster_self || hero_ally) || !change.is_finite() || change > -1.0
+        let steam_target = state.steam_qualification.is_some() && state.current_actor()?.key != target.key;
+        if !(monster_self || hero_ally || steam_target) || !change.is_finite() || change > -1.0
             || change <= i32::MIN as f32 || change.fract() != 0.0
             || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         {
@@ -1711,7 +1707,7 @@ fn apply_operation(
         || crate::reinforcements::corpse_bonus_summon(state, game, &performer, skill)?
         || crate::reinforcements::collector_call(state, &performer, skill))
     {
-        return crate::reinforcements::skill_summon(state, game, skill, p, spawn_effects);
+        return crate::reinforcements::skill_summon(state, game, skill, p);
     }
     let steam_hero_replacement = state.steam_qualification.is_some() && performer.hero.is_some()
         && performer.key.side == Side::Heroes && target.hero.is_none() && target.key.side == Side::Monsters;
@@ -1776,12 +1772,12 @@ fn apply_operation(
             || (state.input_context.boss_rules()
                 || crate::stat_effect::steam_monster_ally_buff(state, &performer, &target))
                 && r.param("curio_result_type").is_none()) {
-        return crate::stat_effect::positive_stats(state,game,skill,p,&performer,&target);
+        return crate::stat_effect::positive_stats(state,game,skill,p,&performer,&target,r);
     }
     if (state.input_context.boss_rules() || state.steam_qualification.is_some())
         && target.key == performer.key && target.hero.is_none() && r.param("combat_stat_buff").is_some()
         && dd_data::combat::text(r, "curio_result_type").ok() == Some("negative") {
-        return crate::stat_effect::apply(state, game, skill, p, &performer, &target);
+        return crate::stat_effect::apply_record(state, game, skill, p, &performer, &target, r);
     }
     if target.key.side == Side::Monsters
         && (target.key == performer.key || state.input_context.boss_rules()
@@ -1819,7 +1815,7 @@ fn apply_operation(
         return crate::feed_effects::empty_blight_transfer(state, game, p, &performer, &target);
     }
     if r.param("disease").is_some() {
-        return crate::disease_effect::apply(state, game, skill, p, &performer, &target);
+        return crate::disease_effect::apply_record(state, game, skill, p, &performer, &target, r, forced_passed);
     }
     if r.param("riposte").is_some() {
         return crate::riposte::apply(state, game, skill, p, &performer, &target);
@@ -1846,9 +1842,9 @@ fn apply_operation(
                 || (state.input_context.boss_rules() && skill.tactical.continue_turn
                     || crate::stat_effect::steam_hero_positive_stats(state, &performer, &target, r)?)
                     && r.param("curio_result_type").is_none()) {
-            return crate::stat_effect::positive_stats(state,game,skill,p,&performer,&target);
+            return crate::stat_effect::positive_stats(state,game,skill,p,&performer,&target,r);
         }
-        return crate::stat_effect::apply(state, game, skill, p, &performer, &target);
+        return crate::stat_effect::apply_record(state, game, skill, p, &performer, &target, r);
     }
     if r.param("buff_type").is_some() {
         if dd_data::combat::text(r,"buff_type")?=="crit_received_chance" {
@@ -1901,6 +1897,7 @@ fn apply_operation(
         "on_miss",
         "queue",
         "can_apply_on_death",
+        "can_apply_on_corpse",
         "apply_once",
         "crit_doesnt_apply_to_roll",
     ];
@@ -1909,6 +1906,7 @@ fn apply_operation(
     let kill_relief = r.param("healstress").is_some()
         && hero_attack_self_effect(state, Some(skill), &performer, &target, r)?;
     if r.params.iter().any(|v| !allowed.contains(&v.name.as_str())
+        && !(v.name == "buff_duration_type" && r.param("dotBleed").is_some() && state.steam_qualification.is_some())
         && !(kill_relief && v.name == "requires_kill_target"))
         || r.param("dotBleed").is_some() == r.param("healstress").is_some()
     {
@@ -1991,27 +1989,32 @@ fn apply_operation(
             //4ab99b computes base*(performer+received)+base before roundf.
             let amount = (base * amount_modifier + base).round();
             let duration = (duration_factor * number(r, "duration")?).round();
-            if duration < 0.0 || duration > i32::MAX as f32 {
+            if !amount.is_finite() || !duration.is_finite() || (!steam && duration < 0.0)
+                || duration >= i32::MAX as f32 {
                 return Err("无法预测: DOT duration out of range".into());
             }
-            if amount > 0.0 && duration > 0.0 {
-                result.buff = Some(crate::buffs::bleed(
+            if (amount > 0.0 || steam && amount < 0.0) && duration > 0.0 {
+                result.buff = Some(crate::buffs::hp_dot_record(
                     state,
                     &performer,
                     &target,
                     amount,
                     duration as i32,
+                    5,
+                    r,
                 )?);
             }
         }
         return Ok(result);
     }
+    // Check the positive amount before calling the stress receiver.
+    let raw = number(r, "healstress")?;
+    if state.steam_qualification.is_some() && raw <= 0.0 { return Ok(result); }
     // Stress relief uses a strict > (4adc97), unlike DOT's >=.
     result.accepted = threshold > roll;
     if !result.accepted {
         return Ok(result);
     }
-    let raw = number(r, "healstress")?;
     // 46b0c1 imports roundf (c4af90), distinct from HP healing's ceilf.
     let amount = (resolver.stress_heal_factor(state, &performer, &target, skill)? * raw).round();
     finish_stress_heal(state, game, &target, &p.name, amount, result)

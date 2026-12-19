@@ -115,6 +115,16 @@ fn safe_id(id: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryRow {
+    #[serde(default, rename = "m_ConsecutiveMonsterCritCount", skip_serializing_if = "Option::is_none")]
+    pub crit_count: Option<u32>,
+    #[serde(default, rename = "m_ConsecutiveMonsterDodgeCount", skip_serializing_if = "Option::is_none")]
+    pub dodge_count: Option<u32>,
+    #[serde(default, rename = "m_Modifier")]
+    pub modifier: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Rules {
     /// Opaque host receipt binding; no effect on battle settlement or policy observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +151,10 @@ pub struct Rules {
     pub effect_crit_disease_resist_roll_mod: f64,
     pub effect_crit_roll_mod: f64,
     pub consecutive_miss_reduction_acc_buff: f64,
+    #[serde(default, rename = "m_ConsecutiveMonsterCritModifierTable", skip_serializing_if = "Option::is_none")]
+    pub monster_crit_history: Option<Vec<HistoryRow>>,
+    #[serde(default, rename = "m_ConsecutiveMonsterDodgeModifierTable", skip_serializing_if = "Option::is_none")]
+    pub monster_dodge_history: Option<Vec<HistoryRow>>,
     pub quirks_fated_miss2hitconvertchance: f64,
     pub health_damage_blocks_max: u32,
     pub heal_buff_percent_min: f64,
@@ -195,6 +209,10 @@ pub struct Multiplier {
 impl Rules {
     pub fn validate(&self) -> Result<()> {
         self.candidates.validate()?;
+        if [&self.monster_crit_history, &self.monster_dodge_history].into_iter()
+            .flatten().flatten().any(|row| !row.modifier.is_finite()) {
+            return Err("non-finite monster history modifier".into());
+        }
         if self
             .host_return_token
             .as_ref()
@@ -560,6 +578,8 @@ pub struct TacticalSkill {
     pub extra_targets_chance: f64,
     pub ignore_guard: bool,
     pub ignore_protection: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_deathsdoor: bool,
     pub can_be_riposted: bool,
 }
 fn true_value() -> bool {
@@ -588,6 +608,7 @@ impl Default for TacticalSkill {
             extra_targets_chance: 0.,
             ignore_guard: false,
             ignore_protection: false,
+            ignore_deathsdoor: false,
             can_be_riposted: true,
         }
     }
@@ -649,7 +670,8 @@ pub fn steam_effect_gate(field: &str) -> bool {
         // These authored spellings have no registered 28385 selector. The
         // native parser discards them and still executes the payload.
         | "requires_not_tagged_target" | "requires_poisoned_target"
-        | "individual_target_actor_rolls" | "description_tooltip_id" | "suppress_resist_popup" | "suppress_zero_heal_popup")
+        | "individual_target_actor_rolls" | "spawn_target_actor_base_class_id"
+        | "description_tooltip_id" | "suppress_resist_popup" | "suppress_zero_heal_popup")
 }
 
 pub fn steam_adjacent_target(scope: &str) -> bool {
@@ -700,6 +722,50 @@ pub fn steam_status_operations(raw: &Record) -> Result<Option<Vec<Record>>> {
         parts.push(part);
     }
     Ok(Some(parts))
+}
+
+const HEALTH_ORDER: &[&str] = &["stress", "heal", "heal_percent", "healstress"];
+
+fn steam_health_fields(raw: &Record) -> bool {
+    raw.params.iter().all(|p| HEALTH_ORDER.contains(&p.name.as_str())
+            || matches!(p.name.as_str(), "name" | "target" | "chance" | "curio_result_type" |
+                "on_hit" | "on_miss" | "queue" | "apply_once" | "crit_doesnt_apply_to_roll" |
+                "can_apply_on_death" | "can_apply_on_corpse" | "has_description" |
+                "can_crit_heal" | "source_heal_type"))
+}
+
+// Execute these four numeric slots in a fixed order.
+// Preserve the enclosing Effect's roll and resolve each slot separately.
+pub fn steam_health_operations(raw: &Record) -> Result<Option<Vec<Record>>> {
+    if HEALTH_ORDER.iter().filter(|field| raw.param(field).is_some()).count() < 2
+        || !steam_health_fields(raw) {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for &field in HEALTH_ORDER {
+        if raw.param(field).is_none() || number(raw, field)? <= 0.0 { continue; }
+        let mut part = raw.clone();
+        part.params.retain(|p| match p.name.as_str() {
+            "source_heal_type" | "can_crit_heal" => matches!(field, "heal" | "heal_percent"),
+            key => !HEALTH_ORDER.contains(&key) || key == field,
+        });
+        parts.push(part);
+    }
+    Ok(Some(parts))
+}
+
+#[cfg(test)]
+#[test]
+fn health_slots_share_the_gate_and_keep_independent_heal_metadata() {
+    let doc = darkest::parse_str("effect: .target performer .chance 40% .healstress 2 .heal_percent 25% .stress 0.5 .heal 1 .can_crit_heal false");
+    let parts = steam_health_operations(&doc.records[0]).unwrap().unwrap();
+    assert_eq!(parts.len(), 4);
+    for (part, field) in parts.iter().zip(["stress", "heal", "heal_percent", "healstress"]) {
+        assert!(part.param(field).is_some());
+        assert_eq!(text(part, "chance").unwrap(), "40%");
+        assert_eq!(part.param("can_crit_heal").is_some(), matches!(field, "heal" | "heal_percent"));
+        assert!(steam_health_operations(part).unwrap().is_none());
+    }
 }
 
 pub fn steam_effect_operations(record: &Record) -> Record {
@@ -1196,7 +1262,7 @@ impl GameData {
                 | EffectKind::ProtectedBuffs(bs)
                 | EffectKind::InstantBuffs(bs) => {
                     for b in bs {
-                        refs.extend(b.activation.attack_additional_effect_ids.clone());
+                refs.extend(b.activation.skill_effect_ids().cloned());
                     }
                 }
                 EffectKind::Composite(es) => {
@@ -1634,6 +1700,7 @@ impl GameData {
             "extra_targets_chance",
             "ignore_guard",
             "ignore_protection",
+            "ignore_deathsdoor",
             "can_be_riposted",
             "is_continue_turn",
             "per_turn_limit",
@@ -1873,6 +1940,7 @@ impl GameData {
                     extra_targets_chance: chance,
                     ignore_guard: flag(r, "ignore_guard", false)?,
                     ignore_protection: flag(r, "ignore_protection", false)?,
+                    ignore_deathsdoor: flag(r, "ignore_deathsdoor", false)?,
                     can_be_riposted: flag(r, "can_be_riposted", true)?,
                 }
             },
@@ -1983,7 +2051,7 @@ impl GameData {
                 | EffectKind::InstantBuffs(bs)
                 | EffectKind::Riposte { buffs: bs, .. } => {
                     for b in bs {
-                        pending.extend(b.activation.attack_additional_effect_ids.iter().cloned());
+                pending.extend(b.activation.skill_effect_ids().cloned());
                     }
                 }
                 EffectKind::Composite(es) => {
@@ -2009,7 +2077,7 @@ impl GameData {
                     .iter()
                     .flat_map(|c| c.buffs.iter().map(|b| &b.definition)),
             )
-            .flat_map(|b| b.activation.attack_additional_effect_ids.iter().cloned())
+        .flat_map(|b| b.activation.skill_effect_ids().cloned())
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
             return Ok(());
@@ -2051,6 +2119,9 @@ impl GameData {
             "performer_group" => EffectTarget::Party,
             "performer_group_other" => EffectTarget::PartyOther,
             "target_group" => EffectTarget::TargetParty,
+            "target_group_other" if self.overlay.steam_28385 => EffectTarget::TargetParty,
+            "target_enemy_rank" if self.overlay.steam_28385 && r.param("clear_rank_target").is_some() =>
+                EffectTarget::Target,
             "target_enemy_group" => EffectTarget::TargetEnemies,
             "target_enemy_random" if self.overlay.steam_28385 => EffectTarget::EnemyRandom,
             // The Steam dispatcher reads the original target scope before
@@ -2151,7 +2222,7 @@ impl GameData {
             }
             let r = &normalized;
             if self.overlay.steam_28385 && let Ok(scope) = text(r, "target")
-                && (steam_adjacent_target(scope)
+                && (matches!(scope, "target_group_other" | "target_enemy_rank") || steam_adjacent_target(scope)
                     || steam_random_effect_target(scope) && scope != "target_enemy_random")
             {
                 if r.param("keyStatus").is_some() || r.param("monsterType").is_some() {
@@ -2168,6 +2239,18 @@ impl GameData {
                     }
                 }
                 return self.live_effect_record(name);
+            }
+            if self.overlay.steam_28385 && steam_health_fields(r) {
+                if steam_health_operations(r)?.is_some() {
+                    return self.live_effect_record(name);
+                }
+                // The legacy enum stores integer amounts. Preserve fractions
+                // for the Steam executor instead of rounding before modifiers.
+                for field in ["heal", "healstress", "stress"] {
+                    if r.param(field).is_some() && number(r, field)?.fract() != 0.0 {
+                        return self.live_effect_record(name);
+                    }
+                }
             }
             if self.overlay.steam_28385 && r.param("gain_loot").is_some() {
                 text(r, "gain_loot")?;
@@ -2358,6 +2441,7 @@ impl GameData {
                     is_false_rule: false,
                     clearable: true,
                     force_positive: false,
+        force_negative: None,
                     rule_data: crate::mechanics::RuleData::default(),
                 });
             }

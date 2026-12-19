@@ -59,7 +59,7 @@ pub(crate) fn apply_horror_record(
         }
         if amount != 0.0 && duration > 0.0 {
             let mut row = crate::skill_buffs::stat_buff_node(34, "", amount, duration as i32, source, buff_rule, "");
-            row.at_mut("duration_type")?.set(Value::String("before_turn".into()))?;
+            row.at_mut("duration_type")?.set(Value::String(crate::buffs::dot_clock(record)?.into()))?;
             row.at_mut("source_guid")?.set(Value::Uint32(performer.key.guid))?;
             row.at_mut("source_class_id")?.set(Value::Uint32(dd_data::dson013::hash(&performer.class)))?;
             buff = crate::buffs::append_rows(state, target, vec![row])?.into_iter().next();
@@ -123,6 +123,9 @@ pub(crate) fn apply_record(
         "on_miss",
         "queue",
         "apply_once",
+        "has_description",
+        "can_apply_on_death",
+        "can_apply_on_corpse",
         "crit_doesnt_apply_to_roll",
     ];
     // Linux EffectApplyInternal d88a03..d88a42 uses the same light-chance
@@ -152,7 +155,7 @@ pub(crate) fn apply_record(
         && performer.key == target.key && !p.critical
         && crate::trinket_events::farm_death_effect(r)?;
     let resolved_skill = state.steam_qualification.is_some() && skill.is_some()
-        && matches!(dd_data::combat::text(r, "target")?, "performer" | "target" | "performer_group" | "performer_group_other");
+        && crate::effect_dispatch::actor_scope(dd_data::combat::text(r, "target")?);
     if !(resolved_skill || self_cost || monster_hit || mode_cost || attack_comment || actout_cost || dust_cost || equipment_cost)
         || target.hero.is_none()
         || inventory_chance.is_none() && r.params.iter().any(|p| !allowed.contains(&p.name.as_str())
@@ -166,6 +169,11 @@ pub(crate) fn apply_record(
     }
     let number = |name| crate::native_number::darkest(dd_data::combat::text(r, name)?);
     let raw = number("stress")?;
+    if raw <= 0.0 && state.steam_qualification.is_some() {
+        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
+            threshold: p.base_chance(r)?, accepted: false,
+            stress_before: None, stress_after: None, buff: None });
+    }
     if raw <= 0.0 {
         return Err("无法预测: nonpositive stress attack effect".into());
     }
@@ -175,11 +183,10 @@ pub(crate) fn apply_record(
     let chance = if let Some(chance) = inventory_chance {
         chance
     } else {
-        let base = number("chance")?;
         if equipment_cost || state.steam_qualification.is_some() && skill.is_some() {
             p.chance_in_context(&resolver, state, performer, target, skill, r)?
         } else {
-            base
+            p.base_chance(r)?
         }
     };
     let threshold = chance + resolver.critical_stress_light(state)?.stress_chance_increase as f32 / 100.0;

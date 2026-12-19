@@ -770,24 +770,9 @@ pub fn survive_hit(
     if count != 0 && !state.input_context.stop_at_settlement && !steam_route {
         return Err("无法预测: later survived Death-blow event lifecycle not aligned".into());
     }
-    let ignore_door = if native_hero && attacker.hero.is_some() {
-        let hero = attacker.hero.as_ref().unwrap();
-        let rank = hero.skills.iter().find(|entry| entry.id == skill.id).map(|entry| entry.trained_rank.to_string());
-        let doc = game.hero_document(&attacker.class)?;
-        let mut ignores = false;
-        for row in doc.records_keyed("combat_skill").filter(|row| {
-            dd_data::combat::text(row, "id") == Ok(skill.id.as_str())
-                && rank.as_deref().is_none_or(|rank| dd_data::combat::text(row, "level") == Ok(rank))
-        }) {
-            if row.param("ignore_deathsdoor").is_some() {
-                ignores |= crate::effects::flag(row, "ignore_deathsdoor")?;
-            }
-        }
-        ignores
-    } else {
-        crate::prepared_data::deathblow_ignores_door(game, &attacker.class, &skill.id)?
-    };
-    if ignore_door {
+    // In the live path the active skill record carries this flag, including
+    // rank and riposte variants. Looking up the ID again loses that choice.
+    if !native_hero && crate::prepared_data::deathblow_ignores_door(game, &attacker.class, &skill.id)? {
         return Err("无法预测: skill ignores Death-door resistance".into());
     }
     let chance = crate::combat_stats::Resolver::new(game)?
@@ -833,8 +818,14 @@ pub(crate) fn survive_actout_attack(
     attacker: &Actor,
     target: &Actor,
 ) -> Result<bool, String> {
-    // The act-out damage callback has a dealing actor and no skill argument.
-    // Only the unmodified attacker cache agrees with the contextless DOT gate.
+    // Act-out damage has a dealing actor without a selected skill.
+    if steam_route(state) {
+        require_active(state, game, target)?;
+        let count = crate::lifecycle::hero_deathblows_survived(state, target.key)?;
+        let chance = crate::combat_stats::Resolver::new(game)?
+            .actout_deathblow_threshold(state, attacker, target)?;
+        return roll_survival(state, target, count, chance, true, "Battle");
+    }
     if crate::combat_stats::Resolver::new(game)?.has_buff_stat(state, attacker, "deathblow_chance")? {
         return Err("无法预测: act-out attacker Death-blow modifier".into());
     }
@@ -887,12 +878,6 @@ pub fn recover(state: &mut BattleState, game: &GameData, target: &Actor) -> Resu
     recover_with_stream(state, game, target, "Battle", false)
 }
 
-pub(crate) fn recover_from_queued_critical_heal(
-    state: &mut BattleState, game: &GameData, target: &Actor,
-) -> Result<(), String> {
-    recover_with_stream(state, game, target, "Battle", true)
-}
-
 pub(crate) fn settle_queued_critical_recoveries(state: &mut BattleState, game: &GameData) -> Result<(), String> {
     for (key, heart) in state.input_context.queued_critical_recoveries.take().unwrap_or_default() {
         if let Some(target) = state.actors.iter().find(|actor| actor.key == key).cloned() {
@@ -902,7 +887,7 @@ pub(crate) fn settle_queued_critical_recoveries(state: &mut BattleState, game: &
     Ok(())
 }
 
-fn recover_with_stream(
+pub(crate) fn recover_with_stream(
     state: &mut BattleState, game: &GameData, target: &Actor, stream: &str, queued_critical: bool,
 ) -> Result<(), String> {
     if (target.key.side != Side::Heroes && !(steam_route(state) && target.hero.is_some()))

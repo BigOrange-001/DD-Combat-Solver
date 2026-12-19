@@ -274,23 +274,39 @@ fn authored_skill_id<'a>(state: &BattleState, brain: &Brain, id: &'a str) -> &'a
     }
 }
 
+fn tick_cooldowns(values: &mut BTreeMap<u32, u32>, selected: u32) -> bool {
+    let mut changed = false;
+    for (key, value) in values {
+        if *key != selected && *value > 0 {
+            *value -= 1;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[test]
+fn empty_selection_ticks_existing_cooldowns_without_installing_a_skill() {
+    let mut counts = BTreeMap::from([(1, 0), (4, 1), (7, 2)]);
+    assert!(tick_cooldowns(&mut counts, 0));
+    assert_eq!(counts, BTreeMap::from([(1, 0), (4, 0), (7, 1)]));
+    assert!(!tick_cooldowns(&mut counts, 7));
+    assert_eq!(counts[&7], 1);
+}
+
 pub(crate) fn update_cooldowns(
     state: &mut BattleState,
     actor: &Actor,
     mut values: BTreeMap<u32, u32>,
     selected: &str,
 ) -> Result<(), String> {
-    // 581e50 ->584010 runs after skill selection, before target selection.
+    // Update the cooldown after skill selection, before target selection.
     // 59f179 ->59f890 applies the same update when granting an override.
     // Existing non-selected positive entries decrement; the selected entry
     // then receives the class cooldown. Zero-valued map entries remain saved.
     let original = values.clone();
     let selected = dd_data::dson013::hash(selected);
-    for (key, value) in &mut values {
-        if *key != selected {
-            *value = value.saturating_sub(1);
-        }
-    }
+    tick_cooldowns(&mut values, selected);
     let brain = actor
         .definition
         .mechanics
@@ -1052,7 +1068,16 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
     if !brain.bonus_initiative_desires.is_empty() && !live_bonus {
         return Err("无法预测: Monster cooldown/bonus state".into());
     }
-    let cooldowns = cooldowns(state, &actor)?;
+    let mut cooldowns = cooldowns(state, &actor)?;
+    // The native -1 exit reaches the common cooldown update with hash zero.
+    // Only a failed skill selection gets this tick. A later failed target
+    // selection has already charged the chosen skill.
+    let no_skill = |state: &mut BattleState, counts: &mut BTreeMap<u32, u32>| {
+        if state.steam_qualification.is_some() && !authored_bonus_override && tick_cooldowns(counts, 0) {
+            save_cooldowns(state, &actor, counts)?;
+        }
+        Ok(None)
+    };
     let candidates = actor
         .definition
         .skills
@@ -1081,7 +1106,7 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
         .filter_map(|(i, t)| (!t.is_empty()).then_some(i))
         .collect::<Vec<_>>();
     if valid.is_empty() {
-        return Ok(None);
+        return no_skill(state, &mut cooldowns);
     }
     let mut weights = vec![0.0f32; valid.len()];
     // Native48280e initializes BrainClass+44 to1. Only an explicit source
@@ -1305,7 +1330,7 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
         }
         // SelectSkillIndex returns -1 without drawing when its weighted list is empty.
         if weights.iter().all(|weight| *weight <= 0.0) {
-            return Ok(None);
+            return no_skill(state, &mut cooldowns);
         }
         pick(state, &weights, "Monster skill weighted selection (581c13)")?
     };

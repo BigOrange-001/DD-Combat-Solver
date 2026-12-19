@@ -660,6 +660,7 @@ fn add_record(node: &mut Node, r: &Record) {
             | "performer_effects"
             | "target_effects"
             | "was_hit_performer_effects"
+            | "was_hit_target_effects"
             | "was_killed_other_monsters_effects"
             | "was_killed_by_hero_effects"
             | "capture_effects"
@@ -727,7 +728,7 @@ fn json_fields(node: &mut Node, prefix: &str, value: &Value) {
                         node.references.insert(format!("{kind}:{id}"));
                     }
                 }
-                if (key.ends_with("additional_effects") || key == "attack_additional_effect_ids")
+            if (key.ends_with("additional_effects") || key.ends_with("_additional_effect_ids"))
                     && let Some(values) = v.as_array()
                 {
                     for id in values.iter().filter_map(Value::as_str) {

@@ -448,28 +448,18 @@ pub(crate) fn steam_class_events(
         if raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")?
             && !seen.insert(value.text.clone()) { continue; }
         let scope = dd_data::combat::text(raw, "target")?;
-        let recipients = match scope {
-            "performer" | "global" => vec![performer],
-            "target" => vec![result.target],
-            "performer_group" | "performer_group_other" => state.actors.iter().filter(|actor|
-                actor.key.side == performer.side && (scope == "performer_group" || actor.key != performer))
-                .map(|actor| actor.key).collect(),
-            "target_group" | "target_enemy_group" => state.actors.iter().filter(|actor|
-                (actor.key.side == result.target.side) == (scope == "target_group"))
-                .map(|actor| actor.key).collect(),
-            _ if game.overlay.estimate_unmodeled => {
+        if !crate::effect_dispatch::actor_scope(scope) {
+            if game.overlay.estimate_unmodeled {
                 state.input_context.note_assumption(format!("{} 暴击效果 {} 的目标 {} 尚未建模", skill.id, value.text, scope));
                 continue;
             }
-            _ => return Err(format!("unsupported critical class target {scope}")),
-        };
-        let individual = raw.param("individual_target_actor_rolls").is_some() && crate::effects::flag(raw, "individual_target_actor_rolls")?;
-        for (index, recipient) in recipients.into_iter().enumerate() {
-            let pending = crate::effects::Pending { resolved_chance: None, individual_roll: individual && index > 0, name: value.text.clone(), performer, target: recipient,
-                roll: result.result.target_roll, critical: true, critical_multiplier: result.result.critical_multiplier };
-            if crate::effects::flag(raw, "queue")? { queued.push(pending); }
-            else { applied.push(crate::effects::apply(state, game, skill, &pending)?); }
+            return Err(format!("unsupported critical class target {scope}"));
         }
+        let pending = crate::effects::Pending { resolved_chance: None, individual_roll: false,
+            name: value.text.clone(), performer, target: result.target,
+            roll: result.result.target_roll, critical: true, critical_multiplier: result.result.critical_multiplier };
+        if crate::effects::flag(raw, "queue")? { queued.push(pending); }
+        else { applied.extend(crate::effect_dispatch::dispatch(state, game, skill, &pending, "Battle", true)?); }
     }
     Ok((applied, queued))
 }

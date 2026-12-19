@@ -17,17 +17,11 @@ pub(crate) fn equipment_attachment(raw: &Record) -> Result<bool, String> {
         && raw.params.iter().all(|param| fields.contains(&param.name.as_str())))
 }
 
-pub(crate) fn attach(
-    state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,
-)->Result<Applied,String>{
-    attach_record(state,game,skill,p,actor,target,game.effect_source(&p.name)?)
-}
-
 pub(crate) fn attach_record(
     state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,r:&Record,
 )->Result<Applied,String>{
     let allowed=["name","target","curio_result_type","chance","dotHpHeal","duration","on_hit","on_miss","queue",
-        "crit_doesnt_apply_to_roll","can_apply_on_death","apply_once"];
+        "crit_doesnt_apply_to_roll","can_apply_on_death","apply_once","buff_duration_type"];
     let monster = state.input_context.boss_rules()
         && actor.key.side == Side::Monsters && target.key.side == Side::Monsters
         && actor.hero.is_none() && target.hero.is_none();
@@ -80,8 +74,8 @@ pub(crate) fn attach_record(
         if !amount.is_finite() || !duration.is_finite() || !steam && duration<0.0 || duration>=i32::MAX as f32 {
             return Err("无法预测: restoration amount/duration outside native range".into());
         }
-        if amount>0.0 && duration>0.0 {
-            buff=Some(crate::buffs::restoration(state,actor,target,amount,duration as i32)?);
+        if (amount>0.0 || steam && amount<0.0) && duration>0.0 {
+            buff=Some(crate::buffs::hp_dot_record(state,actor,target,amount,duration as i32,36,r)?);
         }
     }
     Ok(Applied{name:p.name.clone(),target:target.key,cached_roll:p.roll,threshold,accepted,
@@ -107,5 +101,6 @@ pub(crate) fn tick(state:&mut BattleState,game:&GameData,actor:&Actor,amount:f32
     if actor.hero.is_some() && outcome.recovery_unavailable {
         crate::death_door::recover(state, game, actor)?;
     }
+    crate::hp_reaction011::after_heal(state, game, actor, &outcome)?;
     Ok(())
 }

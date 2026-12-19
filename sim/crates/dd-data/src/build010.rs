@@ -470,7 +470,7 @@ impl GameData {
             );
         }
         for b in &buffs {
-            for id in &b.activation.attack_additional_effect_ids {
+                for id in b.activation.skill_effect_ids() {
                 hero.mechanics
                     .extra_effects
                     .insert(id.clone(), self.effect(id)?);

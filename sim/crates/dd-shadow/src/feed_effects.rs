@@ -25,14 +25,14 @@ pub fn heal(
     p: &Pending,
     performer: &Actor,
     target: &Actor,
+    raw: &dd_data::darkest::Record,
+    stream: &str,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
     let hero_self=target.key.side==Side::Heroes;
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     let percent_heal = steam && raw.param("heal_percent").is_some() && raw.param("heal").is_none();
     let simple_hero_heal = steam && performer.hero.is_some() && target.hero.is_some()
-        && ["target", "performer", "performer_group", "performer_group_other"]
-            .contains(&dd_data::combat::text(raw, "target")?);
+        && crate::effect_dispatch::actor_scope(dd_data::combat::text(raw, "target")?);
     let default_hero_source = (simple_hero_heal || (state.input_context.boss_rules()
         || steam && performer.class == "abomination" && skill.id == "transform") && skill.tactical.continue_turn)
         && raw.param("source_heal_type").is_none();
@@ -69,9 +69,10 @@ pub fn heal(
             .params
             .iter()
             .any(|v| !allowed.contains(&v.name.as_str())
-                && !((hero_self || monster_source) && v.name == "source_heal_type")
+                && !((hero_self || monster_source || steam) && v.name == "source_heal_type")
                 && !(percent_heal && v.name == "heal_percent")
-                && !(simple_hero_heal && matches!(v.name.as_str(), "apply_once" | "crit_doesnt_apply_to_roll")))
+                && !(steam && matches!(v.name.as_str(), "apply_once" | "crit_doesnt_apply_to_roll" |
+                    "can_apply_on_death" | "can_apply_on_corpse")))
         || (hero_self && !simple_hero_heal && (skill.target.multi
             || !default_hero_source && dd_data::combat::text(raw,"source_heal_type")? != "hero_skill")))
         || pod_heal && (dd_data::combat::text(raw, "target")? != "target"
@@ -91,24 +92,22 @@ pub fn heal(
     if chance <= roll {
         return Ok(result(p, chance, false));
     }
-    let can_crit = match raw.param("can_crit_heal") {
-        None => true, //Effect4d8469 initializes+d0 to1.
-        Some(_) => match dd_data::combat::text(raw, "can_crit_heal")? {
-            "true" | "True" => true,
-            "false" | "False" => false,
-            _ => return Err("无法预测: invalid effect heal critical flag".into()),
-        },
-    };
+    // Initialize this effect flag, independently of the parent skill.
+    let can_crit = raw.param("can_crit_heal").is_none() || crate::effects::flag(raw, "can_crit_heal")?;
     let key = if percent_heal { "heal_percent" } else { "heal" };
     let amount = crate::native_number::darkest(dd_data::combat::text(raw, key)?)?;
-    if !amount.is_finite() || amount <= 0.0
-        || (if percent_heal { amount > 1.0 } else { amount.fract() != 0.0 || amount >= i32::MAX as f32 }) {
+    if !amount.is_finite() || !steam && (amount <= 0.0 || amount.fract() != 0.0 || amount >= i32::MAX as f32) {
         return Err("无法预测: invalid effect healing amount".into());
     }
+    // Gate on a strictly positive float, before
+    // receiving bonuses or a critical roll. Rounding is in the receiver.
+    if amount <= 0.0 { return Ok(result(p, chance, false)); }
     //4adc08->469520->Monster virtual198 (5de6c0). Source defaults to6,
     //`effect`, at4d8678; it is independent of the incoming attack's crit.
     let resolver=Resolver::new(game)?;
-    let source = dd_data::combat::text(raw, "source_heal_type").unwrap_or("effect");
+    let source = raw.param("source_heal_type").map(|_| dd_data::combat::text(raw, "source_heal_type"))
+        .transpose()?.unwrap_or("effect");
+    if steam { crate::combat_config::Config::registered()?.steam_heal(source)?; }
     let stats = if pod_heal {
         let received = resolver.effect_modifier(state, target, target, skill, "hp_heal_received_percent", source)?;
         crate::combat_stats::HealingStats {
@@ -130,25 +129,26 @@ pub fn heal(
     // The original passes the floating-point percent of the recipient's
     // maximum into the same heal routine, before applying heal modifiers.
     let raw_amount = if percent_heal { stats.maximum_hp * amount } else { amount };
-    let healed=crate::healing::apply_amount(
+    if !raw_amount.is_finite() { return Err("无法预测: nonfinite scaled effect heal".into()); }
+    let healed=crate::healing::apply_amount_with_stream(
         state,
         &game.rules,
         target,
         stats,
         raw_amount,
+        stream,
         format_args!("{}: original self actor effect heal", p.name),
     )?;
     if hero_self && healed.recovery_unavailable {
         if !steam {
             return Err("无法预测: self Hero effect heal recovery/critical stress not aligned".into());
         }
-        if simple_hero_heal && healed.critical_stress_roll.is_some() && crate::effects::flag(raw, "queue")? {
-            crate::death_door::recover_from_queued_critical_heal(state, game, target)?;
-        } else {
-            crate::death_door::recover(state, game, target)?;
-        }
+        let queued_critical = simple_hero_heal && healed.critical_stress_roll.is_some()
+            && crate::effects::flag(raw, "queue")?;
+        crate::death_door::recover_with_stream(state, game, target, stream, queued_critical)?;
     }
     if steam && hero_self {
+        crate::hp_reaction011::after_heal(state, game, target, &healed)?;
         crate::hp_reaction011::cleanup_actor(state, game, target)?;
     }
     let mut applied = result(p, chance, true);

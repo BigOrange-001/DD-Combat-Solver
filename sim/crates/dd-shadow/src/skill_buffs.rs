@@ -287,10 +287,22 @@ pub(crate) fn conditional_group_once(game: &GameData, skill: &Skill) -> Result<b
     instant(game.effect_source(&effect.name)?)
 }
 
+fn instant_source(effect: &Record) -> Result<u32, String> {
+    // Selection passes no caller override. This
+    // replaces template source 2 with the authored registered source.
+    if effect.param("buff_source_type").is_none() {
+        return Ok(2);
+    }
+    crate::steam_buff_registry::index(
+        crate::steam_buff_registry::SOURCES, text(effect, "buff_source_type")?,
+    )
+}
+
 fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>, String> {
     let allowed = ["name", "target", "skill_instant", "chance", "buff_ids", "on_hit", "on_miss",
         "queue", "duration", "buff_duration_type", "buff_is_clear_debuff_valid",
-        "apply_once", "curio_result_type", "has_description"];
+        "apply_once", "curio_result_type", "has_description", "buff_source_type",
+        "keyStatus", "monsterType"];
     if effect.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
         || text(effect, "target")? != "performer"
     {
@@ -304,6 +316,7 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         }
     }
     let ids = effect.param("buff_ids").ok_or("missing instant Buff IDs")?;
+    let source = instant_source(effect)?;
     let duration = effect.param("duration").map(|_| number(effect, "duration")).transpose()?;
     let effect_clock = effect.param("buff_duration_type").map(|_| text(effect, "buff_duration_type")).transpose()?;
     let effect_clear = if effect.param("buff_is_clear_debuff_valid").is_some() {
@@ -337,7 +350,9 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         let invert = bool_field("is_false_rule", false)?;
         let remove_inactive = bool_field("remove_if_not_active", false)?;
         let rule_data = &buff["rule_data"];
-        if buff.keys().any(|key| !keys.contains(&key.as_str()))
+        if buff.keys().any(|key| !keys.contains(&key.as_str())
+            && !(game.overlay.steam_28385 && key == "clear_buffs_on_rule_active"
+                && matches!(rule, 0 | 16) && buff.get(key).is_some_and(|ids| ids.is_array())))
             || rule_data.as_object().is_none_or(|fields| fields.len() != 2)
             || !game.overlay.steam_28385 && (rule_data["float"].as_f64() != Some(0.0) || rule_data["string"] != "")
             || remove_inactive && rule != 35
@@ -350,22 +365,24 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         // duration. Otherwise it copies the instant template's -1.
         let base = buff.get("duration").map(|value| value.as_i64().ok_or("invalid named duration"))
             .transpose()?.filter(|value| *value > 0).map_or(-1.0, |value| value as f32);
-        let effective = duration.filter(|value| *value != 0.0).unwrap_or(base);
+        let effective = duration.filter(|value| *value != 0.0 && stat != 88).unwrap_or(base);
+        if game.overlay.steam_28385 && effective.is_finite() && crate::named_buffs::skip_dot(stat, amount, effective) {
+            continue;
+        }
         if !effective.is_finite() || effective.fract() != 0.0 || effective < -1.0 || effective >= i32::MAX as f32 {
             return Err("无法预测: named instant Buff duration".into());
         }
-        let base_clock = if base > 0.0 {
-            buff.get("duration_type").map(|value| value.as_str().ok_or("invalid named Buff clock")).transpose()?
-        } else { None };
-        let clock = effect_clock.or(base_clock).unwrap_or("after_turn");
-        if !matches!(clock, "after_turn" | "before_turn" | "combat_end") {
+        let base_clock = buff.get("duration_type")
+            .map(|value| value.as_str().ok_or("invalid named Buff clock")).transpose()?;
+        let clock = crate::named_buffs::named_clock(effect_clock, base as i64, base_clock);
+        if !matches!(clock, "after_turn" | "before_turn" | "combat_end" | "quest_end" | "none") {
             return Err("无法预测: named instant Buff clock".into());
         }
         let subtype = buff["stat_sub_type"].as_str().ok_or("invalid named instant subtype")?;
         let text = rule_data["string"].as_str().ok_or("invalid named instant Buff rule text")?;
         let number = rule_data["float"].as_f64().map(|n| n as f32)
             .filter(|n| n.is_finite()).ok_or("invalid named instant Buff rule number")?;
-        let mut row = stat_buff_node(stat, subtype, amount, effective as i32, 2, rule, text);
+        let mut row = stat_buff_node(stat, subtype, amount, effective as i32, source, rule, text);
         row.at_mut("ruledata_number")?.set(float(number))?;
         row.at_mut("id")?.set(Value::String(id.text.clone()))?;
         row.at_mut("duration_type")?.set(Value::String(clock.into()))?;
@@ -422,6 +439,9 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
             "on_miss",
             "apply_once",
             "skill_instant",
+            "buff_source_type",
+            "buff_duration_type",
+            "buff_is_clear_debuff_valid",
         ];
         for p in &r.params {
             if !allowed.contains(&p.name.as_str())
@@ -475,6 +495,16 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
         } else {
             (0, "")
         };
+        let source = instant_source(r)?;
+        let clock = crate::named_buffs::named_clock(
+            r.param("buff_duration_type").map(|_| text(r, "buff_duration_type")).transpose()?,
+            -1, None,
+        );
+        if !matches!(clock, "after_turn" | "before_turn" | "combat_end" | "quest_end") {
+            return Err("无法预测: inline instant Buff clock".into());
+        }
+        let clearable = r.param("buff_is_clear_debuff_valid").is_none()
+            || crate::effects::flag(r, "buff_is_clear_debuff_valid")?;
         for (stat, add, multiply) in STATS {
             for (name, kind) in [(add, 2), (multiply, 3)] {
                 if r.param(name).is_none() {
@@ -482,9 +512,14 @@ fn templates(game: &GameData, skill: &Skill) -> Result<Vec<Node>, String> {
                 }
                 let amount = number(r, name)?;
                 if amount != 0.0 {
-                    out.push(stat_buff_node(
-                        kind, stat, amount, n as i32, 2, rule, ruletext,
-                    ));
+                    let mut row = stat_buff_node(kind, stat, amount, n as i32, source, rule, ruletext);
+                    if clock != "after_turn" {
+                        row.at_mut("duration_type")?.set(Value::String(clock.into()))?;
+                    }
+                    if !clearable {
+                        row.at_mut("is_clear_debuff_valid")?.set(Value::Bool(false))?;
+                    }
+                    out.push(row);
                 }
             }
         }
@@ -513,6 +548,29 @@ fn same_signature(a: &Node, b: &Node) -> Result<bool, String> {
 fn matches_retained(
     state: &BattleState, actor: &Actor, observed: &[Node], templates: &[Node],
 ) -> Result<bool, String> {
+    // A source override persists across source-2 removal. Never infer which
+    // skill was selected from an unrelated persistent Buff alone.
+    if templates.iter().any(|row| row.field("source") != Some(&Value::Uint32(2)))
+        && !state.input_context.retained_skills.contains_key(&actor.key)
+    {
+        return Ok(false);
+    }
+    if state.steam_qualification.is_some() && needs_separate_refresh(state, actor, templates)? {
+        // Recover the surviving source-2 rows, including self-clearing A -> B.
+        // Keep the original templates (and their GUID costs) for execution.
+        let mut projected = state.clone();
+        attach_refresh(&mut projected, actor, templates.to_vec())?;
+        let expected = source_two(projected.properties.buff_group(actor)?)?;
+        if observed.len() != expected.len() {
+            return Ok(false);
+        }
+        for (saved, row) in observed.iter().zip(&expected) {
+            if !same_signature(saved, row)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     let mut observed = observed.iter().peekable();
     let mut stealth = None;
     for row in templates {
@@ -580,7 +638,31 @@ fn source_two(group: &Node) -> Result<Vec<Node>, String> {
         })
         .collect()
 }
+fn needs_separate_refresh(
+    state: &BattleState, actor: &Actor, rows: &[Node],
+) -> Result<bool, String> {
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    Ok(rows.iter().any(|row| row.field("source") != Some(&Value::Uint32(2))
+        || state.clear_on_activation.has_list(row))
+        || state.properties.buff_rows(actor)?.iter()
+            .chain(state.live_runtime_buffs.get(&actor.key).into_iter().flatten())
+            .any(|row| state.clear_on_activation.has_list(row)))
+}
+
 fn attach_refresh(state: &mut BattleState, actor: &Actor, rows: Vec<Node>) -> Result<(), String> {
+    if state.steam_qualification.is_some() && needs_separate_refresh(state, actor, &rows)? {
+        // Remove source 2 before the first Effect. Insert
+        // each instance with refresh enabled, even if it removes itself.
+        attach_refresh(state, actor, Vec::new())?;
+        for row in rows {
+            let prior = crate::conditional_buffs::prior_stealth(state, actor)?;
+            crate::buffs::append_rows(state, actor, vec![row])?;
+            crate::conditional_buffs::refresh(state, actor, prior)?;
+        }
+        return Ok(());
+    }
     let path = format!("{}/buff_group", actor.actor_path);
     let mut group = state.properties.subtree(&actor.document, &path)?;
     if rows.is_empty() && source_two(&group)?.is_empty() {

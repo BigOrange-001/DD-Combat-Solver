@@ -21,9 +21,10 @@ impl ClearOnActivation {
             let hashes = names
                 .iter()
                 .map(|name| {
-                    name.as_str()
-                        .map(hash)
-                        .ok_or("invalid native clear-on-rule Buff ID")
+                    let id = name.as_str().ok_or("invalid native clear-on-rule Buff ID")?;
+                    // Store a NUL-terminated 64-byte array per target.
+                    let bytes = id.split('\0').next().unwrap_or_default().as_bytes();
+                    Ok::<_, &str>(dd_data::dson013::hash_bytes(&bytes[..bytes.len().min(63)]))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if !hashes.is_empty() {
@@ -32,6 +33,69 @@ impl ClearOnActivation {
         }
         Ok(Self(entries))
     }
+
+    pub(crate) fn has_list(&self, row: &Node) -> bool {
+        matches!(row.field("id"), Some(Value::String(id)) if self.0.contains_key(id))
+    }
+
+    fn collect(&self, row: &Node, formation_mask: u32, clear: &mut BTreeSet<u32>) -> Result<(), String> {
+        let Some(ids) = self.0.get(buff_name(row)?) else {
+            return Ok(());
+        };
+        let active = match row.at("rule")?.value()? {
+            Value::Uint32(0) => true, // Apply ordinary inversion below.
+            Value::Uint32(16) => {
+                // Read the first occupied rank, or -1 when absent.
+                let rank = if formation_mask == 0 { -1 } else { formation_mask.trailing_zeros() as i32 };
+                let Value::Float32 { bits, .. } = row.at("ruledata_number")?.value()? else {
+                    return Err("invalid native Buff rank operand".into());
+                };
+                rank == f32::from_bits(*bits) as i32
+            }
+            _ => return Err("无法预测: clear-on-active Buff rule".into()),
+        };
+        let Value::Bool(invert) = row.at("is_false_rule")?.value()? else {
+            return Err("invalid native Buff rule inversion".into());
+        };
+        if active ^ *invert {
+            clear.extend(ids.iter().copied());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn collect_all_active_clear_lists_before_removing_any_rows() {
+    let mut rules = ClearOnActivation::default();
+    rules.0.insert("A".into(), vec![hash("A"), hash("B")]);
+    rules.0.insert("B".into(), vec![hash("C")]);
+    let make = |id: &str| {
+        let mut row = crate::skill_buffs::stat_buff_node(2, "speed_rating", 0.0, 2, 1, 0, "");
+        row.at_mut("id").unwrap().set(Value::String(id.into())).unwrap();
+        row
+    };
+    let run = |input: &[&str]| {
+        let mut rows = Vec::new();
+        for id in input {
+            rows.push(make(id));
+            let mut clear = BTreeSet::new();
+            for row in &rows {
+                rules.collect(row, 1, &mut clear).unwrap();
+            }
+            rows.retain(|row| !clear.contains(&hash(buff_name(row).unwrap())));
+        }
+        rows.iter().map(|r| buff_name(r).unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(run(&["B", "A", "B"]), ["B"]);
+    assert!(run(&["B", "A"]).is_empty());
+    let mut inverted = make("A");
+    inverted.at_mut("is_false_rule").unwrap().set(Value::Bool(true)).unwrap();
+    let mut clear = BTreeSet::new();
+    rules.collect(&inverted, 1, &mut clear).unwrap();
+    assert!(clear.is_empty());
+    rules.collect(&make("A"), 1, &mut clear).unwrap();
+    rules.collect(&make("B"), 1, &mut clear).unwrap();
+    assert!(clear.contains(&hash("C")));
 }
 
 pub(crate) fn consumes_on_activation(game: &GameData, id: &str) -> bool {
@@ -164,28 +228,10 @@ pub(crate) fn refresh(
     let mut dependent = false;
     for row in rows {
         dependent |= stealth_gated(row)?;
-        let Some(ids) = state.clear_on_activation.0.get(buff_name(row)?) else {
-            continue;
-        };
-        // 47a135 checks the actor's first occupied rank, or -1 for no rank.
-        // All currently authored clear-on-active rows use this rule.
-        if row.at("rule")?.value()? != &Value::Uint32(16) {
-            return Err("无法预测: clear-on-active Buff rule".into());
-        }
-        let rank = if actor.formation_mask == 0 {
-            -1
-        } else {
-            actor.formation_mask.trailing_zeros() as i32
-        };
-        let Value::Float32 { bits, .. } = row.at("ruledata_number")?.value()? else {
-            return Err("invalid native Buff rank operand".into());
-        };
-        let Value::Bool(invert) = row.at("is_false_rule")?.value()? else {
-            return Err("invalid native Buff rule inversion".into());
-        };
-        if (rank == f32::from_bits(*bits) as i32) ^ *invert {
-            clear.extend(ids.iter().copied());
-        }
+        state.clear_on_activation.collect(row, actor.formation_mask, &mut clear)?;
+    }
+    for row in state.live_runtime_buffs.get(&actor.key).into_iter().flatten() {
+        state.clear_on_activation.collect(row, actor.formation_mask, &mut clear)?;
     }
     if dependent && previous_stealth.is_none() {
         previous_stealth = Some(stealth_from_rows(rows)?);

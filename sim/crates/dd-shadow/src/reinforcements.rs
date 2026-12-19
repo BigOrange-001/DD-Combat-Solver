@@ -237,7 +237,6 @@ pub(crate) fn corpse_bonus_summon(
 pub(crate) fn skill_summon(
     state: &mut BattleState, game: &GameData, skill: &dd_data::combat::Skill,
     pending: &crate::effects::Pending,
-    spawn_effects: &mut Vec<crate::effects::Pending>,
 ) -> Result<crate::effects::Applied, String> {
     let effect = game.effect_source(&pending.name)?;
     let allowed = ["name", "target", "chance", "summon_count", "summon_can_spawn_loot",
@@ -279,7 +278,7 @@ pub(crate) fn skill_summon(
     let chance = crate::native_number::darkest(text("chance")?)?;
     let accepted = chance > pending.roll;
     if accepted && (cocoon_refill || general_summon && !tentacle_wave) {
-        summon_many(state, game, pending.performer, effect, summon_count, cocoon_refill, spawn_effects)?;
+        summon_many(state, game, pending.performer, effect, summon_count, cocoon_refill, Some(skill))?;
     } else if accepted && tentacle_wave {
         let classes = &effect.param("summon_monsters").ok_or("summon class table absent")?.values;
         let [class] = classes.as_slice() else {
@@ -534,7 +533,7 @@ fn skill_spawn(
 pub(crate) fn summon_many(
     state: &mut BattleState, game: &GameData, performer: ActorKey,
     raw: &dd_data::darkest::Record, count: usize, defer_monster_ranks: bool,
-    spawn_effects: &mut Vec<crate::effects::Pending>,
+    skill: Option<&dd_data::combat::Skill>,
 ) -> Result<(), String> {
     let column = |name| raw.param(name).map(|param| param.values.as_slice());
     let classes = column("summon_monsters").ok_or("summon class table missing")?;
@@ -670,9 +669,6 @@ pub(crate) fn summon_many(
         } else {
             store_enemies(state, actors)?;
         }
-        if state.steam_qualification.is_some() {
-            crate::monster_spawn::plan_spawn_effects(state, game, key, spawn_effects)?;
-        }
         if let Some(roll) = initiative {
             add_summon_initiative_for(state, game, key, roll)?;
         } else if roll_requested && state.steam_qualification.is_some() {
@@ -680,6 +676,9 @@ pub(crate) fn summon_many(
             // initiative generation and queue sorting. Zero turns skip
             // the draws and slot creation, but still run the sort.
             crate::initiative::sort_after_summon(state)?;
+        }
+        if state.steam_qualification.is_some() {
+            crate::monster_spawn::apply_spawn_effects(state, game, key, skill)?;
         }
     }
     Ok(())

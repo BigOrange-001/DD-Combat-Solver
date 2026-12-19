@@ -21,6 +21,7 @@ pub mod host_rules012;
 pub mod initial013;
 pub mod items;
 pub mod library;
+mod steam_rows;
 pub mod lifecycle;
 pub mod lighting;
 pub mod mechanics;

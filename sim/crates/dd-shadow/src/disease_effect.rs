@@ -159,6 +159,21 @@ pub fn passive_constructor_prefix(
     Ok(minimum + offset)
 }
 
+fn disease_resisted(
+    forced_passed: bool, check: impl FnOnce() -> Result<(f32, f32), String>,
+) -> Result<bool, String> {
+    if forced_passed { return Ok(false); }
+    let (resistance, adjusted_roll) = check()?;
+    Ok(resistance >= adjusted_roll)
+}
+
+#[test]
+fn forced_disease_skips_only_the_second_resistance_check() {
+    assert!(!disease_resisted(true, || panic!("unexpected Rules draw")).unwrap());
+    assert!(disease_resisted(false, || Ok((0.25, 0.25))).unwrap());
+    assert!(!disease_resisted(false, || Ok((0.25, 0.5))).unwrap());
+}
+
 fn incompatibilities(definition: &serde_json::Value) -> Result<&[serde_json::Value], String> {
     definition["incompatible_quirks"].as_array().map(Vec::as_slice)
         .ok_or_else(|| "disease incompatibilities missing".into())
@@ -289,7 +304,7 @@ fn clamp_hero_hp_to_derived_maximum(
 /// replaceable conflicts, and only then rolls resistance and capacity.
 fn apply_steam_disease(
     state: &mut BattleState, game: &GameData, target: &Actor, disease: &str,
-    critical: bool, mut result: Applied,
+    critical: bool, forced_passed: bool, mut result: Applied,
 ) -> Result<Applied, String> {
     let resolver = Resolver::new(game)?;
     let path = format!("{}/quirks", target.path);
@@ -330,11 +345,13 @@ fn apply_steam_disease(
         state.properties.replace_subtree(&target.document, &path, quirks.clone())?;
     }
 
-    // AddQuirk's resistance argument still draws for a named non-disease,
-    // but the positive and negative quirk branches initialize resistance to zero.
-    let resistance = if is_disease { resolver.disease_resistance(state, target)? } else { 0.0 };
-    let bonus = if critical { game.rules.effect_crit_disease_resist_roll_mod as f32 } else { 0.0 };
-    if resistance >= draw_resistance(state, &result)? + bonus {
+    // Pass the same flag for random and named classes.
+    // Skip only this draw, after selection and conflict removal.
+    if disease_resisted(forced_passed, || {
+        let resistance = if is_disease { resolver.disease_resistance(state, target)? } else { 0.0 };
+        let bonus = if critical { game.rules.effect_crit_disease_resist_roll_mod as f32 } else { 0.0 };
+        Ok((resistance, draw_resistance(state, &result)? + bonus))
+    })? {
         return Ok(result);
     }
 
@@ -495,14 +512,21 @@ fn draw_resistance(state: &mut BattleState, result: &Applied) -> Result<f32, Str
 }
 
 pub fn apply(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending, performer: &Actor, target: &Actor,
+) -> Result<Applied, String> {
+    apply_record(state, game, skill, p, performer, target, game.effect_source(&p.name)?, false)
+}
+
+pub(crate) fn apply_record(
     state: &mut BattleState,
     game: &GameData,
     skill: &Skill,
     p: &Pending,
     performer: &Actor,
     target: &Actor,
+    raw: &dd_data::darkest::Record,
+    forced_passed: bool,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
     let allowed = [
         "name",
         "target",
@@ -542,7 +566,7 @@ pub fn apply(
     {
         return Err("无法预测: disease effect shape/critical branch not aligned".into());
     }
-    let chance = crate::native_number::darkest(dd_data::combat::text(raw, "chance")?)?;
+    let chance = p.base_chance(raw)?;
     if !chance.is_finite() || !p.roll.is_finite() {
         return Err("无法预测: nonfinite disease chance/roll".into());
     }
@@ -556,14 +580,16 @@ pub fn apply(
         stress_after: None,
         buff: None,
     };
-    //4abf69 uses strict chance>cached result, without another chance draw.
-    let modified_roll = p.critical && (gnaw || steam && !crate::effects::flag(raw, "crit_doesnt_apply_to_roll")?);
-    let roll = if modified_roll { p.roll + game.rules.effect_crit_roll_mod as f32 } else { p.roll };
+    // The first comparison is strict and uses the shared Effect roll.
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
     if chance <= roll {
         return Ok(result);
     }
     if steam {
-        return apply_steam_disease(state, game, target, disease, p.critical, result);
+        return apply_steam_disease(state, game, target, disease, p.critical, forced_passed, result);
+    }
+    if forced_passed {
+        return Err("无法预测: forced disease insertion without Steam route state".into());
     }
     // Linux EffectApplyInternal tests the cached chance before reading the
     // critical disease-resistance bonus or entering any disease pool. The

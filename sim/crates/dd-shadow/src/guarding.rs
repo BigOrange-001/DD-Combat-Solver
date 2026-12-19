@@ -242,11 +242,13 @@ pub(crate) fn targets(state:&BattleState,game:&GameData,actor:&Actor,skill:&Skil
         require_plain_guard_stats(state,target)?;keys.push(target.key);
     }Ok(keys)
 }
-pub(crate) fn apply(state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,performer:&Actor,target:&Actor)->Result<Applied,String>{
-    let r=game.effect_source(&p.name)?;
+pub(crate) fn apply(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    performer: &Actor, target: &Actor, r: &dd_data::darkest::Record,
+) -> Result<Applied, String> {
     let allowed=["name","target","curio_result_type","chance","guard","clearguarding","clearguarded",
         "on_hit","on_miss","duration","has_description","queue","apply_once","can_apply_on_death","can_apply_on_corpse",
-        "affliction_blockable_chance","virtue_blockable_chance","swap_source_and_target"];
+        "affliction_blockable_chance","virtue_blockable_chance","swap_source_and_target","crit_doesnt_apply_to_roll"];
     if r.params.iter().any(|x|!allowed.contains(&x.name.as_str())){
         return Err("无法预测: combined/critical guard operation".into());
     }
@@ -307,10 +309,10 @@ pub(crate) fn apply(state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pendin
             buff=crate::buffs::append_rows(state,target,vec![row])?.into_iter().next();accepted=true;
         }
     }
-    //4ac742/4ac75f/4ac7b9 do not test the cached effect chance for these
-    //operations. The shared trait gate was already evaluated by effects.
+    // No ordinary chance roll here. The shared trait and
+    // forced resistance gates have already run on the swapped recipient.
     Ok(Applied{name:p.name.clone(),target:p.target,cached_roll:p.roll,
-        threshold:if r.param("chance").is_some(){number("chance")?}else{1.0},accepted,
+        threshold:p.base_chance(r)?,accepted,
         stress_before:None,stress_after:None,buff})
 }
 

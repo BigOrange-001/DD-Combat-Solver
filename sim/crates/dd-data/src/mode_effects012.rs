@@ -35,6 +35,24 @@ pub const IDS: [&str; 26] = [
     "Heart Bleed",
     "Heart Blight",
 ];
+// Stock difficulty choices concern the stock file only. Steam patches sharing
+// this path participate in the ordinary Effect merge and are selected by name.
+fn stock_file(overlay: &Overlay, path: &str) -> Result<Option<Vec<u8>>> {
+    if !overlay.steam_28385 || overlay.mod_priority(path) == 0 {
+        return overlay.read(path).map(Some);
+    }
+    let mut bytes = None;
+    for layer in overlay.sources(path) {
+        if overlay.layers[layer].id.starts_with("mod:") { continue; }
+        let next = overlay.read_combat_source(path, layer)?;
+        if bytes.as_ref().is_some_and(|old| old != &next) {
+            return Err(format!("unresolved stock file conflict {path}"));
+        }
+        bytes = Some(next);
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn select(overlay: &Overlay) -> Result<BTreeMap<String, Record>> {
     let result = BTreeMap::new();
     if overlay
@@ -52,7 +70,7 @@ pub(crate) fn select(overlay: &Overlay) -> Result<BTreeMap<String, Record>> {
     if !overlay.paths.contains_key(path) {
         return Ok(result);
     }
-    let bytes = overlay.read(path)?;
+    let Some(bytes) = stock_file(overlay, path)? else { return Ok(result); };
     let d = crate::darkest::parse_str(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?);
     if !d.warnings.is_empty() {
         return Err("mode effect source contains parse warnings".into());
@@ -71,7 +89,7 @@ pub(crate) fn summon_table_copies(
     {
         return Ok(copies);
     }
-    let bytes = overlay.read(path)?;
+    let Some(bytes) = stock_file(overlay, path)? else { return Ok(copies); };
     let base = crate::darkest::parse_str(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?);
     for (name, selected) in mode.iter().filter(|(_, row)| row.param("summon_monsters").is_some()) {
         let mut count = 1;

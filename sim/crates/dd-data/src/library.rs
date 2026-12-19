@@ -189,6 +189,9 @@ pub fn effects_with_modes(overlay: &Overlay, include_mode_effects: bool) -> Resu
 }
 pub(crate) fn effects_and_mod_names(overlay: &Overlay, include_mode_effects: bool)
     -> Result<(Document, std::collections::BTreeSet<String>)> {
+    if overlay.steam_28385 && !overlay.mod_layers.is_empty() {
+        return steam_effects(overlay, include_mode_effects);
+    }
     let mut result = Document {
         records: vec![],
         warnings: vec![],
@@ -223,6 +226,55 @@ pub(crate) fn effects_and_mod_names(overlay: &Overlay, include_mode_effects: boo
     }
     Ok((result, priorities.into_keys().collect()))
 }
+// The Steam file enumerator feeds every header into the same Effect library.
+// Keep the historical stock/DLC selections for names no mod touches.
+fn steam_effects(overlay: &Overlay, include_mode_effects: bool)
+    -> Result<(Document, std::collections::BTreeSet<String>)> {
+    let mut files = Vec::new();
+    for path in overlay.combat_files("effects/", ".effects.darkest") {
+        if !include_mode_effects && path.ends_with("/mode.effects.darkest") { continue; }
+        for layer in overlay.sources(&path) {
+            files.push((layer, path.clone()));
+        }
+    }
+    // read_mod_layers mounts the lowest priority first. File names only
+    // break ties within a layer; do not sort all mods together by filename.
+    files.sort_by_cached_key(|(layer, path)| (*layer, path.to_ascii_lowercase()));
+    let mut by_id = BTreeMap::<String, Vec<Record>>::new();
+    let mut order = Vec::new();
+    let mut patched = std::collections::BTreeSet::new();
+    for (layer, path) in files {
+        let bytes = overlay.read_combat_source(&path, layer)?;
+        let is_mod = overlay.layers[layer].id.starts_with("mod:");
+        for mut row in parse_document(&bytes, &path)?.records {
+            let id = text(&row, "name")?.to_owned();
+            if is_mod { patched.insert(id.clone()); }
+            crate::steam_rows::effect_header(&mut row)?;
+            let rows = by_id.entry(id.clone()).or_default();
+            if rows.is_empty() { order.push(id); }
+            rows.push(row);
+        }
+    }
+    let mut result = Document { records: vec![], warnings: vec![] };
+    for id in order {
+        let rows = by_id.remove(&id).expect("first occurrence recorded once");
+        if rows.len() > 1 && patched.contains(&id) {
+            let mut combined = rows[0].clone();
+            if rows[1..].iter().all(|row| crate::steam_rows::merge_effect(&mut combined, row)) {
+                result.records.push(combined);
+                continue;
+            }
+        }
+        let start = result.records.len();
+        for row in rows {
+            if !result.records[start..].iter().any(|old| same_record(old, &row)) {
+                result.records.push(row);
+            }
+        }
+    }
+    Ok((result, patched))
+}
+
 pub(crate) fn unit_path(path: &str, heroes: bool) -> Result<(&str, &str)> {
     let parts: Vec<_> = path.split('/').collect();
     let (family, id, file) = match parts.as_slice() {
@@ -249,6 +301,9 @@ pub fn units(overlay: &Overlay, heroes: bool) -> Result<BTreeMap<String, Vec<Doc
         let (_, id) = unit_path(&path, heroes)?;
         for bytes in overlay.read_versions(&path)? {
             let mut d = parse_document(&bytes, &path)?;
+            if overlay.steam_28385 {
+                crate::steam_rows::skills(&mut d, heroes, overlay.mod_priority(&path) > 0)?;
+            }
             if overlay.steam_28385 && !heroes {
                 // A parameterless declaration installs no replacement target.
                 d.records.retain(|row| row.key != "death_class" || !row.params.is_empty());

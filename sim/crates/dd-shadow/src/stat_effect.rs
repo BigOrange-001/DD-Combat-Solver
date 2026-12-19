@@ -18,6 +18,76 @@ pub(crate) fn inline_combat_stat_field(field: &str) -> bool {
         .is_some_and(|stat| INLINE_COMBAT_STATS.contains(&stat))
 }
 
+// Use the current sides of both actors while controlled,
+// then check the authored target category.
+fn debuff_selector(scope: &str) -> bool {
+    matches!(scope, "target" | "target_group" | "target_adjacent_random"
+        | "target_adjacent_front" | "target_adjacent_behind" | "target_adjacents")
+}
+
+fn on_hero_side(state: &BattleState, actor: &Actor) -> Result<bool, String> {
+    let field = |name| state.properties.value(&actor.document, &format!("{}/{name}", actor.actor_path));
+    match (field("controlling_actor_guid")?, field("controlling_duration")?) {
+        (crate::native_schema::Value::Uint32(guid), crate::native_schema::Value::Uint32(duration)) =>
+            Ok(actor.hero.is_some() != (*guid != 0 && *duration > 0)),
+        _ => Err("无法预测: invalid Buff recipient control state".into()),
+    }
+}
+
+fn buff_passes(resisted: bool, threshold: f32, roll: f32) -> bool {
+    if resisted { threshold >= roll } else { threshold > roll }
+}
+
+#[cfg(test)]
+mod buff_probability_cases {
+    use super::{buff_passes, debuff_selector};
+
+    #[test]
+    fn target_mask_is_distinct_from_the_recipient_side() {
+        for scope in ["target", "target_group", "target_adjacent_random", "target_adjacent_front",
+            "target_adjacent_behind", "target_adjacents"] {
+            assert!(debuff_selector(scope), "{scope}");
+        }
+        for scope in ["performer", "target_enemy_random", "target_group_other", "target_enemy_group",
+            "target_enemy_rank", "target_hero_random"] {
+            assert!(!debuff_selector(scope), "{scope}");
+        }
+    }
+
+    #[test]
+    fn equality_accepts_only_the_resistance_branch() {
+        assert!(buff_passes(true, 0.5, 0.5));
+        assert!(!buff_passes(false, 0.5, 0.5));
+        assert!(!buff_passes(true, 0.5, f32::from_bits(0.5f32.to_bits() + 1)));
+        assert!(buff_passes(false, -1.0, f32::MIN));
+    }
+}
+
+/// Called only for a nonempty named list, a nonzero stat type or a
+/// positive combat_stat_buff. The common force-resist gate ran earlier.
+pub(crate) fn steam_buff_gate(
+    resolver: &Resolver<'_>, state: &BattleState, performer: &Actor, target: &Actor,
+    skill: Option<&Skill>, p: &Pending, raw: &Record, roll: f32,
+) -> Result<(f32, bool), String> {
+    let resisted = debuff_selector(dd_data::combat::text(raw, "target")?)
+        && performer.key != target.key && on_hero_side(state, performer)? != on_hero_side(state, target)?;
+    let mut threshold = p.chance_in_context(resolver, state, performer, target, skill, raw)?;
+    if resisted {
+        let (bonus, resistance) = match skill {
+            Some(skill) => (
+                resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?,
+                resolver.effect_resistance(state, performer, target, skill, "debuff")?,
+            ),
+            None => (
+                resolver.stat_without_skill(state, performer, Some(target), "debuff_chance", "")?,
+                resolver.effect_resistance_without_skill(state, performer, target, "debuff")?,
+            ),
+        };
+        threshold = (threshold + bonus) - resistance;
+    }
+    Ok((threshold, buff_passes(resisted, threshold, roll)))
+}
+
 fn inline_stat_rows(
     raw: &Record, duration: i32, duration_type: &str, clear: bool,
 ) -> Result<Vec<crate::native_tree::Node>, String> {
@@ -125,16 +195,22 @@ pub(crate) fn steam_hero_positive_stats(
 /// at4aa9a6 is replaced by inline combat-stat duration4 at4aac24/4aac79
 /// when no Effect duration override is present; normal upkeep follows.
 pub(crate) fn positive_stats(
-    state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,
+    state:&mut BattleState,game:&GameData,skill:&Skill,p:&Pending,actor:&Actor,target:&Actor,raw:&Record,
 )->Result<Applied,String>{
-    positive_stats_with_skill(state, game, Some(skill), p, actor, target)
+    positive_stats_record(state, game, Some(skill), p, actor, target, raw)
 }
 
 pub(crate) fn positive_stats_with_skill(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
     p: &Pending, actor: &Actor, target: &Actor,
 ) -> Result<Applied, String> {
-    let raw=game.effect_source(&p.name)?;
+    positive_stats_record(state, game, skill, p, actor, target, game.effect_source(&p.name)?)
+}
+
+fn positive_stats_record(
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
+    p: &Pending, actor: &Actor, target: &Actor, raw: &Record,
+) -> Result<Applied, String> {
     let allowed=["name","target","curio_result_type","chance","combat_stat_buff",
         "duration","buff_duration_type","on_hit","on_miss","apply_once","queue",
         "can_apply_on_death", "speed_rating", "crit_doesnt_apply_to_roll"];
@@ -185,13 +261,17 @@ pub(crate) fn positive_stats_with_skill(
     }
     let head_prep = state.input_context.stop_at_settlement && p.name == "Statue head prep buff"
         && actor.key == target.key && actor.definition.mechanics.family == "statue_head";
-    let mut threshold = if head_prep && raw.param("chance").is_none() { 1.0 } else { number("chance")? };
-    let mut roll = p.roll;
-    if steam_friendly && let Some(skill) = skill {
-        threshold = p.chance_in_context(&resolver, state, actor, target, Some(skill), raw)?;
-        roll = crate::effects::adjusted_roll(game, raw, p)?;
-    }
-    let accepted = threshold > roll;
+    let (threshold, accepted) = if state.steam_qualification.is_some() && skill.is_some() {
+        let roll = crate::effects::adjusted_roll(game, raw, p)?;
+        if crate::effects::target_excludes_buffs(state, target) {
+            (p.base_chance(raw)?, false)
+        } else {
+            steam_buff_gate(&resolver, state, actor, target, skill, p, raw, roll)?
+        }
+    } else {
+        let chance = if head_prep && raw.param("chance").is_none() { 1.0 } else { number("chance")? };
+        (chance, chance > p.roll)
+    };
     // Windows72490 registers both native stat kinds2/3 with the critical
     // duration flag disabled. Critical hits still use this same positive
     // strict chance test and unchanged duration, not a new multiplier draw.
@@ -224,8 +304,8 @@ pub(crate) fn positive_stats_with_skill(
     let mut mark = None;
     if accepted {
         if tag {
-            mark = crate::status_effect::apply(state, game,
-                skill.ok_or("无法预测: compound stat effect without skill")?, p, actor, target)?.buff;
+            mark = crate::status_effect::apply_record(state, game,
+                skill.ok_or("无法预测: compound stat effect without skill")?, p, actor, target, raw)?.buff;
         }
         if cure && !steam_friendly {
             let group = state.properties.subtree(&target.document, &format!("{}/buff_group", target.actor_path))?;
@@ -267,15 +347,12 @@ pub(crate) fn steam_typed_buff(
     let amount = number("buff_amount")?;
     let subtype = text("buff_sub_type").unwrap_or("");
     let resolver = Resolver::new(game)?;
-    let opposing = performer.key.side != target.key.side;
-    let base = if raw.param("chance").is_some() { number("chance")? } else { 1.0 };
-    let mut threshold = resolver.effect_chance(state, performer, target, skill, &p.name, base)?;
-    if opposing {
-        threshold = (threshold + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
-            - resolver.effect_resistance(state, performer, target, skill, "debuff")?;
-    }
     let roll = crate::effects::adjusted_roll(game, raw, p)?;
-    let accepted = !target.is_corpse() && if opposing { threshold >= roll } else { threshold > roll };
+    let (threshold, accepted) = if crate::effects::target_excludes_buffs(state, target) {
+        (p.base_chance(raw)?, false)
+    } else {
+        steam_buff_gate(&resolver, state, performer, target, Some(skill), p, raw, roll)?
+    };
     let mut first = None;
     if accepted {
         let duration = raw.param("duration").map(|_| number("duration")).transpose()?.unwrap_or(3.0);
@@ -443,14 +520,20 @@ pub(crate) fn received_critical(
 }
 
 pub fn apply(
+    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending, performer: &Actor, target: &Actor,
+) -> Result<Applied, String> {
+    apply_record(state, game, skill, p, performer, target, game.effect_source(&p.name)?)
+}
+
+pub(crate) fn apply_record(
     state: &mut BattleState,
     game: &GameData,
     skill: &Skill,
     p: &Pending,
     performer: &Actor,
     target: &Actor,
+    raw: &Record,
 ) -> Result<Applied, String> {
-    let raw = game.effect_source(&p.name)?;
     let allowed = [
         "name",
         "target",
@@ -476,8 +559,8 @@ pub fn apply(
         && (performer.key.side == Side::Heroes || state.input_context.stop_at_settlement
             || steam)
         && dd_data::combat::text(raw, "target")? == "performer";
-    // The native combat path treats opposing all-negative inline stats as
-    // debuffs even when the presentation string is "positive".
+    // Keep the legacy layout guards for compound effects. Steam's ordinary
+    // inline stat gate does not inspect the sign or curio presentation.
     let values=stats.iter().flat_map(|stat|[format!("{stat}_add"),format!("{stat}_multiply")])
         .filter(|key|raw.param(key).is_some()).map(|key|number(&key)).collect::<Result<Vec<_>,_>>()?;
     let only_negative = !values.is_empty() && values.iter().all(|n| n.is_finite() && *n <= 0.0)
@@ -500,14 +583,21 @@ pub fn apply(
         && performer.key.side == Side::Monsters && target.key.side == Side::Heroes
         && curio_result == Some("positive")
         && number("defense_rating_add").is_ok_and(|amount| amount < 0.0);
-    if (!self_debuff && !allied_debuff && (performer.key.side == target.key.side
+    let scope = dd_data::combat::text(raw, "target")?;
+    let ordinary_steam = steam && !values.is_empty()
+        && raw.param("tag").is_none() && raw.param("stress").is_none()
+        && (matches!(scope, "target" | "target_group" | "target_group_other"
+            | "target_enemy_group" | "target_enemy_rank" | "performer_group" | "performer_group_other")
+            || dd_data::combat::steam_adjacent_target(scope) || dd_data::combat::steam_random_effect_target(scope));
+    if !ordinary_steam && ((!self_debuff && !allied_debuff && (performer.key.side == target.key.side
         || dd_data::combat::text(raw,"target")?!="target"))
         || curio_result != Some("negative")
-            && !omitted_negative && !steam_hostile_debuff && !legacy_hostile && !hostile_positive
+            && !omitted_negative && !steam_hostile_debuff && !legacy_hostile && !hostile_positive)
         || number("combat_stat_buff")? != 1.0
         || raw.params.iter().any(|v| {
             !allowed.contains(&v.name.as_str()) && !(tag && v.name == "tag")
                 && !(stress && v.name == "stress")
+                && !(steam && v.name == "crit_doesnt_apply_to_roll")
                 // Effect's Steam inline-stat loader registers .speed_rating_add
                 // and .crit_chance_add, which are distinct from these asset tokens.
                 && !(state.input_context.boss_rules() && matches!(v.name.as_str(), "speed_rating" | "critical_rating"))
@@ -524,42 +614,35 @@ pub fn apply(
     // The shared inline/named Buff branch excludes actual Monster corpses.
     if crate::effects::target_excludes_buffs(state, target) {
         return Ok(Applied{name:p.name.clone(),target:target.key,cached_roll:p.roll,
-            threshold:number("chance")?,accepted:false,stress_before:None,stress_after:None,buff:None});
+            threshold:p.base_chance(raw)?,accepted:false,stress_before:None,stress_after:None,buff:None});
     }
     let resolver = Resolver::new(game)?;
     if !steam {
         resolver.require_unmodified_buff_duration(state, target)?;
         resolver.require_unmodified_buff_duration(state, performer)?;
     }
-    let mut chance=if self_debuff && raw.param("chance").is_none(){1.0}else{number("chance")?};
-    if steam && (!self_debuff || self_target) {
-        chance += resolver.effect_modifier(state, performer, target, skill, "effect_chance", &p.name)?;
-    }
-    let unresisted = self_debuff || hostile_positive || allied_debuff;
-    let threshold = if unresisted {chance}else{(chance
-        + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
-        - resolver.effect_resistance(state, performer, target, skill, "debuff")?};
-    if self_debuff && !self_target && chance != 1.0 {
-        return Err("无法预测: nonguaranteed negative self stat chance".into());
-    }
-    let roll = p.roll
-        + if p.critical {
-            game.rules.effect_crit_roll_mod as f32
-        } else {
-            0.0
-        };
-    //4af13a applies resistance only across sides;4af1e9 uses strict>
-    //for the ordinary self path.4b10a1 shifts the roll before either path.
-    let accepted = if unresisted {threshold>roll}else{threshold >= roll};
+    let roll = crate::effects::adjusted_roll(game, raw, p)?;
+    let (threshold, accepted) = if steam {
+        steam_buff_gate(&resolver, state, performer, target, Some(skill), p, raw, roll)?
+    } else {
+        let chance = if self_debuff && raw.param("chance").is_none(){1.0}else{number("chance")?};
+        if self_debuff && chance != 1.0 {
+            return Err("无法预测: nonguaranteed negative self stat chance".into());
+        }
+        let threshold = if self_debuff {chance}else{(chance
+            + resolver.effect_modifier(state, performer, target, skill, "debuff_chance", "")?)
+            - resolver.effect_resistance(state, performer, target, skill, "debuff")?};
+        (threshold, buff_passes(!self_debuff, threshold, roll))
+    };
     // The native mark runs before the stat attachment. It uses the same
     // cached effect roll, with its own chance and tag-block check.
     let mark = if tag {
-        Some(crate::status_effect::apply(state, game, skill, p, performer, target)?)
+        Some(crate::status_effect::apply_record(state, game, skill, p, performer, target, raw)?)
     } else {
         None
     };
     let pressure = if stress {
-        Some(crate::stress_effect::apply(state, game, skill, p, performer, target)?)
+        Some(crate::stress_effect::apply_record(state, game, Some(skill), p, performer, target, raw, None)?)
     } else {
         None
     };
