@@ -349,7 +349,7 @@ impl<'a> Resolver<'a> {
     ) -> Result<HealingStats, String> {
         if actor.key.side != Side::Monsters
             || actor.definition.hero
-            || actor.definition.mechanics.boss.shared_health.is_some()
+            || state.steam_qualification.is_none() && crate::shared_health::member(actor)
             || state.hp(actor.key)? <= 0.0
         {
             return Err("无法预测: effect healing outside ordinary living Monster context".into());
@@ -1263,10 +1263,7 @@ impl<'a> Resolver<'a> {
     )->Result<HealingStats,String>{
         let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
         if actor.key.side != Side::Heroes {
-            if !steam || actor.hero.is_some() || state.hp(actor.key)? <= 0.0
-                || actor.definition.mechanics.boss.shared_health.is_some()
-
-            {
+            if !steam || actor.hero.is_some() || state.hp(actor.key)? <= 0.0 {
                 return Err("无法预测: unaligned Monster restoration modifiers or health context".into());
             }
             // The DoT caller supplies source 12 and a null performer, and
@@ -2491,8 +2488,20 @@ impl<'a> Resolver<'a> {
             && !["always","never","always_false","no_trinkets","quest_uses_remaining_above"].contains(&b.rule.as_str())) {
             return Err("无法预测: HP reaction maximum has unaligned cached conditional context".into());
         }
-        let skill=actor.definition.skills.first().ok_or("无法预测: HP reaction actor skill context absent")?;
-        self.maximum_hp(state,actor,actor,skill)
+        if let Some(skill) = actor.definition.skills.first() {
+            return self.maximum_hp(state, actor, actor, skill);
+        }
+        // Passive bodies still contribute their modified HP cap to the group.
+        if actor.hero.is_some() || state.steam_qualification.is_none() {
+            return Err("无法预测: HP reaction actor skill context absent".into());
+        }
+        let base = self.base_maximum_hp(state, actor)?
+            + self.contextless_stat(state, actor, "combat_stat_add", "max_hp")?;
+        let maximum = base + base * self.contextless_stat(state, actor, "combat_stat_multiply", "max_hp")?;
+        if !maximum.is_finite() || maximum < 1.0 {
+            return Err("invalid passive Monster maximum HP".into());
+        }
+        Ok(maximum)
     }
     /// 484f5b finds the first worn Item whose base Buff list contains this
     /// Buff's hash. 485081 compares its signed counter with equality allowed.

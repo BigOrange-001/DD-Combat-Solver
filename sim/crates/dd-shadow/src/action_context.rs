@@ -90,6 +90,12 @@ pub struct InputContext {
     pub(crate) fallen_at_deaths_door: BTreeSet<ActorKey>,
     /// Actor+1240, drained by the native after-turn reflection phase.
     pub(crate) pending_reflection: BTreeMap<ActorKey, u32>,
+    /// Per-recipient actual HP lost, rounded once before reflection.
+    pub(crate) pending_damage_healing: BTreeMap<ActorKey, u32>,
+    /// A local heal or delayed damage write awaits the next party HP pass.
+    pub(crate) shared_hp_pending: bool,
+    /// Local HP damage from effects and reflection, pending party redistribution.
+    pub(crate) shared_death_candidates: Vec<ActorKey>,
     /// Raid+5f80 and its Wildfire requests during hostile skill settlement.
     pub(crate) wildfire_queue: Option<Vec<crate::dots::Wildfire>>,
     pub(crate) trait_history: Option<crate::trait_history::State>,

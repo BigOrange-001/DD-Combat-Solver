@@ -104,6 +104,11 @@ fn store_enemy_rows(state: &mut BattleState, mut enemies: Vec<(Actor, Node)>, re
             actor.formation_mask = rank;
         }
         if actor.hero.is_none() {
+            if crate::shared_health::member(actor)
+                && !state.actors.iter().any(|before| before.key == actor.key && before.class == actor.class)
+            {
+                state.input_context.shared_hp_pending = true;
+            }
             if state.steam_qualification.is_some()
                 && state.actors.iter().any(|before| before.key == actor.key && before.class != actor.class)
             {

@@ -171,7 +171,9 @@ pub fn execute_monster_reaction(
 ) -> Progress {
     execute(state, game, action, false, true, None, false, RouteCheckpoints::Keep)
 }
-fn reopen_after_extra_action(next: &mut BattleState, actor: ActorKey, skill: &dd_data::combat::Skill) -> Result<(), String> {
+fn reopen_after_extra_action(next: &mut BattleState, game: &GameData, actor: ActorKey, skill: &dd_data::combat::Skill) -> Result<(), String> {
+    crate::shared_health::finish_deferred(next, game)?;
+    if next.context.phase == 0 { return Ok(()); }
     // The native selection reset clears an unavailable skill
     // before accepting another input on the same initiative slot.
     if next.steam_qualification.is_some() {
@@ -987,7 +989,7 @@ fn execute(
             }
             crate::action_context::finish_limited_use(&mut next,actor.key,skill)?;
             if skill.tactical.continue_turn {
-                reopen_after_extra_action(&mut next, actor.key, skill)?;
+                reopen_after_extra_action(&mut next, game, actor.key, skill)?;
                 complete_decision = true;
                 return Ok(());
             }
@@ -1173,8 +1175,9 @@ fn execute(
                 // multiplier. Negative monster HP remains until death handling;
                 // clamping it here would invent a native lifecycle state.
                 let received = if does_damage {
-                    let damage_state = if result_killed { &next } else { state };
-                    (result.damage * resolver.damage_received(damage_state, actor, target, skill)?).round()
+                    let damage_state = if result_killed || crate::shared_health::member(target) { &next } else { state };
+                    let amount = (result.damage * resolver.damage_received(damage_state, actor, target, skill)?).round();
+                    if target.hero.is_none() { amount.max(0.0) } else { amount }
                 } else { 0.0 };
                 if does_damage && crate::health_damage_block::consume(&mut next, target, received, 4)? {
                     damage_changes.push(DamageChange { target: target.key, hp_before: before, hp_after: before, pending_death: false });
@@ -1198,7 +1201,7 @@ fn execute(
                     if received > 0.0 && !crate::lifecycle::hero_is_dead(&next, target)? {
                         effects.extend(crate::hp_reaction011::after_damage(&mut next, game, target, before, true)?);
                     }
-                    crate::damage_reflect::accumulate(&mut next, &resolver, actor, target, skill, result.damage, before)?;
+                    crate::hit_feedback::accumulate(&mut next, &resolver, actor, target, skill, result.damage, before)?;
                     damage_changes.push(DamageChange { target: target.key, hp_before: before, hp_after, pending_death: false });
                     break 'damage;
                 }
@@ -1213,65 +1216,28 @@ fn execute(
                 } else {
                     0
                 };
-                // Monster5de9a0 writes the source for nonnegative received
-                // damage, including a hit rounded to zero. Hero46cef0 keeps
-                // its distinct positive-damage gate.
-                if does_damage && (received > 0.0 || (target.hero.is_none() && received >= 0.0)) {
-                    if target.hero.is_none() {
-                        crate::monster_life::damage(&mut next,target.key,4,result.critical)?;
-                    }
-                    for (field, value) in [
-                        ("damage_source_data", actor.key.guid),
-                        ("damage_source_type", 6),
-                        ("damage_type", 4),
-                    ] {
-                        next.properties.set(
-                            &target.document,
-                            &format!("{}/{field}", target.actor_path),
-                            crate::native_schema::Value::Uint32(value),
-                        )?;
-                    }
-                }
-                let unshared_after = after;
-                let after = if does_damage && received > 0.0 && target.hero.is_none() {
-                    crate::monster_life::share_health(&mut next, target, after)?
+                let after = if does_damage {
+                    crate::monster_life::attack_damage(
+                        &mut next, game, &resolver, actor, target, skill, result, 4,
+                        before, received, !result_killed && route, &mut effects,
+                    )?
                 } else {
-                    after
+                    before
                 };
-                next.properties.set(
-                    &target.document,
-                    &format!("{}/current_hp", target.actor_path),
-                    crate::native_schema::Value::Float32 {
-                        bits: after.to_bits(),
-                        value: f64::from(after),
-                    },
-                )?;
-                if does_damage && received > 0.0 && target.hero.is_none()
-                    && target.definition.mechanics.boss.shared_health.is_some()
-                    && unshared_after <= 0.0 && after > 0.0
-                {
-                    // Native damage credits the struck body before the shared HP average.
-                    let mut properties = next.properties.clone();
-                    crate::lifecycle::record_hero_kill(&next, &mut properties, actor.key.guid)?;
-                    next.properties = properties;
-                }
                 damage_changes.push(DamageChange {
                     target: target.key,
                     hp_before: before,
                     hp_after: after,
                     pending_death: does_damage && after <= 0.0
+                        && (before > 0.0 || !crate::shared_health::member(target))
                         && !crate::monster_life::awaits_death_skill(&next, target),
                 });
                 if lethal_monster && after <= 0.0 {
                     let live_target = next.actors.iter().find(|entry| entry.key == target.key)
                         .ok_or("Wildfire victim absent after damage write")?.clone();
-                    effects.extend(crate::monster_life::begin_damage_death(&mut next, game, Some(actor.key), &live_target)?);
                     crate::dots::request_monster_death_wildfire(
                         &mut next, game, &resolver, &live_target, pending_burn,
                     )?;
-                }
-                if does_damage {
-                    crate::damage_reflect::accumulate(&mut next, &resolver, actor, target, skill, result.damage, before)?;
                 }
                 if next.steam_qualification.is_none() && next.input_context.boss_rules() && target.class == "ancestor_pod_D" && does_damage {
                     let doc = game.monster_document_ref(&target.class)?;
@@ -1671,7 +1637,7 @@ fn execute(
         crate::action_context::record_actor_dot_attack_result(
             &mut next, actor.key, results.iter().map(|result| result.target),
         )?;
-        let reflected_deaths = crate::damage_reflect::settle(&mut next, game)?;
+        let reflected_deaths = crate::hit_feedback::settle(&mut next, game, &mut healing)?;
         if next.input_context.boss_rules() {
             for change in damage_changes.iter().filter(|change| change.pending_death) {
                 if transformed.contains(&change.target) {
@@ -1734,7 +1700,7 @@ fn execute(
         crate::lifecycle::remove_cleared_corpses(&mut next, game, &cleared)?;
         if skill.tactical.continue_turn && next.steam_qualification.is_some()
             && !crate::lifecycle::hero_is_dead(&next, actor)? {
-            reopen_after_extra_action(&mut next, actor.key, skill)?;
+            reopen_after_extra_action(&mut next, game, actor.key, skill)?;
             complete_decision = true;
             return Ok(());
         }

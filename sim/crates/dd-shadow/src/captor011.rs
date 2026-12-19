@@ -947,12 +947,12 @@ fn upkeep_captor(
     // Companion recovery still tests the native critical gate, using
     // HealSource 10 (zero critical chance).
     let amount = (stats.maximum_hp * companion.heal as f32).ceil() as i32;
-    crate::healing::apply(
+    crate::healing::apply_monster_amount(
         state,
-        &game.rules,
+        game,
         &owner,
         stats,
-        amount,
+        amount as f32,
         "captor companion healing",
     )?;
     Ok(())
@@ -1076,7 +1076,7 @@ fn settle_companion(
         let resolver = Resolver::new(game)?;
         let stats = resolver.companion_healing(state, owner)?;
         let amount = stats.maximum_hp * companion.heal as f32;
-        crate::healing::apply_amount(state, &game.rules, owner, stats, amount, "captor companion healing")?;
+        crate::healing::apply_monster_amount(state, game, owner, stats, amount, "captor companion healing")?;
     }
     Ok(())
 }

@@ -258,7 +258,12 @@ pub(crate) fn cooldowns(state: &BattleState, actor: &Actor) -> Result<BTreeMap<u
             .skills
             .iter()
             .any(|s| dd_data::dson013::hash(&s.id) == *key)
-    }) {
+    }) && !(state.steam_qualification.is_some()
+        && (actor.definition.mechanics.boss.shifter.is_some()
+            || matches!(state.properties.value(&actor.document,
+                &format!("{}/previous_monster_class_hp", actor.path)),
+                Ok(Value::Float32 { value, .. }) if *value > 0.0)))
+    {
         return Err("无法预测: Monster cooldown references an unknown skill".into());
     }
     Ok(keys.into_iter().zip(values).collect())

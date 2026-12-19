@@ -898,12 +898,16 @@ fn apply_health_damage(
                 {
                     state.properties.set(&target.document, &format!("{}/{field}", target.actor_path), Value::Uint32(value))?;
                 }
-                state.properties.set(&target.document, &format!("{}/current_hp", target.actor_path),
-                    Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
+                crate::shared_health::write_hp(state, target, after)?;
                 if before > 0.0 && after <= 0.0 && !crate::monster_life::awaits_death_skill(state, target) {
-                    crate::monster_life::begin_damage_death(state, game, Some(performer.key), target)?;
-                    state.input_context.monster_effect_deaths.push(target.key);
-                    crate::dots::request_monster_death_wildfire(state, game, &resolver, target, 0)?;
+                    if crate::shared_health::member(target) {
+                        crate::monster_life::local_death_reactions(state, game, None, target)?;
+                        crate::shared_health::defer_death(state, target.key);
+                    } else {
+                        crate::monster_life::begin_damage_death(state, game, Some(performer.key), target)?;
+                        state.input_context.monster_effect_deaths.push(target.key);
+                        crate::dots::request_monster_death_wildfire(state, game, &resolver, target, 0)?;
+                    }
                 }
                 accepted = true;
             }

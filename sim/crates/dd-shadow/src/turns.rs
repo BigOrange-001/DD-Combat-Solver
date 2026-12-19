@@ -431,6 +431,10 @@ pub(crate) fn finish_actor_with_captor_callbacks(
     if state.context.phase == 0 {
         return Ok(Vec::new());
     }
+    crate::shared_health::finish_deferred(state, game)?;
+    if state.context.phase == 0 {
+        return Ok(Vec::new());
+    }
     if steam && state.route_loot.is_some() && crate::lifecycle::has_fallen_heroes(state)? {
         // After the release, burn and ActorDot callbacks, the native battle death
         // scan includes returned captives and resolves any ordinary deaths.
@@ -736,8 +740,10 @@ pub fn ready_ordinary_monster(
 }
 
 pub(crate) fn resume_after_skill(
-    state: &mut BattleState, actor: ActorKey, skill: &dd_data::combat::Skill,
+    state: &mut BattleState, game: &dd_data::combat::GameData, actor: ActorKey, skill: &dd_data::combat::Skill,
 ) -> Result<(), String> {
+    crate::shared_health::finish_deferred(state, game)?;
+    if state.context.phase == 0 { return Ok(()); }
     if state.steam_qualification.is_some() && let Some(limit) = skill.tactical.per_turn_limit {
         let used = crate::action_context::uses_this_turn_for_native_hero(state, actor, &skill.id)?;
         if used >= limit.into() {
