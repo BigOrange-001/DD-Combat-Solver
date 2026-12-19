@@ -161,6 +161,7 @@ impl Lighting {
                     rule_data: RuleData::default(),
                     clearable: false,
                     force_positive: false,
+        force_negative: None,
                 };
                 b.validate()?;
                 Ok(b)

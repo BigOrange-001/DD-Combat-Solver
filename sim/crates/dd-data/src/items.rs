@@ -130,9 +130,12 @@ impl GameData {
                 if !d.warnings.is_empty() {
                     return Err(format!("{path}: {:?}", d.warnings));
                 }
-                for r in d.records {
+                for mut r in d.records {
                     if r.key != "inventory_item" {
                         return Err(format!("{path}: unsupported inventory record {}", r.key));
+                    }
+                    if self.overlay.steam_28385 && self.overlay.mod_priority(&path) > 0 {
+                        crate::steam_rows::name_list(&mut r, "sequential_use_effects", 16, 63)?;
                     }
                     if ["supply", "estate"].contains(&text(&r, "type")?)
                         && text(&r, "id")? == id

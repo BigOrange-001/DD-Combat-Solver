@@ -224,17 +224,24 @@ fn execute_controlled_friendly(
             dd_rng_exact::trace::Call::Uniform)?.parse::<f32>()?;
         rolls.push(crate::action::EffectRoll { target, roll, hit: true, critical: false, critical_multiplier: None });
     }
+    let mut equipment = crate::trinket_events::SkillEffects::collect(state, game, actor.key, skill)?;
     let result_phase = crate::effect_dispatch::apply_hero_results(
-        state, game, skill, actor.key, &rolls, false,
+        state, game, skill, actor.key, &rolls, false, &mut equipment, false,
     )?;
     let groups = crate::effects::plan_vector_results(state, game, skill, actor.key, &rolls)?;
-    let mut equipment = crate::trinket_events::SkillEffects::collect(state, game, actor.key, skill)?;
     crate::movement::monster_skill(state, game, skill)?;
     let mut effects = result_phase.effects;
-    let mut queued: Vec<_> = result_phase.deferred.into_iter().map(|effect| (false, effect)).collect();
+    let mut queued: Vec<_> = result_phase.deferred.into_iter()
+        .map(|effect| (equipment.includes(&effect.name), effect)).collect();
+    let mut seen = std::collections::BTreeSet::new();
     crate::movement::begin_forced_moves(state);
     for (roll, group) in rolls.iter().zip(groups) {
-        let equipped = equipment.plan(actor.key, roll.target, roll)?;
+        for pending in &group {
+            if crate::effects::flag(game.effect_source(&pending.name)?, "apply_once")? {
+                seen.insert(pending.name.clone());
+            }
+        }
+        let equipped = equipment.plan_phase(actor.key, roll.target, roll, false, &mut seen)?;
         for (from_equipment, effect) in group.into_iter().map(|effect| (false, effect))
             .chain(equipped.into_iter().map(|effect| (true, effect)))
         {
@@ -243,7 +250,7 @@ fn execute_controlled_friendly(
             } else if from_equipment {
                 effects.extend(equipment.settle(state, game, skill, &effect)?);
             } else {
-                effects.push(crate::effects::apply(state, game, skill, &effect)?);
+                effects.extend(crate::effect_dispatch::dispatch(state, game, skill, &effect, "Battle", true)?);
             }
         }
     }
@@ -254,7 +261,7 @@ fn execute_controlled_friendly(
         if from_equipment {
             effects.extend(equipment.settle(state, game, skill, &effect)?);
         } else {
-            effects.push(crate::effects::apply_in_battle_queue(state, game, skill, &effect)?);
+            effects.extend(crate::effect_dispatch::dispatch(state, game, skill, &effect, "Battle", false)?);
         }
     }
     crate::movement::settle_forced_moves(state, game)?;
@@ -431,7 +438,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
                 && crate::effects::flag(raw, "apply_once")? && !seen.insert(effect.name.clone()) {
                 continue;
             }
-            if dd_data::combat::text(raw, "target")? == "performer_group_other" {
+            if state.steam_qualification.is_none() && dd_data::combat::text(raw, "target")? == "performer_group_other" {
                 for other in state.actors.iter().filter(|a| a.key.side == performer.key.side && a.key != performer.key) {
                     pending.push(crate::effects::Pending { target: other.key, ..effect.clone() });
                 }
@@ -455,7 +462,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     }
     let before_effects_hp = state.hp(performer.key)?;
     for pending in pending {
-        effects.push(crate::effects::apply(state, game, skill, &pending)?);
+        effects.extend(crate::effect_dispatch::dispatch(state, game, skill, &pending, "Battle", true)?);
     }
     crate::movement::settle_forced_moves(state, game)?;
     if state.input_context.boss_rules() && state.hp(performer.key)? <= 0.0
@@ -669,11 +676,16 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
         }
         return Ok(Turn { route_order: (0, 0), fallen: vec![], death_stop: None, results, ripostes: vec![], healing: vec![], effects: vec![], durations: vec![] });
     }
-    let result_phase = if controlled_hero {
+    let mut hero_equipment = if controlled_hero {
+        Some(crate::trinket_events::SkillEffects::collect(state, game, performer.key, skill)?)
+    } else {
+        None
+    };
+    let result_phase = if let Some(equipment) = &mut hero_equipment {
         let rolls: Vec<_> = results.targets.iter()
             .map(|result| crate::action::EffectRoll::attack(result.target, &result.result)).collect();
         crate::effect_dispatch::apply_hero_results(
-            state, game, skill, performer.key, &rolls, results.does_damage,
+            state, game, skill, performer.key, &rolls, results.does_damage, equipment, false,
         )?
     } else {
         crate::effect_dispatch::HeroResults::default()
@@ -705,141 +717,166 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     let mut hp_reactions=vec![];
     let mut damage_heal = std::collections::BTreeMap::<ActorKey, f32>::new();
     let mut effects = result_phase.effects;
+    let mut pending_timeline = Vec::new();
+    let mut result_entries = result_phase.deferred.into_iter().peekable();
+    let mut counter_skills = Vec::new();
+    let ordinary_hag_group = state.input_context.steam_boss_rules
+        && performer.definition.mechanics.family == "hag" && skill.id == "hag_tenderize";
+    let single_hp_reaction = results.targets.len() == 1 || ordinary_hag_group;
     for r in &results.targets {
-        if state.input_context.steam_boss_rules && skill.id == "kill_pill" {
-            let [effect] = skill.effects.as_slice() else {
-                return Err("无法预测: alternate Heart sacrifice effect list".into());
-            };
-            if effect.name != "kill_target" {
-                return Err("无法预测: alternate Heart sacrifice effect".into());
-            }
-            // The result dispatch shares the cached target roll. The effect
-            // dispatcher still tests the recipient's Resolve block gate.
-            let applied = crate::effects::apply(state, game, skill, &crate::effects::Pending {
-                resolved_chance: None, individual_roll: false,
-                name: effect.name.clone(), performer: performer.key, target: r.target, roll: r.result.target_roll,
-                critical: false, critical_multiplier: None,
-            })?;
-            if applied.accepted {
-                fallen.push(r.target);
-            }
-            effects.push(applied);
-            continue;
+        while let Some(pending) = result_entries.next_if(|pending| {
+            pending.target == r.target && pending.roll.to_bits() == r.result.target_roll.to_bits()
+        }) {
+            pending_timeline.push(if hero_equipment.as_ref().is_some_and(|equipment| equipment.includes(&pending.name)) {
+                DeferredEffect::HeroEquipment(pending)
+            } else {
+                DeferredEffect::Skill(pending)
+            });
         }
-        if !r.result.hit || !results.does_damage || result_fallen.contains(&r.target) {
-            continue;
-        }
-        let target = state
-            .actors
-            .iter()
-            .find(|a| a.key == r.target)
-            .ok_or("Monster target absent")?
-            .clone();
-        let before = state.hp(target.key)?;
-        let amount = (r.result.damage
-            * resolver.damage_received(state, &performer, &target, skill)?)
-        .round();
-        if crate::health_damage_block::consume(state, &target, amount, 4)? {
-            continue;
-        }
-        if controlled_hero {
-            if let Some(entry) = crate::death_door::apply_native_hit(state, game, &performer, &target, skill, amount, 4)? {
-                door_entries.push((skill.clone(), entry));
-            }
-            if crate::lifecycle::hero_is_dead(state, &target)? {
-                fallen.push(target.key);
-            } else if amount > 0.0 {
-                effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
-            }
-            crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
-            continue;
-        }
-        let enters = before > 0.0 && before - amount <= 0.0;
-        if enters {
-            // ApplyHit invokes the health-damage handler for each hit.
-            // The handler commits entry immediately and schedules pressure
-            // separately from PostSkillSideEffects, even for critical or
-            // multi-target attacks. Keep the legacy replay boundary intact.
-            if !steam_deaths && ((!state.input_context.boss_rules()
-                && (results.targets.len() != 1 || r.result.critical
-                    || !legacy_door_effects(skill)))
-                || target.definition.mechanics.riposte.is_some())
-            {
-                return Err("无法预测: interleaved Death-door entry Timeline".into());
-            }
-            if !skill.effects.is_empty() {
-                resolver.require_entry_effect_hp_stability(state, &performer, &target)?;
-            }
-            let pending = crate::death_door::plan_entry(state, game, &target)?;
-            door_entries.push((skill.clone(), crate::death_door::commit_entry(state, game, &pending)?));
-        } else if amount > 0.0 && before - amount <= 0.0 {
-            if before == 0.0 && (steam_deaths || results.targets.len() == 1 || state.input_context.boss_rules())
-            {
-                let survived = crate::death_door::survive_hit(state, game, &performer, &target, skill)?;
-                if !survived {
-                    if !steam_deaths && !fallen.is_empty() {
-                        return Err("无法预测: multiple lethal Hero damage callbacks".into());
-                    }
-                    fallen.push(target.key);
+        'damage: {
+            if state.input_context.steam_boss_rules && skill.id == "kill_pill" {
+                let [effect] = skill.effects.as_slice() else {
+                    return Err("无法预测: alternate Heart sacrifice effect list".into());
+                };
+                if effect.name != "kill_target" {
+                    return Err("无法预测: alternate Heart sacrifice effect".into());
                 }
-            } else {
-                return Err("无法预测: Monster damage reaches Hero death door".into());
+                // The result dispatch shares the cached target roll. The effect
+                // dispatcher still tests the recipient's Resolve block gate.
+                let applied = crate::effects::apply(state, game, skill, &crate::effects::Pending {
+                    resolved_chance: None, individual_roll: false,
+                    name: effect.name.clone(), performer: performer.key, target: r.target, roll: r.result.target_roll,
+                    critical: false, critical_multiplier: None,
+                })?;
+                if applied.accepted {
+                    fallen.push(r.target);
+                }
+                effects.push(applied);
+                break 'damage;
             }
-        }
-        if amount > 0.0 {
-            if !enters && !fallen.contains(&target.key) {
-                hp_reactions.push((target.clone(),before));
-                state.properties.set(
-                    &target.document,
-                    &format!("{}/current_hp", target.actor_path),
-                    float((before - amount).max(0.0)),
-                )?;
+            if !r.result.hit || !results.does_damage || result_fallen.contains(&r.target) {
+                break 'damage;
             }
-            let (source, kind) = if controlled_hero {
-                (performer.key.guid, 6)
-            } else {
-                (dd_data::dson013::hash(&performer.class), 5)
-            };
-            for (field, n) in [
-                ("damage_source_data", source),
-                ("damage_source_type", kind),
-                ("damage_type", 4),
-            ] {
-                state.properties.set(
-                    &target.document,
-                    &format!("{}/{field}", target.actor_path),
-                    Value::Uint32(n),
-                )?;
+            let target = state
+                .actors
+                .iter()
+                .find(|a| a.key == r.target)
+                .ok_or("Monster target absent")?
+                .clone();
+            let before = state.hp(target.key)?;
+            let amount = (r.result.damage
+                * resolver.damage_received(state, &performer, &target, skill)?)
+            .round();
+            if crate::health_damage_block::consume(state, &target, amount, 4)? {
+                break 'damage;
             }
-            crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
-            if !skill.tactical.boss.damage_heal.is_empty() {
-                // Steam 5ba636..5ba715 credits each living base-class match
-                // with the actual HP lost on this hit, before effects resolve.
-                let lost = before - state.hp(target.key)?;
-                if lost > 0.0 {
-                    for family in &skill.tactical.boss.damage_heal {
-                        for recipient in state.actors.iter().filter(|actor| {
-                            actor.key.side == Side::Monsters
-                                && crate::monster_ai::matches_base_class(state, actor, family)
-                        }) {
-                            if state.hp(recipient.key)? > 0.0 {
-                                *damage_heal.entry(recipient.key).or_default() += lost;
+            if controlled_hero {
+                if let Some(entry) = crate::death_door::apply_native_hit(state, game, &performer, &target, skill, amount, 4)? {
+                    door_entries.push((skill.clone(), entry));
+                }
+                if crate::lifecycle::hero_is_dead(state, &target)? {
+                    fallen.push(target.key);
+                } else if amount > 0.0 {
+                    effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
+                }
+                crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
+                break 'damage;
+            }
+            let enters = before > 0.0 && before - amount <= 0.0;
+            if enters {
+                // ApplyHit invokes the health-damage handler for each hit.
+                // The handler commits entry immediately and schedules pressure
+                // separately from PostSkillSideEffects, even for critical or
+                // multi-target attacks. Keep the legacy replay boundary intact.
+                if !steam_deaths && ((!state.input_context.boss_rules()
+                    && (results.targets.len() != 1 || r.result.critical
+                        || !legacy_door_effects(skill)))
+                    || target.definition.mechanics.riposte.is_some())
+                {
+                    return Err("无法预测: interleaved Death-door entry Timeline".into());
+                }
+                if !skill.effects.is_empty() {
+                    resolver.require_entry_effect_hp_stability(state, &performer, &target)?;
+                }
+                let pending = crate::death_door::plan_entry(state, game, &target)?;
+                door_entries.push((skill.clone(), crate::death_door::commit_entry(state, game, &pending)?));
+            } else if amount > 0.0 && before - amount <= 0.0 {
+                if before == 0.0 && (steam_deaths || results.targets.len() == 1 || state.input_context.boss_rules())
+                {
+                    let survived = crate::death_door::survive_hit(state, game, &performer, &target, skill)?;
+                    if !survived {
+                        if !steam_deaths && !fallen.is_empty() {
+                            return Err("无法预测: multiple lethal Hero damage callbacks".into());
+                        }
+                        fallen.push(target.key);
+                    }
+                } else {
+                    return Err("无法预测: Monster damage reaches Hero death door".into());
+                }
+            }
+            if amount > 0.0 {
+                if !enters && !fallen.contains(&target.key) {
+                    state.properties.set(
+                        &target.document,
+                        &format!("{}/current_hp", target.actor_path),
+                        float((before - amount).max(0.0)),
+                    )?;
+                }
+                let (source, kind) = if controlled_hero {
+                    (performer.key.guid, 6)
+                } else {
+                    (dd_data::dson013::hash(&performer.class), 5)
+                };
+                for (field, n) in [
+                    ("damage_source_data", source),
+                    ("damage_source_type", kind),
+                    ("damage_type", 4),
+                ] {
+                    state.properties.set(
+                        &target.document,
+                        &format!("{}/{field}", target.actor_path),
+                        Value::Uint32(n),
+                    )?;
+                }
+                if !enters && !fallen.contains(&target.key) {
+                    if state.steam_qualification.is_some() {
+                        // Check thresholds for this one HP change. An
+                        // area attack checks each threshold independently.
+                        effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
+                    } else {
+                        hp_reactions.push((target.clone(), before));
+                    }
+                }
+                crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
+                if !skill.tactical.boss.damage_heal.is_empty() {
+                    // Credit each living base-class match
+                    // with the actual HP lost on this hit, before effects resolve.
+                    let lost = before - state.hp(target.key)?;
+                    if lost > 0.0 {
+                        for family in &skill.tactical.boss.damage_heal {
+                            for recipient in state.actors.iter().filter(|actor| {
+                                actor.key.side == Side::Monsters
+                                    && crate::monster_ai::matches_base_class(state, actor, family)
+                            }) {
+                                if state.hp(recipient.key)? > 0.0 {
+                                    *damage_heal.entry(recipient.key).or_default() += lost;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    let ordinary_hag_group = state.input_context.steam_boss_rules
-        && performer.definition.mechanics.family == "hag" && skill.id == "hag_tenderize";
-    let single_hp_reaction = results.targets.len() == 1 || ordinary_hag_group;
-    if state.steam_qualification.is_some() {
-        // Steam's attack callback applies damage and its HP reactions before
-        // the next callback can test the defender's Riposte eligibility.
-        for (target, before) in hp_reactions.drain(..) {
-            effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, single_hp_reaction)?);
+        if state.steam_qualification.is_some() {
+            let receiver = primary_target_key(state, performer.key, r.target)?;
+            let reactions = crate::trinket_events::ReactiveEquipment::after_primary_target(
+                state, game, &resolver, skill, performer.key, receiver, r.result.hit, r.stats.dodge,
+            )?;
+            pending_timeline.extend(reactions.into_iter().map(DeferredEffect::Reactive));
         }
+    }
+    if result_entries.next().is_some() {
+        return Err("无法预测: missing TargetData for a queued result effect".into());
     }
     let steam_riposte = state.steam_qualification.is_some();
     let mut ripostes = if steam_riposte { Vec::new() }
@@ -923,7 +960,15 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                     .ok_or("Monster dodge counter overflow")?
             }),
         )?;
-        if r.result.hit {
+        if let Some((entry, pending)) = crate::riposte::result_effects(state, game, skill, counter, &mut effects)? {
+            let context = counter_skills.len();
+            counter_skills.push(entry);
+            pending_timeline.extend(pending.into_iter().map(|pending| DeferredEffect::CounterSkill { context, pending }));
+        }
+        'damage: {
+            if !r.result.hit {
+                break 'damage;
+            }
             let actor = state
                 .actors
                 .iter()
@@ -942,19 +987,17 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 if let Some(entry) = crate::riposte::apply_to_hero(state, game, counter, &mut effects)? {
                     door_entries.push((rp.clone(), entry));
                 }
-                continue;
+                break 'damage;
             }
             let received = (r.result.damage
                 * Resolver::new(game)?.damage_received(state, &actor, &target, rp)?)
             .round();
             if crate::health_damage_block::consume(state, &target, received, 17)? {
-                crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
-                continue;
+                break 'damage;
             }
             if state.steam_qualification.is_some() && target.definition.mechanics.boss.restrictions.no_direct_damage {
                 // The same class damage-kind table marks both direct attacks and Riposte.
-                crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
-                continue;
+                break 'damage;
             }
             let before = state.hp(target.key)?;
             let after = before - received;
@@ -994,14 +1037,14 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 }
                 dead.push(target.key);
             }
-            crate::buff_transfer::on_hit(state, game, &resolver, &actor, &target, rp)?;
         }
+        let reactions = crate::trinket_events::ReactiveEquipment::after_counter(state, game, counter)?;
+        pending_timeline.extend(reactions.into_iter().map(DeferredEffect::Reactive));
     }
     for (target, before) in hp_reactions {
         effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before,
             single_hp_reaction && ripostes.is_empty())?);
     }
-    let mut pending_timeline: Vec<_> = result_phase.deferred.into_iter().map(DeferredEffect::Skill).collect();
     let mut self_comment = false;
     crate::movement::begin_forced_moves(state);
     // Quirks can participate with a virtue or in the absence of a Resolve
@@ -1009,11 +1052,6 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     let model_comments = state.input_context.boss_rules()
         || state.steam_qualification.is_some() && state.route_loot.is_some();
     let mut dispatched_once = std::collections::BTreeSet::new();
-    let mut hero_equipment = if controlled_hero {
-        Some(crate::trinket_events::SkillEffects::collect(state, game, performer.key, skill)?)
-    } else {
-        None
-    };
     let mut class_critical_dispatched = false;
     // PostSkillSideEffects processes each target in attack-vector order:
     // stress at 59490a, then the living performer's effects at 59495d.
@@ -1036,7 +1074,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 None => crate::effects::plan(game, skill, performer.key, r.target, r.result.target_roll,
                     r.result.hit, r.result.critical, r.result.critical_multiplier)?,
             };
-            let added = crate::effects::plan_attack_buff_effects(state, game, skill, performer.key, r.target, &r.result)?;
+            let added = crate::effects::skill_buff_entries(state, game, skill, performer.key, &equipment_roll, false, false)?;
             let equipped = match &mut hero_equipment {
                 Some(equipment) => equipment.plan(performer.key, r.target, &equipment_roll)?,
                 None => Vec::new(),
@@ -1046,7 +1084,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 .chain(added.into_iter().map(|effect| (false, false, effect)))
             {
                 let raw = game.effect_source(&pending.name)?;
-                if state.steam_qualification.is_some() && fallen.contains(&pending.target)
+                if state.steam_qualification.is_some() && !expanded && fallen.contains(&pending.target)
                     && !crate::effects::flag(raw, "can_apply_on_death")?
                 {
                     continue;
@@ -1097,7 +1135,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                         effects.extend(hero_equipment.as_mut().ok_or("controlled attack equipment context absent")?
                             .settle(state, game, skill, &pending)?);
                     } else {
-                        effects.push(crate::effects::apply(state, game, skill, &pending)?);
+                        effects.extend(crate::effect_dispatch::dispatch(state, game, skill, &pending, "Battle", true)?);
                     }
                     pending_timeline.extend(std::mem::take(&mut state.input_context.queued_effect_refusals)
                         .into_iter().map(|source| DeferredEffect::EffectRefusal { source }));
@@ -1120,10 +1158,6 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
         } else {
             r.target
         };
-        let reactions = crate::trinket_events::ReactiveEquipment::after_primary_target(
-            state, game, &resolver, skill, performer.key, receiver, r.result.hit, r.stats.dodge,
-        )?;
-        pending_timeline.extend(reactions.into_iter().map(DeferredEffect::Reactive));
         if model_comments && !fallen.contains(&r.target)
             && state.input_context.newly_detached_prisoner != Some(r.target)
         {
@@ -1149,8 +1183,6 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     // Native594b10 processes Riposte post-skill effects after the incoming
     // skill's effects, before the attack bark and deferred death handling.
     let mut healing = Vec::new();
-    let mut counter_skills = Vec::new();
-    let mut counter_effects_seen = std::collections::BTreeSet::new();
     for counter in &ripostes {
         if let Some(r) = &counter.target {
             // Settle critical stress from the incoming attack before
@@ -1162,65 +1194,14 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                     .ok_or("Riposte relief skill absent")?.clone();
                 crate::lifecycle::killing_blow(state, game, &skill, counter.performer, r.target)?;
             }
-            if controlled_hero {
-                let (entry, pending) = crate::riposte::effects_against_hero(
-                    state, game, counter, &mut effects, &mut healing, &mut counter_effects_seen,
-                )?;
-                if !pending.is_empty() {
-                    let context = counter_skills.len();
-                    counter_skills.push(entry);
-                    pending_timeline.extend(pending.into_iter().map(|pending| DeferredEffect::CounterSkill { context, pending }));
-                }
-                crate::riposte::consume_buffs(state, game, counter)?;
-                continue;
-            }
-            let actor = state.actors.iter().find(|actor| actor.key == counter.performer)
-                .ok_or("Riposte Buff owner absent")?;
-            let skill = crate::riposte::class_skill(actor).ok_or("Riposte Buff effect skill absent")?.clone();
-            let roll = crate::action::EffectRoll::attack(r.target, &r.result);
-            let mut immediate = crate::riposte::attached_effects(state, game, actor, &skill, &roll)?;
-            if state.steam_qualification.is_some() {
-                immediate.extend(crate::effects::plan_vector(
-                    state, game, &skill, counter.performer, std::slice::from_ref(&roll),
-                )?);
-            }
-            let mut queued_counter = Vec::new();
-            for pending in immediate {
-                let raw = game.effect_source(&pending.name)?;
-                if crate::effects::flag(raw, "queue")? {
-                    queued_counter.push(crate::riposte::HeroCounterEffect::Skill(pending));
-                } else {
-                    effects.push(crate::effects::apply(state, game, &skill, &pending)?);
-                }
-            }
-            // Steam 5c0ceb uses the same 479470 collector and 5c0dad
-            // dispatches against the counter's cached TargetData.
-            let mut equipment = crate::trinket_events::SkillEffects::collect_riposte(
-                state, game, counter.performer, r.result.critical,
+            let (entry, pending) = crate::riposte::post_skill_effects(
+                state, game, counter, &mut effects, &mut healing, &mut dispatched_once,
             )?;
-            let planned = equipment.plan(counter.performer, r.target, &roll)?;
-            queued_counter.extend(planned.into_iter().map(crate::riposte::HeroCounterEffect::Equipment));
-            let added = crate::effects::plan_attack_buff_effects(
-                state, game, &skill, counter.performer, r.target, &r.result,
-            )?;
-            for pending in added {
-                effects.push(crate::effects::apply(state, game, &skill, &pending)?);
-            }
-            if r.result.hit && r.result.critical {
-                if state.steam_qualification.is_some() {
-                    let (immediate, queued) = crate::critical::steam_class_events(
-                        state, game, &skill, counter.performer, r, &mut counter_effects_seen,
-                    )?;
-                    effects.extend(immediate);
-                    queued_counter.extend(queued.into_iter().map(crate::riposte::HeroCounterEffect::Skill));
-                } else {
-                    effects.extend(crate::critical::class_effects_for_result(state, game, counter.performer, r)?);
-                }
-            }
-            if !queued_counter.is_empty() {
+            if !pending.is_empty() {
                 let context = counter_skills.len();
-                counter_skills.push(crate::riposte::HeroCounterEffects::new(skill, equipment));
-                pending_timeline.extend(queued_counter.into_iter().map(|pending| DeferredEffect::CounterSkill { context, pending }));
+                counter_skills.push(entry);
+                pending_timeline.extend(pending.into_iter()
+                    .map(|pending| DeferredEffect::CounterSkill { context, pending }));
             }
             crate::riposte::consume_buffs(state, game, counter)?;
         }
@@ -1282,7 +1263,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 continue;
             }
         };
-        effects.push(crate::effects::apply_in_battle_queue(state, game, skill, &pending)?);
+        effects.extend(crate::effect_dispatch::dispatch(state, game, skill, &pending, "Battle", false)?);
     }
     for (target, roll) in state.input_context.effect_heal_relief.take().unwrap_or_default() {
         effects.push(crate::effects::self_stress_heal_without_skill(

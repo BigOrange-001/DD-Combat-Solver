@@ -71,6 +71,13 @@ pub(super) fn parse(g: &GameData, r: &Record, name: &str) -> Result<Effect> {
     }
     if r.param("actor_dot").is_some() {
         extra.push("actor_dot");
+        // These are admission/roll metadata, not a second operation.
+        for field in ["crit_doesnt_apply_to_roll", "can_apply_on_corpse", "has_description"] {
+            if r.param(field).is_some() {
+                flag(r, field, false)?;
+                extra.push(field);
+            }
+        }
         operations.push(BossOp::ActorDot(actor_dot(g, text(r, "actor_dot")?)?));
     }
     if r.param("instant_shuffle").is_some() {

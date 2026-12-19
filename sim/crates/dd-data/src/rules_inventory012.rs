@@ -64,6 +64,13 @@ pub fn inventory(raw: &Value, rules: &Rules) -> Result<BTreeMap<String, RuleUse>
                     "original value retained; explicit legacy_global_boundary choice required to assign host ownership; no execution claim",
                 )
             }
+        } else if key == "time_scale_combat" {
+            ("presentation", "combat playback rate")
+        } else if matches!(key.as_str(),
+            "in_time_and_space_missing_duration" | "in_time_and_space_stress"
+            | "in_time_and_space_affliction_id" | "in_time_and_space_affliction_severity")
+        {
+            ("campaign", "Color of Madness lost hero rules (content019)")
         } else if parsed.get(key).is_some() || key == "stun_recovery_buffs" {
             (
                 "battle",

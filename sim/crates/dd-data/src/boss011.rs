@@ -299,12 +299,14 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec, notes: &mut Vec<String>) -
             r,
             &[
                 "was_hit_performer_effects",
+                "was_hit_target_effects",
                 "was_killed_other_monsters_effects",
                 "was_killed_by_hero_effects",
             ],
         )?;
         for (field, queue) in [
             ("was_hit_performer_effects", &mut s.reactions.hit_performer),
+            ("was_hit_target_effects", &mut s.reactions.hit_target),
             ("was_killed_other_monsters_effects", &mut s.reactions.killed_others),
             ("was_killed_by_hero_effects", &mut s.reactions.killed_by_hero),
         ] {

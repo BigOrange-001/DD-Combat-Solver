@@ -1,6 +1,28 @@
 //! Original hash-bound build configuration; no action outcome is an input.
 use serde::Deserialize;
 use std::collections::BTreeMap;
+
+fn history_modifier(rows: &[dd_data::combat::HistoryRow], crit: bool, count: u32) -> f32 {
+    let mut result = 0.0;
+    for row in rows {
+        let threshold = if crit { row.crit_count } else { row.dodge_count };
+        if count < threshold.unwrap_or(0) { break; }
+        result = row.modifier;
+    }
+    result
+}
+
+#[test]
+fn history_tables_keep_source_order_and_empty_overrides() {
+    let rows: Vec<dd_data::combat::HistoryRow> = serde_json::from_str(r#"[
+        {"m_ConsecutiveMonsterCritCount":1,"m_Modifier":-0.03},
+        {"m_ConsecutiveMonsterCritCount":4,"m_Modifier":-0.08},
+        {"m_ConsecutiveMonsterCritCount":2,"m_Modifier":-0.05}
+    ]"#).unwrap();
+    assert_eq!(history_modifier(&[], true, 5), 0.0);
+    assert_eq!(history_modifier(&rows, true, 2), -0.03);
+    assert_eq!(history_modifier(&rows, true, 4), -0.05);
+}
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModeStressPolicy {
@@ -151,6 +173,19 @@ impl Config {
             }
         }
         Ok(c)
+    }
+    pub fn combat_history(&self, rules: &dd_data::combat::Rules, name: &str, count: u32) -> Result<f32, String> {
+        let crit = name == "consecutive_monster_crits";
+        let custom = match name {
+            "consecutive_monster_crits" => &rules.monster_crit_history,
+            "consecutive_monster_dodges" => &rules.monster_dodge_history,
+            _ => return Err("invalid combat history counter".into()),
+        };
+        // Missing keeps the executable defaults. An explicit [] clears the table.
+        if let Some(rows) = custom {
+            return Ok(history_modifier(rows, crit, count));
+        }
+        self.history(name, count)
     }
     pub fn history(&self, name: &str, count: u32) -> Result<f32, String> {
         let mut result = 0.0f32;

@@ -27,6 +27,8 @@ pub(crate) struct EquippedBuff {
 pub(crate) type EquippedBuffs = std::sync::Arc<[EquippedBuff]>;
 
 const ATTACK: &str = "attack_skill_additional_effects";
+const MELEE_ATTACK: &str = "melee_attack_skill_additional_effects";
+const RANGED_ATTACK: &str = "ranged_attack_skill_additional_effects";
 const ATTACK_CRIT: &str = "attack_crit_additional_effects";
 const FRIENDLY: &str = "friendly_skill_additional_effects";
 const RIPOSTE: &str = "riposte_skill_additional_effects";
@@ -41,10 +43,10 @@ const MILLER_PIPE: &str = "com_millers_pipe";
 pub(crate) const MILLER_KILL_HEAL: &str = "Miller Pipe Stress Heal";
 const TURN: &str = "turn_end_additional_effects";
 const WAS_HIT: &str = "was_hit_additional_effects";
+const HIT_HEROES: &str = "was_hit_all_heroes_additional_effects";
+const HIT_MONSTERS: &str = "was_hit_all_monsters_additional_effects";
 const ON_DODGE: &str = "on_dodge_additional_effects";
 const SCARF: &str = "rw_warm_scarf";
-const BLANKET: &str = "rw_set_knitted_blanket";
-const BLANKET_PASSIVE: &str = "TRINKET_RW_PROT_B1";
 const EFFIGY: &str = "rw_charcoal_effigy";
 const ROUND: &str = "round_end_additional_effects";
 const ASH: &str = "pile_of_ash";
@@ -117,16 +119,14 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
                 if matches!(item["id"].as_str(), Some(EFFIGY | SCARF)) && value == ASH => {
                 entry(game, ASH)?;
             }
-            WAS_HIT if item["id"] == EFFIGY && item.get("trigger_limit").is_some() => (),
-            WAS_HIT if item["id"] == BLANKET && item.get("trigger_limit").is_none() => (),
-            ON_DODGE if item["id"] == SCARF && item.get("trigger_limit").is_some() => (),
+            WAS_HIT | HIT_HEROES | HIT_MONSTERS | ON_DODGE => (),
             ROUND if item["id"] == ASH => (),
-            ATTACK | ATTACK_CRIT => (),
-            FRIENDLY | KILL | RIPOSTE if item.get("trigger_limit").is_none() => (),
+            ATTACK | MELEE_ATTACK | RANGED_ATTACK | ATTACK_CRIT | RIPOSTE | RIPOSTE_CRIT => (),
+            FRIENDLY | KILL if item.get("trigger_limit").is_none() => (),
             KILL_MONSTERS if item["id"] == MILLER_PIPE && item.get("trigger_limit").is_none() => (),
             DEATH_HEROES if matches!(item["id"].as_str(), Some(FARM_COAT | MILLER_PIPE))
                 && item.get("trigger_limit").is_none() => (),
-            RIPOSTE_KILL | RIPOSTE_CRIT
+            RIPOSTE_KILL
                 if item["id"] == PHANTOM_WIT && item.get("trigger_limit").is_none() => (),
             TURN | VICTORY if item.get("trigger_limit").is_some() => (),
             _ => return Err("无法预测: 尚未支持的饰品事件或套装".into()),
@@ -138,9 +138,13 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
     for raw in records(game, item, WAS_KILLED)? {
         qualify_death_destruction(raw)?;
     }
-    for event in [ATTACK, ATTACK_CRIT] {
+    for event in [ATTACK, MELEE_ATTACK, RANGED_ATTACK, ATTACK_CRIT, RIPOSTE, RIPOSTE_CRIT] {
         for raw in records(game, item, event)? {
-            qualify_attack(raw)?;
+            if event == RIPOSTE_CRIT && item["id"] == PHANTOM_WIT && raw.param("heal_percent").is_some() {
+                qualify_riposte_heal(raw, "Duelist Phantom Wit On Riposte Crit", "10%")?;
+            } else if !matches!(event, RIPOSTE | RIPOSTE_CRIT) || qualify_riposte(raw).is_err() {
+                qualify_attack(raw)?;
+            }
             if is_trigger(raw)? && item.get("trigger_limit").is_none() {
                 return Err("无法预测: limited attack effect without a native trinket counter".into());
             }
@@ -151,16 +155,8 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
             return Err("无法预测: unsupported friendly equipment effect".into());
         }
     }
-    for raw in records(game, item, RIPOSTE)? {
-        qualify_riposte(raw)?;
-    }
-    for (event, name, percent) in [
-        (RIPOSTE_KILL, "Duelist Phantom Wit On Riposte Kill", "25%"),
-        (RIPOSTE_CRIT, "Duelist Phantom Wit On Riposte Crit", "10%"),
-    ] {
-        for raw in records(game, item, event)? {
-            qualify_riposte_heal(raw, name, percent)?;
-        }
+    for raw in records(game, item, RIPOSTE_KILL)? {
+        qualify_riposte_heal(raw, "Duelist Phantom Wit On Riposte Kill", "25%")?;
     }
     for event in [KILL, KILL_MONSTERS, DEATH_HEROES] {
         for raw in records(game, item, event)? {
@@ -169,15 +165,22 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
             }
         }
     }
-    for raw in records(game, item, WAS_HIT)? {
-        if item["id"] == BLANKET {
-            qualify_hit_burn(raw)?;
-        } else {
-            qualify_hit_heal(raw)?;
+    for event in [WAS_HIT, HIT_HEROES, HIT_MONSTERS, ON_DODGE] {
+        for raw in records(game, item, event)? {
+            if is_trigger(raw)? && item.get("trigger_limit").is_none() {
+                return Err(format!("无法预测: {event} trigger without a physical counter"));
+            }
+            let scope = dd_data::combat::text(raw, "target")?;
+            if !crate::effect_dispatch::actor_scope(scope) {
+                return Err(format!("无法预测: {event} effect target {scope}"));
+            }
+            if raw.param("heal").is_some() && scope == "performer" {
+                qualify_hit_heal(raw)?;
+            }
+            if raw.param("shuffletarget").is_some() && is_trigger(raw)? {
+                qualify_dodge_shuffle(raw)?;
+            }
         }
-    }
-    for raw in records(game, item, ON_DODGE)? {
-        qualify_dodge_shuffle(raw)?;
     }
     for raw in records(game, item, ROUND)? {
         qualify_round_burn(raw)?;
@@ -195,8 +198,10 @@ pub(crate) fn qualify(game: &GameData, item: &Json) -> Result<(), String> {
             shape(raw, &["gain_trinket"], "this_trinket")?;
             entry(game, dd_data::combat::text(raw, "gain_trinket")?)?;
         } else {
-            shape(raw, &["trigger_limit_minimum_increase", "trigger_limit_maximum_increase"], "this_trinket")?;
-            increase(raw)?;
+            shape(raw, &["trigger_limit_minimum_increase", "trigger_limit_maximum_increase",
+                "trigger_limit_minimum_decrease", "trigger_limit_maximum_decrease", "set_trigger_limit"],
+                "this_trinket")?;
+            counter_change(raw)?;
         }
     }
     Ok(())
@@ -269,7 +274,8 @@ pub(crate) fn import_quest_state(item: &mut Node, live: &Json) -> Result<(), Str
 
 fn qualify_attack(raw: &Record) -> Result<(), String> {
     let common = ["name", "target", "curio_result_type", "chance", "on_hit", "on_miss",
-        "queue", "apply_once", "has_description"];
+        "queue", "apply_once", "has_description", "apply_with_result", "is_trigger_effect",
+        "individual_target_actor_rolls"];
     let target = dd_data::combat::text(raw, "target")?;
     if target == "target_enemy_rank" {
         crate::force_effect::enemy_rank_mask(raw)?;
@@ -281,7 +287,11 @@ fn qualify_attack(raw: &Record) -> Result<(), String> {
     let blight = target == "target" && raw.param("dotPoison").is_some();
     let bleed = target == "target" && raw.param("dotBleed").is_some();
     let payload: &[&str] = match target {
-        "performer" if skill_named_buff(raw, false)? => &["buff_ids", "duration"],
+        "performer" | "target" | "target_group" | "performer_group" | "performer_group_other"
+            if raw.param("buff_ids").is_some() => &["buff_ids", "duration", "buff_duration_type"],
+        "performer" | "target" | "target_group" | "performer_group" | "performer_group_other"
+            if raw.param("health_damage_blocks").is_some() => &["health_damage_blocks", "duration"],
+        "target" if raw.param("tag").is_some() => &["tag", "duration"],
         "performer" if raw.param("stress").is_some() => &["stress", "crit_doesnt_apply_to_roll"],
         "performer" if raw.param("riposte").is_some() => &["riposte", "duration",
             "riposte_on_hit_chance_add", "riposte_on_miss_chance_add"],
@@ -292,17 +302,12 @@ fn qualify_attack(raw: &Record) -> Result<(), String> {
             &["health_damage", "health_damage_percent", "crit_doesnt_apply_to_roll"],
         "target" if raw.param("dotBurn").is_some() => &["dotBurn", "dot_irresistible",
             "is_trigger_effect", "can_apply_on_death", "can_apply_on_corpse"],
-        "target_group" if is_trigger(raw)? && raw.param("buff_ids").is_some() =>
-            &["buff_ids", "duration", "is_trigger_effect"],
         _ => return Err("无法预测: 尚未支持的攻击饰品效果".into()),
     };
-    let hit_dot = blight || bleed;
-    if !hit_dot && !crate::effects::flag(raw, "queue")?
-        || hit_dot && (!crate::effects::flag(raw, "on_hit")? || crate::effects::flag(raw, "on_miss")?
-            || raw.param("apply_once").is_some_and(|_| crate::effects::flag(raw, "apply_once") != Ok(false))
-            || dd_data::combat::text(raw, "curio_result_type")? != "negative")
-        || target != "target" && !crate::effects::flag(raw, "apply_once")?
-        || raw.params.iter().any(|param| {
+    for key in ["on_hit", "on_miss", "queue", "apply_once", "apply_with_result", "individual_target_actor_rolls"] {
+        if raw.param(key).is_some() { crate::effects::flag(raw, key)?; }
+    }
+    if raw.params.iter().any(|param| {
             !common.contains(&param.name.as_str()) && !payload.contains(&param.name.as_str())
         })
     {
@@ -615,13 +620,46 @@ pub(crate) fn is_trigger(raw: &Record) -> Result<bool, String> {
         .map(|flag| flag.unwrap_or(false))
 }
 
-fn increase(raw: &Record) -> Result<(i32, i32), String> {
-    let minimum = dd_data::combat::text(raw, "trigger_limit_minimum_increase")?.parse::<i32>().map_err(|e| e.to_string())?;
-    let maximum = dd_data::combat::text(raw, "trigger_limit_maximum_increase")?.parse::<i32>().map_err(|e| e.to_string())?;
-    if minimum < 0 || minimum > maximum {
-        return Err("invalid trinket trigger recharge interval".into());
+#[derive(Debug, PartialEq)]
+enum CounterChange {
+    Set(i32),
+    Delta { low: i32, high: i32, decrease: bool },
+    Unchanged,
+}
+
+// Choose exactly one operation. Even a fixed nonzero
+// interval goes through Rules. Only the stored result is floored at zero.
+fn counter_change(raw: &Record) -> Result<CounterChange, String> {
+    let read = |field: &str, default| {
+        if raw.param(field).is_none() { return Ok(default); }
+        dd_data::combat::text(raw, field)?.parse::<i32>().map_err(|e| e.to_string())
+    };
+    let set = read("set_trigger_limit", -1)?;
+    if set != -1 { return Ok(CounterChange::Set(set.max(0))); }
+    for (min, max, decrease) in [
+        ("trigger_limit_minimum_decrease", "trigger_limit_maximum_decrease", true),
+        ("trigger_limit_minimum_increase", "trigger_limit_maximum_increase", false),
+    ] {
+        let (low, high) = (read(min, 0)?, read(max, 0)?);
+        if low <= 0 && high <= 0 { continue; }
+        if low < 0 || low > high || high - low == i32::MAX {
+            return Err("unsupported trinket counter interval".into());
+        }
+        return Ok(CounterChange::Delta { low, high, decrease });
     }
-    Ok((minimum, maximum))
+    Ok(CounterChange::Unchanged)
+}
+
+#[test]
+fn counter_set_precedes_decrease_and_increase() {
+    let read = |fields: &str| {
+        let d = dd_data::darkest::parse_str(&format!("effect: .name a {fields}"));
+        counter_change(&d.records[0]).unwrap()
+    };
+    assert_eq!(read(".set_trigger_limit 0 .trigger_limit_maximum_decrease 3"), CounterChange::Set(0));
+    assert_eq!(read(".set_trigger_limit -1 .trigger_limit_maximum_decrease 3 .trigger_limit_maximum_increase 5"),
+               CounterChange::Delta {low: 0, high: 3, decrease: true});
+    assert_eq!(read(".trigger_limit_maximum_decrease 0"), CounterChange::Unchanged);
 }
 
 struct Equipped {
@@ -1059,31 +1097,12 @@ fn expend(
     Ok(exhausted)
 }
 
-fn qualify_hit_burn(raw: &Record) -> Result<(), String> {
-    let fields = ["name", "target", "curio_result_type", "chance", "dotBurn",
-        "dot_irresistible", "on_hit", "on_miss", "apply_once"];
-    if dd_data::combat::text(raw, "target")? != "performer"
-        || dd_data::combat::text(raw, "curio_result_type")? != "negative"
-        || !["on_hit", "dot_irresistible", "apply_once"].iter().all(|flag|
-            crate::effects::flag(raw, flag) == Ok(true))
-        || crate::effects::flag(raw, "on_miss")?
-        || raw.params.iter().any(|field| !fields.contains(&field.name.as_str()))
-        || dd_data::combat::text(raw, "dotBurn")?.parse::<i32>().ok().is_none_or(|n| n <= 0)
-    {
-        return Err("无法预测: unsupported on-hit equipment Burn".into());
-    }
-    Ok(())
-}
-
 fn qualify_hit_heal(raw: &Record) -> Result<(), String> {
     let fields = ["name", "target", "curio_result_type", "chance", "on_hit", "on_miss",
-        "queue", "is_trigger_effect", "heal", "buff_duration_type"];
+        "queue", "apply_once", "apply_with_result", "is_trigger_effect", "heal", "buff_duration_type"];
     if dd_data::combat::text(raw, "target")? != "performer"
         || dd_data::combat::text(raw, "curio_result_type")? != "positive"
         || dd_data::combat::text(raw, "buff_duration_type")? != "combat_end"
-        || !["on_hit", "queue", "is_trigger_effect"].iter().all(|flag|
-            crate::effects::flag(raw, flag) == Ok(true))
-        || crate::effects::flag(raw, "on_miss")?
         || raw.params.iter().any(|field| !fields.contains(&field.name.as_str()))
         || dd_data::combat::text(raw, "heal")?.parse::<i32>().ok().is_none_or(|n| n <= 0)
     {
@@ -1094,12 +1113,10 @@ fn qualify_hit_heal(raw: &Record) -> Result<(), String> {
 
 pub(crate) fn qualify_dodge_shuffle(raw: &Record) -> Result<(), String> {
     let fields = ["name", "target", "chance", "shuffletarget", "on_hit", "on_miss",
-        "apply_once", "can_apply_on_death", "is_trigger_effect"];
+        "queue", "apply_once", "can_apply_on_death", "is_trigger_effect"];
     if dd_data::combat::text(raw, "target")? != "target"
         || raw.param("shuffletarget").is_none_or(|field| !field.values.is_empty())
-        || !["on_miss", "apply_once", "can_apply_on_death", "is_trigger_effect"].iter().all(|flag|
-            crate::effects::flag(raw, flag) == Ok(true))
-        || crate::effects::flag(raw, "on_hit")?
+        || !is_trigger(raw)?
         || raw.params.iter().any(|field| !fields.contains(&field.name.as_str()))
     {
         return Err("无法预测: unsupported dodge equipment shuffle".into());
@@ -1145,18 +1162,40 @@ fn transform_exhausted(
 }
 
 pub(crate) struct ReactiveEffect {
-    event: &'static str,
+    equipment_event: Option<&'static str>,
     pending: Pending,
+    counter_skill: Option<Box<Skill>>,
 }
 
 #[derive(Default)]
 pub(crate) struct ReactiveEquipment {
-    paid: BTreeMap<(ActorKey, &'static str), BTreeSet<usize>>,
+    paid: BTreeMap<(u32, &'static str), BTreeSet<usize>>,
 }
 
 impl ReactiveEquipment {
-    /// 5bc492 finishes the current TargetData's skill effects first. Then
-    /// 5ba86d/5bb0aa queue equipment and 5bac44 handles on-hit transfer.
+    /// Call the same result callback for a counter. Keep that skill's
+    /// context through the later FIFO drain, including when the counter missed.
+    pub(crate) fn after_counter(
+        state: &mut BattleState, game: &GameData, counter: &crate::riposte::Counterattack,
+    ) -> Result<Vec<ReactiveEffect>, String> {
+        let Some(result) = &counter.target else { return Ok(Vec::new()); };
+        if state.steam_qualification.is_none() {
+            return Ok(Vec::new());
+        }
+        let skill = state.actors.iter().find(|a| a.key == counter.performer)
+            .and_then(crate::riposte::class_skill).ok_or("counterattack reaction skill absent")?.clone();
+        let resolver = Resolver::for_riposte(game, counter.performer)?;
+        let mut entries = Self::after_primary_target(
+            state, game, &resolver, &skill, counter.performer, result.target, result.result.hit, result.stats.dodge,
+        )?;
+        for entry in &mut entries {
+            entry.counter_skill = Some(Box::new(skill.clone()));
+        }
+        Ok(entries)
+    }
+
+    /// This pass processes only apply_with_result. The hit/miss callback
+    /// rolls and enqueues before ordinary effects are dispatched.
     pub(crate) fn after_primary_target(
         state: &mut BattleState, game: &GameData, resolver: &Resolver<'_>, skill: &Skill,
         attacker: ActorKey, target: ActorKey, hit: bool, defense: f32,
@@ -1167,43 +1206,84 @@ impl ReactiveEquipment {
             return Ok(Vec::new());
         }
         let defender = state.actors.iter().find(|actor| actor.key == target)
-            .ok_or("primary reaction defender absent")?.clone();
+            .ok_or("reaction defender absent")?.clone();
+        // Select the popup and remove Touche before both paths
+        // converge. MISS and DODGE both use the on_dodge category.
         if !hit && defense > 0.0 {
             crate::effects::consume_duelist_dodge(state, resolver, &defender)?;
         }
-        let event = if hit { WAS_HIT } else { ON_DODGE };
         let mut pending = Vec::new();
-        let guid = defender.key.guid;
-        // The original catalog attaches this unconditional passive only to
-        // the Knitted Blanket. Steam import checks its physical provider.
-        let blanket = hit && passive_equipment(state, guid)
-            .is_some_and(|buffs| buffs.iter().any(|buff| buff.id == BLANKET_PASSIVE));
-        if defender.hero.is_some()
-            && (blanket || state.input_context.round_trinket_targets.contains_key(&guid))
-        {
+        if defender.hero.is_some() {
             let items = equipped(state, game, &defender)?;
             for item in &items {
                 let first = items.iter().find(|other| other.definition["id"] == item.definition["id"])
                     .ok_or("original reactive equipment absent")?;
-                if first.count == Some(0) {
-                    continue;
+                let events: &[&'static str] = if hit {
+                    &[WAS_HIT, HIT_HEROES, HIT_MONSTERS]
+                } else {
+                    &[ON_DODGE]
+                };
+                for &event in events {
+                    let records = records(game, &item.definition, event)?;
+                    if records.is_empty() {
+                        continue;
+                    }
+                    let mut recipients = Vec::new();
+                    if matches!(event, WAS_HIT | ON_DODGE) {
+                        recipients.push(attacker);
+                    } else {
+                        // Swap the two party
+                        // vectors for a controlled Hero. The wearer stays source.
+                        let side = if event == HIT_HEROES { target.side }
+                            else if target.side == Side::Heroes { Side::Monsters } else { Side::Heroes };
+                        for actor in state.actors.iter().filter(|actor| actor.key.side == side) {
+                            if !crate::riposte::actor_is_dead(state, actor)?
+                                && state.input_context.newly_detached_prisoner != Some(actor.key)
+                            {
+                                recipients.push(actor.key);
+                            }
+                        }
+                    }
+                    for recipient in recipients {
+                        for raw in &records {
+                            // Filter individual trigger rows on exhaustion.
+                            if first.count == Some(0) && is_trigger(raw)? {
+                                continue;
+                            }
+                            let roll = state.rng.draw("Rules", format_args!("{event} chance (60b336)"), Call::Uniform)?
+                                .parse::<f32>()?;
+                            pending.push(ReactiveEffect {
+                                equipment_event: Some(event), counter_skill: None,
+                                pending: Pending {
+                                    resolved_chance: None, individual_roll: false,
+                                    name: dd_data::combat::text(raw, "name")?.into(),
+                                    performer: target, target: recipient, roll, critical: false, critical_multiplier: None,
+                                },
+                            });
+                        }
+                    }
                 }
-                for raw in records(game, &item.definition, event)? {
-                    // 60b140 builds its own queue entry and never consults
-                    // the skill's apply-once ledger.
-                    let roll = state.rng.draw("Rules", format_args!("{event} chance (60b336)"), Call::Uniform)?
-                        .parse::<f32>()?;
-                    pending.push(ReactiveEffect { event, pending: Pending {
-                        resolved_chance: None, individual_roll: false,
-                        name: dd_data::combat::text(raw, "name")?.into(),
-                        performer: target, target: attacker, roll, critical: false, critical_multiplier: None,
-                    }});
+            }
+        } else if hit {
+            // Always append
+            // both lists in file order with the struck monster as performer.
+            let reactions = &defender.definition.mechanics.boss.reactions;
+            for (list, recipient) in [(&reactions.hit_performer, attacker), (&reactions.hit_target, target)] {
+                for effect in list {
+                    let roll = state.rng.draw("Rules", "defender hit reaction", Call::Uniform)?.parse::<f32>()?;
+                    pending.push(ReactiveEffect {
+                        equipment_event: None, counter_skill: None,
+                        pending: Pending {
+                            name: effect.name.clone(), performer: target, target: recipient,
+                            resolved_chance: None, individual_roll: false, roll, critical: false, critical_multiplier: None,
+                        },
+                    });
                 }
             }
         }
         if hit {
             let performer = state.actors.iter().find(|actor| actor.key == attacker)
-                .ok_or("primary reaction attacker absent")?.clone();
+                .ok_or("reaction attacker absent")?.clone();
             crate::buff_transfer::on_hit(state, game, resolver, &performer, &defender, skill)?;
         }
         Ok(pending)
@@ -1213,33 +1293,37 @@ impl ReactiveEquipment {
         &mut self, state: &mut BattleState, game: &GameData, skill: &Skill,
         effect: ReactiveEffect, applied: &mut Vec<Applied>,
     ) -> Result<Option<crate::healing::HealResult>, String> {
-        let ReactiveEffect { event, pending } = effect;
-        let Some(hero) = state.actors.iter().find(|actor| actor.key == pending.performer).cloned()
-            else { return Ok(None); };
-        let Some(attacker) = state.actors.iter().find(|actor| actor.key == pending.target)
-            else { return Ok(None); };
-        let raw = game.effect_source(&pending.name)?;
-        let target = if event == ON_DODGE { attacker } else { &hero };
-        if !crate::effects::target_eligible(state, game, target, raw)? {
+        let ReactiveEffect { equipment_event, pending, counter_skill } = effect;
+        let skill = counter_skill.as_deref().unwrap_or(skill);
+        let Some(event) = equipment_event else {
+            applied.extend(crate::effect_dispatch::dispatch(state, game, skill, &pending, "Battle", false)?);
             return Ok(None);
-        }
-        let heal = if event == ON_DODGE {
-            applied.push(crate::effects::apply_in_battle_queue(state, game, skill, &pending)?);
-            None
-        } else if raw.param("dotBurn").is_some() {
-            let self_burn = Pending { target: hero.key, ..pending };
-            applied.push(crate::effects::apply_in_battle_queue(state, game, skill, &self_burn)?);
-            return Ok(None); // The Blanket effect has no trigger counter.
-        } else {
-            apply_equipment_heal(state, game, &hero, raw, &pending)?
         };
-        let hero = state.actors.iter().find(|actor| actor.key == hero.key)
-            .ok_or("reactive equipment owner absent after effect")?.clone();
-        let mut items = equipped(state, game, &hero)?;
-        let paid = self.paid.entry((hero.key, event)).or_default();
-        let exhausted = expend(state, &hero, &items, event, &pending.name, paid)?;
-        transform_exhausted(state, game, &hero, &mut items, event, &pending.name)?;
-        destroy_equipment(state, game, &hero, &mut items, &exhausted)?;
+        // Expand exactly once, at dequeue. This also resolves a wearer whose
+        // side changed while ordinary immediate effects were running.
+        let selected = crate::effect_dispatch::expand(state, game, &pending)?;
+        let Some(first) = selected.first() else { return Ok(None); };
+        let owner = first.performer;
+        let raw = game.effect_source(&pending.name)?;
+        let heal = if raw.param("heal").is_some() && dd_data::combat::text(raw, "target")? == "performer" {
+            let hero = state.actors.iter().find(|actor| actor.key == owner)
+                .ok_or("reactive equipment owner absent")?.clone();
+            apply_equipment_heal(state, game, &hero, raw, first)?
+        } else {
+            for target in &selected {
+                applied.push(crate::effects::apply_selected(state, game, skill, target, "Battle", false)?);
+            }
+            None
+        };
+        if is_trigger(raw)? {
+            let hero = state.actors.iter().find(|actor| actor.key == owner)
+                .ok_or("reactive equipment owner absent after effect")?.clone();
+            let mut items = equipped(state, game, &hero)?;
+            let paid = self.paid.entry((hero.key.guid, event)).or_default();
+            let exhausted = expend(state, &hero, &items, event, &pending.name, paid)?;
+            transform_exhausted(state, game, &hero, &mut items, event, &pending.name)?;
+            destroy_equipment(state, game, &hero, &mut items, &exhausted)?;
+        }
         Ok(heal)
     }
 }
@@ -1269,7 +1353,7 @@ fn begin_contextless_self_heal(
     // 4c81fe reads the target's maximum HP and multiplies in f32 before
     // invoking the same heal as 4c81ad. Source 6 and the can-crit flag are
     // native defaults. The incoming Riposte critical only affects the gate.
-    let mut stats = resolver.context_healing(state, hero, hero, heal_source)?;
+    let stats = resolver.context_healing(state, hero, hero, heal_source)?;
     let amount = if raw.param("heal_percent").is_some() {
         let fraction = crate::native_number::darkest(dd_data::combat::text(raw, "heal_percent")?)?;
         stats.maximum_hp * fraction
@@ -1285,6 +1369,7 @@ fn finish_contextless_heal(
     if heal.recovery_unavailable {
         crate::death_door::recover(state, game, hero)?;
     }
+    crate::hp_reaction011::after_heal(state, game, hero, heal)?;
     crate::hp_reaction011::cleanup_actor(state, game, hero)
 }
 
@@ -1304,8 +1389,8 @@ pub(crate) fn settle_equipment_heal_relief(
 
 pub(crate) struct SkillEffects<'a> {
     items: Vec<Equipped>,
-    effects: Vec<(&'static str, &'a str, &'a Record)>,
-    dispatched: BTreeSet<&'a str>,
+    effects: Vec<(usize, &'static str, &'a str, &'a Record)>,
+    dispatched: BTreeSet<String>,
     expended: BTreeMap<&'static str, BTreeSet<usize>>,
 }
 
@@ -1314,7 +1399,17 @@ impl<'a> SkillEffects<'a> {
     pub(crate) fn collect(
         state: &BattleState, game: &'a GameData, performer: ActorKey, skill: &Skill,
     ) -> Result<Self, String> {
-        let events: &[&str] = if skill.target.friendly { &[FRIENDLY] } else { &[ATTACK, ATTACK_CRIT] };
+        // Select the categories *inside* each occupied
+        // inventory slot. A miss still gets the type-specific list.
+        let events: &[&str] = if skill.target.friendly {
+            &[FRIENDLY]
+        } else {
+            match skill.tactical.attack_type.as_str() {
+                "melee" => &[ATTACK, MELEE_ATTACK, ATTACK_CRIT],
+                "ranged" => &[ATTACK, RANGED_ATTACK, ATTACK_CRIT],
+                _ => &[ATTACK, ATTACK_CRIT],
+            }
+        };
         Self::collect_events(state, game, performer, events)
     }
 
@@ -1343,7 +1438,7 @@ impl<'a> SkillEffects<'a> {
             for &event in events {
                 for raw in records(game, &item.definition, event)? {
                     if item.count != Some(0) || !is_trigger(raw)? {
-                        effects.push((event, dd_data::combat::text(raw, "name")?, raw));
+                        effects.push((item.slot, event, dd_data::combat::text(raw, "name")?, raw));
                     }
                 }
             }
@@ -1352,11 +1447,13 @@ impl<'a> SkillEffects<'a> {
     }
 
     pub(crate) fn includes(&self, name: &str) -> bool {
-        self.effects.iter().any(|(_, effect, _)| *effect == name)
+        self.effects.iter().any(|(_, _, effect, _)| *effect == name)
     }
 
-    pub(crate) fn raw_effects(&self) -> impl Iterator<Item = &'a Record> + '_ {
-        self.effects.iter().map(|(_, _, effect)| *effect)
+    pub(crate) fn raw_effects(&self, critical: bool) -> impl Iterator<Item = &'a Record> + '_ {
+        self.effects.iter().filter_map(move |&(_, event, _, effect)| {
+            (critical || !matches!(event, ATTACK_CRIT | RIPOSTE_CRIT)).then_some(effect)
+        })
     }
 
     /// 5bffd0 records the effect pointer after its hit/miss gate and before
@@ -1364,16 +1461,37 @@ impl<'a> SkillEffects<'a> {
     pub(crate) fn plan(
         &mut self, performer: ActorKey, target: ActorKey, result: &EffectRoll,
     ) -> Result<Vec<Pending>, String> {
+        let mut seen = std::mem::take(&mut self.dispatched);
+        let planned = self.plan_phase(performer, target, result, false, &mut seen);
+        self.dispatched = seen;
+        planned
+    }
+
+    /// Use the caller's ledger for all sources in the same native pass.
+    /// Select the pass before deciding between immediate and queued execution.
+    pub(crate) fn plan_phase(
+        &self, performer: ActorKey, target: ActorKey, result: &EffectRoll,
+        with_result: bool, seen: &mut BTreeSet<String>,
+    ) -> Result<Vec<Pending>, String> {
         let mut pending = Vec::new();
-        for &(event, name, raw) in &self.effects {
-            if event == ATTACK_CRIT && !result.critical {
+        for &(slot, event, name, raw) in &self.effects {
+            // A previous result/target may already have exhausted or
+            // destroyed this slot. Existing FIFO entries stay intact.
+            let Some(item) = self.items.iter().find(|item| item.slot == slot) else { continue };
+            if item.count == Some(0) && is_trigger(raw)? { continue; }
+            if matches!(event, ATTACK_CRIT | RIPOSTE_CRIT) && !result.critical {
+                continue;
+            }
+            let early = raw.param("apply_with_result").is_some()
+                && crate::effects::flag(raw, "apply_with_result")?;
+            if early != with_result {
                 continue;
             }
             if !crate::effects::flag(raw, if result.hit { "on_hit" } else { "on_miss" })? {
                 continue;
             }
             let once = raw.param("apply_once").is_some() && crate::effects::flag(raw, "apply_once")?;
-            if !once || self.dispatched.insert(name) {
+            if !once || seen.insert(name.to_owned()) {
                 // The FIFO keeps the original TargetData identity even
                 // for a performer effect. Target expansion happens on drain.
                 pending.push(Pending {
@@ -1416,43 +1534,31 @@ impl<'a> SkillEffects<'a> {
         let raw = game.effect_source(&p.name)?;
         let hero = state.actors.iter().find(|actor| actor.key == p.performer)
             .ok_or("attack trinket performer absent")?.clone();
-        // The effect resolves its referenced target first. Group effects
-        // then walk the corresponding current party vector (4c4623).
-        let Some(target) = state.actors.iter().find(|actor| actor.key == p.target) else {
-            return Ok(Vec::new());
-        };
-        // 4f0657 reads one quoted string or one bare token for .target.
-        // Native also accepts the extra token in the Thirsting Blade row.
-        let selector = raw.param("target").and_then(|param| param.values.first())
-            .ok_or("attack trinket target missing")?;
-        let actors = match selector.text.as_str() {
-            "performer" => vec![hero.clone()],
-            "target" => vec![target.clone()],
-            "target_enemy_rank" => {
-                let mask = crate::force_effect::enemy_rank_mask(raw)?;
-                if mask & target.formation_mask == 0 { Vec::new() } else { vec![target.clone()] }
-            }
-            "target_group" | "target_enemy_group" => state.actors.iter().filter(|actor|
-                (actor.key.side == target.key.side) == (selector.text == "target_group")).cloned().collect(),
-            "performer_group" | "performer_group_other" => state.actors.iter().filter(|actor|
-                actor.key.side == hero.key.side && (selector.text == "performer_group" || actor.key != hero.key)).cloned().collect(),
-            _ => return Err("unsupported skill equipment target".into()),
-        };
-        let mut applied = Vec::new();
-        let individual = raw.param("individual_target_actor_rolls").is_some() && crate::effects::flag(raw, "individual_target_actor_rolls")?;
-        for (index, actor) in actors.into_iter().enumerate() {
-            if crate::effects::target_eligible(state, game, &actor, raw)? {
-                let mut pending = p.clone();
-                pending.individual_roll = individual && index > 0;
-                pending.target = actor.key;
-                applied.push(crate::effects::apply(state, game, skill, &pending)?);
-            }
-        }
+        let applied = crate::effect_dispatch::dispatch(state, game, skill, p, "Battle", true)?;
         if !applied.is_empty() && is_trigger(raw)? {
-            let event = self.effects.iter().find_map(|&(event, name, _)| (name == p.name).then_some(event))
-                .ok_or("original skill equipment event absent")?;
-            let expended = self.expended.entry(event).or_default();
-            let exhausted = expend(state, &hero, &self.items, event, &p.name, expended)?;
+            // Scan the authored categories for EACH slot, not
+            // just the category in which this occurrence was dispatched.
+            let mut exhausted = Vec::new();
+            for index in 0..self.items.len() {
+                let item = &self.items[index];
+                if item.count.is_none() { continue; }
+                let Some(event) = [FRIENDLY, ATTACK, MELEE_ATTACK, RANGED_ATTACK,
+                    ATTACK_CRIT, RIPOSTE, RIPOSTE_KILL, RIPOSTE_CRIT].into_iter()
+                    .find(|event| item.has_effect(event, &p.name)) else { continue; };
+                let blocked = self.items.iter().any(|other| other.slot != item.slot
+                    && other.definition["blocks_other_slot_trigger_expend"] == true);
+                if blocked || !self.expended.entry(event).or_default().insert(item.slot) {
+                    continue;
+                }
+                let count = item.count(state, &hero)?;
+                if count > 0 {
+                    item.set_count(state, &hero, count - 1)?;
+                    if count == 1 && item.definition["destroy_on_triggers_exhausted"] == true {
+                        exhausted.push(item.definition["id"].as_str().ok_or("exhausted equipment ID absent")?.to_owned());
+                    }
+                    self.items[index].count = Some(count - 1);
+                }
+            }
             destroy_equipment(state, game, &hero, &mut self.items, &exhausted)?;
         }
         Ok(applied)
@@ -1645,6 +1751,7 @@ pub(crate) fn turn_end(
             if heal.recovery_unavailable {
                 crate::death_door::recover(state, game, hero)?;
             }
+            crate::hp_reaction011::after_heal(state, game, hero, &heal)?;
             if let Some(roll) = heal.critical_stress_roll {
                 crate::effects::self_stress_heal_without_skill(state, game, hero.key, "crit_heal_stress_heal", roll)?;
             }
@@ -1695,11 +1802,17 @@ pub(crate) fn victory(state: &mut BattleState, game: &GameData, heroes: &[Actor]
                         rows.push(fresh_trinket(&rows.len().to_string(), &definition, None)?);
                         state.properties.replace_subtree(document, path, queue)?;
                     } else {
-                        let (low, high) = increase(raw)?;
-                        let add = state.rng.draw("Rules", "battle-complete trinket recharge", Call::IntRange(low, high))?
-                            .parse::<i32>()?;
-                        let n = target.count(state, hero)?.checked_add(add)
-                            .ok_or("trinket trigger counter overflow")?;
+                        let n = match counter_change(raw)? {
+                            CounterChange::Set(n) => n,
+                            CounterChange::Unchanged => continue,
+                            CounterChange::Delta { low, high, decrease } => {
+                                let amount = state.rng.draw("Rules", "battle-complete trinket recharge",
+                                    Call::IntRange(low, high))?.parse::<i32>()?;
+                                let count = target.count(state, hero)?;
+                                if decrease { (count - amount).max(0) }
+                                else { count.checked_add(amount).ok_or("trinket trigger counter overflow")? }
+                            }
+                        };
                         target.set_count(state, hero, n)?;
                     }
                 }

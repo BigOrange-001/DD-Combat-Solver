@@ -352,9 +352,9 @@ fn runtime_spawn_effect(raw: &dd_data::darkest::Record) -> bool {
     raw.param("kill_enemy_types").is_some() || raw.param("tag").is_some()
 }
 
-pub(crate) fn plan_spawn_effects(
+pub(crate) fn apply_spawn_effects(
     state: &mut BattleState, game: &GameData, key: crate::battle_state::ActorKey,
-    out: &mut Vec<crate::effects::Pending>,
+    skill: Option<&dd_data::combat::Skill>,
 ) -> Result<(), String> {
     let newborn = state.actors.iter().find(|actor| actor.key == key).ok_or("spawned Monster absent")?;
     let definition = newborn.definition.clone();
@@ -363,15 +363,30 @@ pub(crate) fn plan_spawn_effects(
         if !runtime_spawn_effect(raw) {
             continue;
         }
-        let scope = dd_data::combat::text(raw, "target")?;
-        if !matches!(scope, "target" | "performer") && !crate::effect_dispatch::party_scope(scope) {
-            return Err(format!("无法预测: spawn effect target {scope}"));
+        let skill = skill.ok_or("无法预测: spawn callback requires a combat skill context")?;
+        // Snapshot matching references in native party order for this one
+        // effect. Each provides a fresh opportunity, then its own .target
+        // expansion runs to completion before the next opportunity is drawn.
+        let family = raw.param("spawn_target_actor_base_class_id")
+            .map(|_| dd_data::combat::text(raw, "spawn_target_actor_base_class_id"))
+            .transpose()?.filter(|id| !id.is_empty());
+        let targets = if let Some(family) = family {
+            let mut matches = Vec::new();
+            for side in [crate::battle_state::Side::Heroes, crate::battle_state::Side::Monsters] {
+                matches.extend(state.actors.iter().filter(|actor|
+                    actor.key.side == side && actor.definition.mechanics.family == family).map(|actor| actor.key));
+            }
+            matches
+        } else {
+            vec![key]
+        };
+        for target in targets {
+            let roll = state.rng.draw("Battle", "spawn effect opportunity", Call::Uniform)?.parse::<f32>()?;
+            crate::effect_dispatch::dispatch(state, game, skill, &crate::effects::Pending {
+                name: effect.name.clone(), resolved_chance: None, individual_roll: false,
+                performer: key, target, roll, critical: false, critical_multiplier: None,
+            }, "Battle", true)?;
         }
-        let roll = state.rng.draw("Battle", "spawn effect opportunity", Call::Uniform)?.parse::<f32>()?;
-        out.push(crate::effects::Pending {
-            name: effect.name.clone(), resolved_chance: None, individual_roll: false,
-            performer: key, target: key, roll, critical: false, critical_multiplier: None,
-        });
     }
     Ok(())
 }
@@ -929,11 +944,7 @@ pub(crate) fn death_phase(
         if crate::native_number::darkest(text(raw, "chance")?)? > roll {
             let count = text(raw, "summon_count")?.parse::<usize>().map_err(|error| error.to_string())?;
             if !(1..=4).contains(&count) { return Err("invalid phase summon count".into()); }
-            let mut callbacks = Vec::new();
-            crate::reinforcements::summon_many(state, game, actor.key, raw, count, false, &mut callbacks)?;
-            if !callbacks.is_empty() {
-                return Err("无法预测: spawn callback requires a combat skill context".into());
-            }
+            crate::reinforcements::summon_many(state, game, actor.key, raw, count, false, None)?;
         }
     }
     Ok(())

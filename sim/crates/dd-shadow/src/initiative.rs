@@ -21,29 +21,37 @@ fn bonus_slot(actor: crate::battle_state::ActorKey, priority: f32, skill_overrid
 /// 5a8e70 inserts a regular initiative for the recipient after the current
 /// physical slot. The priority is midway to its successor, or current minus
 /// one when the source turn is last. No initiative roll is made.
-pub(crate) fn insert_next_hero_turn(
-    state: &mut BattleState, actor: crate::battle_state::ActorKey,
+pub(crate) fn insert_next_turns(
+    state: &mut BattleState, actor: &crate::battle_state::Actor, count: u32,
 ) -> Result<(), String> {
     let cursor = state.context.cursor as usize;
     let current = state.queue.get(cursor).ok_or("missing initiative for granted turn")?;
-    if actor.side != Side::Heroes || current.actor != Some(actor) {
-        return Err("无法预测: granted next turn target or current initiative".into());
+    if count as usize > 32usize.saturating_sub(state.queue.len()) {
+        return Err("无法预测: effect initiative exceeds the supported queue size".into());
     }
     let priority = f32::from_bits(current.priority_bits);
-    let priority = match state.queue.get(cursor + 1) {
-        Some(next) => {
-            let next = f32::from_bits(next.priority_bits);
-            (priority - next) * 0.5 + next
-        }
-        None => priority - 1.0,
-    };
-    let bits = priority.to_bits();
-    let mut raw = vec![0; 24];
-    raw[8..12].copy_from_slice(&bits.to_le_bytes());
-    state.queue.insert(cursor + 1, QueueSlot {
-        actor: Some(actor), priority_bits: bits, is_bonus: 0, skill_override: 0, raw,
-    });
-    save_queue_side(state, Side::Heroes)
+    for _ in 0..count {
+        let next = state.queue.get(cursor + 1).map(|slot| f32::from_bits(slot.priority_bits));
+        let bits = immediate_priority(priority, next).to_bits();
+        let mut raw = vec![0; 24];
+        raw[8..12].copy_from_slice(&bits.to_le_bytes());
+        state.queue.insert(cursor + 1, QueueSlot {
+            actor: Some(actor.key), priority_bits: bits, is_bonus: 0, skill_override: 0, raw,
+        });
+    }
+    save_queue_side(state, if actor.hero.is_some() { Side::Heroes } else { Side::Monsters })
+}
+
+fn immediate_priority(current: f32, next: Option<f32>) -> f32 {
+    next.map_or(current - 1.0, |n| (current - n) * 0.5 + n)
+}
+
+#[test]
+fn immediate_grants_insert_at_the_same_cursor_without_a_speed_roll() {
+    let first = immediate_priority(8.0, None);
+    assert_eq!(first, 7.0);
+    assert_eq!(immediate_priority(8.0, Some(first)), 7.5);
+    assert_eq!(immediate_priority(8.0, Some(4.0)), 6.0);
 }
 
 /// SaveBattle writes native Heroes and Monsters as separate lists, each in
@@ -368,26 +376,24 @@ pub(crate) fn append_steam_rolled_turn(
 
 pub(crate) fn add_effect_turns(
     state: &mut BattleState, game: &GameData, target: &crate::battle_state::Actor, count: u32,
-    instant_source: bool,
 ) -> Result<(), String> {
     let bound = u32::try_from(game.rules.initiative_base).map_err(|_| "invalid initiative base")?;
     if count as usize > 32usize.saturating_sub(state.queue.len()) {
         return Err("无法预测: effect initiative exceeds the supported queue size".into());
     }
+    // Clear the ceiling flag for this caller. Summons still use
+    // append_steam_rolled_turn's separate priority folding path.
     for _ in 0..count {
+        let speed = Resolver::new(game)?.initiative_speed(state, target)?;
         let roll = state.rng.draw("Battle", "effect-granted ordinary initiative", Call::IntN(bound))?
             .parse::<u32>().map_err(|error| error.to_string())?;
-        if instant_source {
-            let speed = Resolver::new(game)?.initiative_speed(state, target)?;
-            let priority_bits = (roll as f32 + speed * f32::from_bits(0x3f8020c5)).to_bits();
-            let mut raw = vec![0; 24];
-            raw[8..12].copy_from_slice(&priority_bits.to_le_bytes());
-            state.queue.push(QueueSlot { actor: Some(target.key), priority_bits, is_bonus: 0, skill_override: 0, raw });
-        } else {
-            append_steam_rolled_turn(state, game, target.key, false, roll)?;
-        }
+        let priority_bits = (roll as f32 + speed * f32::from_bits(0x3f8020c5)).to_bits();
+        let mut raw = vec![0; 24];
+        raw[8..12].copy_from_slice(&priority_bits.to_le_bytes());
+        state.queue.push(QueueSlot { actor: Some(target.key), priority_bits, is_bonus: 0, skill_override: 0, raw });
     }
-    sort_remaining_initiative(state, true)
+    // Pass (true, false) for both ordinary grants and removals.
+    sort_remaining_initiative(state, false)
 }
 
 fn previous_skill_performer(state: &BattleState) -> Result<Option<u32>, String> {

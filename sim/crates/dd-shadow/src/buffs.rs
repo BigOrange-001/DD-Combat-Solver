@@ -264,7 +264,7 @@ fn apply_monster_auras(state: &mut BattleState, actors: &[Actor], spawned: Optio
                 };
                 if buff.rule_type != "always" || buff.is_false_rule || buff.duration.is_some()
                     || buff.duration_type.is_some() || buff.activation.remove_if_not_active
-                    || buff.activation.consume_on_rule_active || !buff.activation.attack_additional_effect_ids.is_empty()
+        || buff.activation.consume_on_rule_active || buff.activation.skill_effect_ids().next().is_some()
                     || !buff.activation.clear_buffs_on_rule_active.is_empty()
                 {
                     return Err("无法预测: Monster class aura activation".into());
@@ -297,7 +297,7 @@ pub fn bleed(
     // kind: Hero -> source6/GUID, Monster -> source5/class hash. Both still
     // retain the performer's GUID and class in the Buff itself.
     let source = damage_dot_source(state, performer);
-    dot(state, performer, target, amount, duration, 5, source)
+    dot(state, performer, target, amount, duration, 5, source, "before_turn")
 }
 pub fn poison(
     state: &mut BattleState,
@@ -307,7 +307,7 @@ pub fn poison(
     duration: i32,
 ) -> Result<Attached, String> {
     let source = damage_dot_source(state, performer);
-    dot(state, performer, target, amount, duration, 4, source)
+    dot(state, performer, target, amount, duration, 4, source, "before_turn")
 }
 
 fn damage_dot_source(state: &BattleState, performer: &Actor) -> u32 {
@@ -321,13 +321,26 @@ fn damage_dot_source(state: &BattleState, performer: &Actor) -> u32 {
     if hero { 6 } else { 5 }
 }
 
-pub(crate) fn restoration(
+pub(crate) fn dot_clock(raw: &dd_data::darkest::Record) -> Result<&str, String> {
+    // Select before_turn for an authored DOT. An explicit none
+    // instead preserves the instance's default after_turn.
+    if raw.param("buff_duration_type").is_none() {
+        return Ok("before_turn");
+    }
+    match dd_data::combat::text(raw, "buff_duration_type")? {
+        "none" | "round" | "after_turn" => Ok("after_turn"),
+        clock @ ("before_turn" | "combat_end" | "quest_end") => Ok(clock),
+        _ => Err("无法预测: unsupported DOT clock".into()),
+    }
+}
+
+pub(crate) fn hp_dot_record(
     state: &mut BattleState, performer: &Actor, target: &Actor, amount: f32, duration: i32,
+    stat: u32, raw: &dd_data::darkest::Record,
 ) -> Result<Attached, String> {
-    // Linux d8aad7 clears the damaging-DOT flag, so d8692f skips the
-    // Hero/Monster damage source selection. The zero initialized source
-    // survives d8699f, while performer GUID/class are still recorded.
-    dot(state, performer, target, amount, duration, 36, 0)
+    // Only assign a damage source to damaging DOTs.
+    let source = if stat == 36 { 0 } else { damage_dot_source(state, performer) };
+    dot(state, performer, target, amount, duration, stat, source, dot_clock(raw)?)
 }
 pub(crate) fn apply_burn_amount(
     state: &mut BattleState, performer: &Actor, target: &Actor, base: f32, modifier: f32,
@@ -359,7 +372,7 @@ pub(crate) fn add_burn(
     }
     if let Some(performer) = performer {
         let source = if performer.key.side == Side::Heroes { 6 } else { 5 };
-        dot(state, performer, target, stacks as f32, 9999, 88, source)?;
+        dot(state, performer, target, stacks as f32, 9999, 88, source, "before_turn")?;
     } else {
         let mut row = crate::skill_buffs::stat_buff_node(88, "", stacks as f32, 9999, 1, 0, "");
         row.at_mut("duration_type")?.set(Value::String("before_turn".into()))?;
@@ -415,9 +428,12 @@ fn dot(
     duration: i32,
     stat: u32,
     damage_source: u32,
+    clock: &str,
 ) -> Result<Attached, String> {
-    if amount <= 0.0 || !amount.is_finite() || duration <= 0 {
-        return Err("无法预测: original bleed attachment context not implemented".into());
+    if !amount.is_finite() || duration <= 0 || amount == 0.0
+        || amount < 0.0 && (state.steam_qualification.is_none() || !matches!(stat, 4 | 5 | 36))
+    {
+        return Err("无法预测: invalid HP DOT amount or duration".into());
     }
     let guid_path = format!("{}/buff_group_next_guid", target.actor_path);
     let guid = match state.properties.value(&target.document, &guid_path)? {
@@ -430,7 +446,7 @@ fn dot(
         ("stat_sub_type", Value::String(String::new())),
         ("amount", f32_value(amount)),
         ("duration", Value::Int32(duration)),
-        ("duration_type", Value::String("before_turn".into())),
+        ("duration_type", Value::String(clock.into())),
         ("source", Value::Uint32(1)),
         ("sourcedata_number", Value::Uint32(0)),
         ("rule", Value::Uint32(0)),
@@ -469,6 +485,9 @@ fn dot(
     properties.set(&target.document, &guid_path, Value::Uint32(next_guid))?;
     properties.replace_subtree(&target.document, &path, group)?;
     state.properties = properties;
+    if state.steam_qualification.is_some() {
+        crate::conditional_buffs::refresh(state, target, None)?;
+    }
     Ok(Attached {
         guid,
         amount,

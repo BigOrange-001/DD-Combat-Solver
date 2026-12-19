@@ -179,6 +179,9 @@ fn hp_ticks(
     let mut source_type = 0u32;
     let mut source_data = 0u32;
     let mut damage_type = 0u32;
+    let steam = state.steam_qualification.is_some();
+    let mut positive_hp_row = false;
+    let mut signed_hp_row = false;
     for id in state
         .properties
         .children(&actor.document, &format!("{}/buff_group", actor.actor_path))?
@@ -191,11 +194,18 @@ fn hp_ticks(
         let amount = state
             .properties
             .float(&actor.document, &format!("{prefix}/amount"))?;
-        if stat==36 && amount<0.0 {
+        if !amount.is_finite() {
+            return Err("无法预测: nonfinite DOT amount".into());
+        }
+        if !steam && stat==36 && amount<0.0 {
             return Err("无法预测: negative restoration aggregate not aligned".into());
         }
-        if amount <= 0.0 {
+        if amount == 0.0 || amount < 0.0 && (!steam || stat == 34) {
             continue;
+        }
+        if matches!(stat, 4 | 5 | 36) {
+            positive_hp_row |= amount > 0.0;
+            signed_hp_row |= amount < 0.0;
         }
         if stat == 34 && state.steam_qualification.is_some() && state.route_loot.is_some() {
             continue;
@@ -252,6 +262,20 @@ fn hp_ticks(
             damage_type = if stat == 4 { 7 } else { 5 };
         }
     }
+    // Use signed amounts after the positive-row gate.
+    // A disabled HP pass cannot cancel damage from a later Burn pass.
+    if !positive_hp_row {
+        raw_amount = 0.0;
+        source_type = 0;
+        source_data = 0;
+        damage_type = 0;
+        restoration_amount = 0.0;
+    }
+    if !raw_amount.is_finite() || !restoration_amount.is_finite()
+        || signed_hp_row && !combined_burn && raw_amount != 0.0 && restoration_amount != 0.0
+    {
+        return Err("无法预测: signed DOT with ambiguous healing/damage callback".into());
+    }
     let mut burn = None;
     if combined_burn && state.steam_qualification.is_some() {
         // 47c579 consumes the skip marker even when there are no stacks.
@@ -292,6 +316,9 @@ fn hp_ticks(
         }
         let resolver = Resolver::new(game)?;
         let received = (resolver.dot_damage_factor(state, actor)? * raw_amount).round();
+        if !received.is_finite() || received < 0.0 {
+            return Err("无法预测: negative or nonfinite DOT damage after modifiers".into());
+        }
         let before = state.hp(actor.key)?;
         require_dot_health_callback(state, game, actor)?;
         let supported_monster_source = source_type == 6 || damage_type == 19;
@@ -307,10 +334,10 @@ fn hp_ticks(
             && crate::monster_life::dot_kind_replacement_disabled(game,actor,damage_type)?;
         let hero_enters = state.steam_qualification.is_some() && actor.hero.is_some()
             && before > 0.0 && received >= before;
-        let hero_tests_death = state.steam_qualification.is_some() && state.route_loot.is_some()
-            && actor.hero.is_some() && before == 0.0 && received > 0.0;
+        let at_door = state.steam_qualification.is_some() && state.route_loot.is_some()
+            && actor.hero.is_some() && before == 0.0 && !crate::lifecycle::hero_is_dead(state, actor)?;
         let shared_health = state.input_context.steam_boss_rules && actor.definition.mechanics.boss.shared_health.is_some();
-        if !hero_tests_death && !awaits_phase && (before <= 0.0
+        if !at_door && !awaits_phase && (before <= 0.0
             || (received >= before && !ordinary_corpse_death && !ordinary_dot_death && !hero_enters && !shared_health))
         {
             if actor.hero.is_none() && actor.key.side == Side::Monsters {
@@ -321,8 +348,12 @@ fn hp_ticks(
         if actor.hero.is_none() && actor.key.side==Side::Monsters && received==0.0 && crate::monster_life::available(state){
             return Err("无法预测: rounded-zero Monster DOT source private fields not aligned".into());
         }
-        let mut after = if hero_tests_death {
-            crate::death_door::survive_dot(state, game, actor)?;
+        let mut after = if at_door {
+            // Test the final damage kind, including a
+            // combined tick. A skipped check does not increment survived.
+            if dot_tests_death(damage_type, received, game.rules.stress.dots_can_deathblow) {
+                crate::death_door::survive_dot(state, game, actor)?;
+            }
             state.hp(actor.key)?
         } else if hero_enters {
             0.0
@@ -431,6 +462,21 @@ fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Act
         }
     }
     Ok(())
+}
+
+fn dot_tests_death(kind: u32, damage: f32, enabled: bool) -> bool {
+    damage > 0.0 && (enabled || !matches!(kind, 5 | 7))
+}
+
+#[cfg(test)]
+#[test]
+fn dot_death_switch_skips_bleed_and_blight_only() {
+    for kind in [5, 7] {
+        assert!(!dot_tests_death(kind, 2.0, false));
+        assert!(dot_tests_death(kind, 2.0, true));
+    }
+    assert!(dot_tests_death(19, 2.0, false));
+    assert!(!dot_tests_death(19, 0.0, true));
 }
 
 /// Burn ticks separately at the turn-end callback. It uses the stack count
@@ -608,13 +654,13 @@ pub(crate) fn direct_damage_burn(
             .find(|(id, _)| mode == &Value::Uint32(dd_data::dson013::hash(id)))
             .map(|(_, effects)| effects)
     };
-    let attached = resolver.attack_buff_effects(state, performer.key, target.key, skill)?;
+    let attached = resolver.attack_buff_effects(state, performer.key, target.key, skill, critical, false)?;
     let effects = skill.effects.iter()
         .chain(mode.into_iter().flatten())
         .map(|effect| effect.name.as_str())
         .chain(attached.iter().map(String::as_str));
     let mut bases = Vec::new();
-    for raw in effects.map(|name| game.effect_source(name)).chain(equipment.raw_effects().map(Ok)) {
+    for raw in effects.map(|name| game.effect_source(name)).chain(equipment.raw_effects(critical).map(Ok)) {
         let raw = raw?;
         if raw.param("dotBurn").is_none()
             || raw.param("apply_with_result").is_some() && crate::effects::flag(raw, "apply_with_result")?

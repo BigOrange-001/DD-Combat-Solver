@@ -18,17 +18,19 @@ pub(crate) fn attach(
     target: &Actor,
 ) -> Result<Applied, String> {
     let allowed = ["name", "target", "chance", "actor_dot", "on_hit", "on_miss", "queue", "apply_once",
-        "curio_result_type", "has_description"];
+        "curio_result_type", "has_description", "crit_doesnt_apply_to_roll",
+        "can_apply_on_death", "can_apply_on_corpse"];
     if raw.params.iter().any(|item| !allowed.contains(&item.name.as_str())) {
         return Err("无法预测: ActorDot attachment has additional operations".into());
     }
-    let authored = game.actor_dot(text(raw, "actor_dot")?)?;
-    let entry_id = dd_data::dson013::hash(&authored.id);
-    let base = crate::native_number::darkest(text(raw, "chance")?)?;
-    let threshold = Resolver::new(game)?.effect_chance(state, source, target, skill, &pending.name, base)?;
-    let roll = pending.roll + if pending.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };
+    // Use the same resolved chance and adjusted roll as the
+    // preceding operations, before looking up the ActorDot definition.
+    let threshold = pending.chance_in_context(&Resolver::new(game)?, state, source, target, Some(skill), raw)?;
+    let roll = crate::effects::adjusted_roll(game, raw, pending)?;
     let mut accepted = false;
     if threshold > roll {
+        let authored = game.actor_dot(text(raw, "actor_dot")?)?;
+        let entry_id = dd_data::dson013::hash(&authored.id);
         let path = format!("{}/actor_dot", target.actor_path);
         let mut group = state.properties.subtree(&target.document, &path)?;
         let mut duplicate = false;
@@ -103,22 +105,11 @@ pub(crate) fn finish_turn(state: &mut BattleState, game: &GameData, actor: &Acto
             .parse::<f32>()?;
         let effects = if completed { &stage.completion } else { &stage.increment };
         for effect in effects {
-            let raw = game.effect_source(&effect.name)?;
-            let targets = match text(raw, "target")? {
-                "target" | "performer" => vec![actor.key],
-                "target_enemy_group" => state.actors.iter().filter(|target| target.key.side != actor.key.side)
-                    .map(|target| target.key).collect(),
-                selector => return Err(format!("无法预测: ActorDot stage target {selector}")),
-            };
-            let individual = raw.param("individual_target_actor_rolls").is_some()
-                && crate::effects::flag(raw, "individual_target_actor_rolls")?;
-            for (index, target) in targets.into_iter().enumerate() {
-                crate::effects::apply_with_stream(state, game, skill, &Pending {
-                    resolved_chance: None, individual_roll: individual && index > 0,
-                    name: effect.name.clone(), performer: actor.key, target, roll,
-                    critical: false, critical_multiplier: None,
-                }, "Rules")?;
-            }
+            crate::effect_dispatch::dispatch(state, game, skill, &Pending {
+                resolved_chance: None, individual_roll: false, name: effect.name.clone(),
+                performer: actor.key, target: actor.key, roll,
+                critical: false, critical_multiplier: None,
+            }, "Rules", true)?;
         }
         if completed {
             // 4915e5 marks completion in the Timeline. The row no longer

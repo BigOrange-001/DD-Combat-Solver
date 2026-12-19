@@ -88,6 +88,8 @@ pub fn combat_path(path: &str) -> bool {
             "monsters/viscount/viscount_C/viscount_C.art.darkest")
         || (path.starts_with("heroes/") && path.ends_with(".override.darkest"))
         || matches!(path, "shared/rules.json" | "scripts/raid_settings.json")
+        || path.strip_prefix("shared/").is_some_and(|name|
+            !name.contains('/') && name.ends_with(".rules.json"))
 }
 /// Plot definitions are loaded from the base library and enabled DLC libraries.
 pub fn plot_quest_path(path: &str) -> bool {
@@ -97,9 +99,48 @@ pub fn plot_quest_path(path: &str) -> bool {
 }
 impl Overlay {
     pub fn json(&self, relative: &str) -> Result<std::sync::Arc<Value>> {
+        if relative == "shared/rules.json" && self.steam_28385 && !self.mod_layers.is_empty() {
+            let files = if self.frozen004.is_some() {
+                Vec::new()
+            } else {
+                self.combat_files("shared/", "rules.json")
+            };
+            return self.cached("json:steam-layered-rules", &files, || self.steam_rules(relative));
+        }
         self.cached(&format!("json:{relative}"), &[relative.into()], || {
             serde_json::from_slice(&self.read(relative)?).map_err(|e| e.to_string())
         })
+    }
+    fn steam_rules(&self, base: &str) -> Result<Value> {
+        let mut stock = self.sources(base).into_iter()
+            .filter(|&layer| !self.layers[layer].id.starts_with("mod:"));
+        let layer = stock.next().ok_or_else(|| format!("missing stock {base}"))?;
+        if stock.next().is_some() {
+            return Err(format!("unresolved same-path conflict {base}"));
+        }
+        let mut root: Value = serde_json::from_slice(&self.read_combat_source(base, layer)?)
+            .map_err(|e| e.to_string())?;
+        let rules = root.as_object_mut().ok_or("global rules must be an object")?;
+        let mut patches = Vec::new();
+        for path in self.combat_files("shared/", "rules.json") {
+            if path != base && base != "shared/rules.json" { continue; }
+            for layer in self.sources(&path) {
+                if self.layers[layer].id.starts_with("mod:") {
+                    patches.push((layer, path.clone()));
+                }
+            }
+        }
+        patches.sort_by_cached_key(|(layer, path)| (*layer, path.to_ascii_lowercase()));
+        for (layer, path) in patches {
+            let bytes = self.read_combat_source(&path, layer)?;
+            let patch: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            // Missing keys retain their prior value. An explicit empty table clears it.
+            let entries = patch.as_object().ok_or_else(|| format!("{path}: expected rule map"))?;
+            for (key, value) in entries {
+                rules.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(root)
     }
     pub fn load(root: &Path, config: ContentConfig) -> Result<Self> {
         config.validate_root(root)?;
@@ -241,7 +282,16 @@ impl Overlay {
                 {
                     continue;
                 }
-                self.paths.insert(path.clone(), vec![index]);
+                // Effect files are enumerated as a library. Keep every provider in the
+                // frozen generation, even when a patch uses the same relative path.
+                if path.starts_with("effects/") && path.ends_with(".effects.darkest")
+                    || path == "shared/rules.json"
+                    || path.starts_with("shared/") && path.ends_with(".rules.json") {
+                    let sources = self.paths.entry(path.clone()).or_default();
+                    if sources.last() != Some(&index) { sources.push(index); }
+                } else {
+                    self.paths.insert(path.clone(), vec![index]);
+                }
             }
         }
         self.mod_layers = mods.to_vec();
@@ -492,6 +542,9 @@ impl Overlay {
             && !self.config.packages.iter().any(|p| p == "color_of_madness")
         {
             return Err("content019 CoM input requires enabled color_of_madness".into());
+        }
+        if relative == "shared/com.rules.json" && self.steam_28385 && !self.mod_layers.is_empty() {
+            return serde_json::to_vec(&self.steam_rules(relative)?).map_err(|e| e.to_string());
         }
         let mut versions = self.read_active_versions(relative)?;
         if versions.len() != 1 {

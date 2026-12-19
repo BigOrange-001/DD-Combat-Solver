@@ -143,7 +143,7 @@ pub(crate) fn apply_record(
             if amount > 0.0 && duration > 0.0 {
                 use crate::native_schema::Value;
                 let mut row = stat_buff_node(35, "", amount, duration as i32, 1, 0, "");
-                row.at_mut("duration_type")?.set(Value::String("before_turn".into()))?;
+                row.at_mut("duration_type")?.set(Value::String(crate::buffs::dot_clock(raw)?.into()))?;
                 row.at_mut("source_guid")?.set(Value::Uint32(actor.key.guid))?;
                 row.at_mut("source_class_id")?.set(Value::Uint32(dd_data::dson013::hash(&actor.class)))?;
                 crate::buffs::append_rows(state, target, vec![row])?.into_iter().next()
@@ -189,9 +189,8 @@ pub(crate) fn apply_record(
         let mut row = stat_buff_node(1, "", 1.0, duration as i32, 1, 0, "");
         if raw.param("buff_duration_type").is_some() {
             let clock = dd_data::combat::text(raw, "buff_duration_type")?;
-            // The round/turn clocks skip this row. Victory advances and
-            // expires it through the shared combat-end Buff lifecycle.
-            if clock != "combat_end" {
+            let clock = crate::named_buffs::named_clock(Some(clock), 0, None);
+            if !matches!(clock, "combat_end" | "after_turn" | "before_turn" | "quest_end") {
                 return Err("无法预测: mark duration event".into());
             }
             row.at_mut("duration_type")?.set(crate::native_schema::Value::String(clock.into()))?;
@@ -314,9 +313,9 @@ pub(crate) fn apply_poison(
         {
             return Err("无法预测: poison amount/duration outside native range".into());
         }
-        if amount > 0.0 && duration > 0.0 {
+        if (amount > 0.0 || steam && amount < 0.0) && duration > 0.0 {
             // Living corpses remain legal targets of this native HP DOT.
-            buff = Some(crate::buffs::poison(state, actor, target, amount, duration as i32)?);
+            buff = Some(crate::buffs::hp_dot_record(state, actor, target, amount, duration as i32, 4, raw)?);
         }
     }
     Ok(Applied { name: p.name.clone(), target: target.key, cached_roll: p.roll,

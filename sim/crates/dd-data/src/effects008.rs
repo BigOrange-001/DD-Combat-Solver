@@ -268,6 +268,7 @@ pub(super) fn parse(g: &GameData, r: &Record, name: &str) -> Result<Effect> {
             is_false_rule: false,
             clearable: true,
             force_positive: false,
+        force_negative: None,
             rule_data: Default::default(),
         });
     } else if r.param("buff_amount").is_some() {

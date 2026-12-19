@@ -94,6 +94,8 @@ pub struct Companion {
 #[serde(deny_unknown_fields)]
 pub struct Reactions {
     pub hit_performer: Vec<crate::combat::Effect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hit_target: Vec<crate::combat::Effect>,
     pub killed_others: Vec<crate::combat::Effect>,
     pub killed_by_hero: Vec<crate::combat::Effect>,
 }

@@ -7,6 +7,53 @@ use crate::{
     skill_buffs::stat_buff_node,
 };
 use dd_data::combat::{GameData, Skill};
+
+// Copy the template's clock and count together when the
+// definition has no positive count. Only the Effect's none (7)
+// means "keep that clock". round is the second name of after_turn.
+pub(crate) fn named_clock<'a>(
+    effect: Option<&'a str>, definition_duration: i64, definition: Option<&'a str>,
+) -> &'a str {
+    match effect.filter(|clock| *clock != "none")
+        .or(definition.filter(|_| definition_duration > 0))
+    {
+        None | Some("round") => "after_turn",
+        Some(clock) => clock,
+    }
+}
+
+#[test]
+fn named_buff_clock_follows_the_template_then_the_effect() {
+    assert_eq!(named_clock(None, -1, Some("combat_end")), "after_turn");
+    assert_eq!(named_clock(None, 0, Some("before_turn")), "after_turn");
+    assert_eq!(named_clock(Some("none"), 3, Some("combat_end")), "combat_end");
+    assert_eq!(named_clock(Some("before_turn"), 0, Some("combat_end")), "before_turn");
+    assert_eq!(named_clock(Some("round"), 3, Some("combat_end")), "after_turn");
+    assert_eq!(named_clock(None, 3, Some("round")), "after_turn");
+    assert_eq!(named_clock(None, 3, Some("none")), "none");
+}
+
+// Only drop zero magnitude for these six stats.
+// Burn is exempt from the positive-duration test.
+pub(crate) fn skip_dot(stat: u32, amount: f32, duration: f32) -> bool {
+    match stat {
+        4 | 5 | 34 | 35 | 36 => amount == 0.0 || duration <= 0.0,
+        88 => amount == 0.0,
+        _ => false,
+    }
+}
+
+#[test]
+fn signed_dot_and_burn_duration_gates() {
+    for stat in [4, 5, 34, 35, 36] {
+        assert!(!skip_dot(stat, -1.0, 2.0));
+        assert!(skip_dot(stat, 0.0, 2.0));
+        assert!(skip_dot(stat, 1.0, -1.0));
+    }
+    assert!(!skip_dot(88, 1.0, -1.0));
+    assert!(!skip_dot(2, 0.0, -1.0));
+}
+
 pub fn apply(
     state: &mut BattleState,
     game: &GameData,
@@ -28,8 +75,12 @@ pub(crate) fn apply_in_context(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
     p: &Pending, actor: &Actor, target: &Actor, raw: &dd_data::darkest::Record,
 ) -> Result<Applied, String> {
-    let ordinary = state.steam_qualification.is_some() && skill.is_some()
-        && matches!(dd_data::combat::text(raw, "target")?, "performer" | "target" | "performer_group" | "performer_group_other");
+    let ordinary = state.steam_qualification.is_some() && skill.is_some() && {
+        let scope = dd_data::combat::text(raw, "target")?;
+        matches!(scope, "performer" | "target" | "performer_group" | "performer_group_other"
+            | "target_group" | "target_group_other" | "target_enemy_group" | "target_enemy_rank")
+            || dd_data::combat::steam_adjacent_target(scope) || dd_data::combat::steam_random_effect_target(scope)
+    };
     let skill_id = skill.map_or("equipment kill event", |skill| skill.id.as_str());
     let friendly_skill = skill.is_some_and(|skill| skill.target.friendly);
     let farm_equipment = skill.is_none() && crate::trinket_events::farm_equipment_named_buff(raw)?;
@@ -86,7 +137,10 @@ pub(crate) fn apply_in_context(
     let random_attack_debuff = state.steam_qualification.is_some() && hostile
         && raw.param("buff_ids").is_some_and(|ids| ids.values.iter().any(|id|
             game.buffs.get(&id.text).is_some_and(|buff| buff["stat_type"] == "random_target_attack_chance")));
-    let effect_duration_type=raw.param("buff_duration_type").map(|_|dd_data::combat::text(raw,"buff_duration_type")).transpose()?;
+    let effect_duration_type = raw.param("buff_duration_type")
+        .map(|_| dd_data::combat::text(raw, "buff_duration_type")).transpose()?
+        .filter(|clock| *clock != "none")
+        .map(|clock| named_clock(Some(clock), 0, None));
     if effect_duration_type.is_some_and(|t|!["after_turn","combat_end"].contains(&t) && !(data_driven && matches!(t,"before_turn" | "quest_end"))) {
         return Err("无法预测: named Buff effect duration event".into());
     }
@@ -184,34 +238,25 @@ pub(crate) fn apply_in_context(
     // Do not allocate GUIDs or invent a resistance test for this skipped list.
     if crate::effects::target_excludes_buffs(state, target) {
         return Ok(Applied{name:p.name.clone(),target:target.key,cached_roll:p.roll,
-            threshold:dd_data::combat::text(raw,"chance").and_then(crate::native_number::darkest)?,
+            threshold:p.base_chance(raw)?,
             accepted:false,stress_before:None,stress_after:None,buff:None});
     }
     let number = |name: &str| crate::native_number::darkest(dd_data::combat::text(raw, name)?);
     let resolver = Resolver::new(game)?;
-    let chance = if group || skill_equipment || kill_equipment {
-        // 4c96ce's receiver resistance mask excludes these group selectors.
-        p.chance_in_context(&resolver, state, actor, target, skill, raw)?
+    let shifted_roll = crate::effects::adjusted_roll(game, raw, p)?;
+    let (chance, accepted) = if state.steam_qualification.is_some() {
+        crate::stat_effect::steam_buff_gate(&resolver, state, actor, target, skill, p, raw, shifted_roll)?
     } else if hostile {
         let skill = skill.ok_or("hostile named Buff skill absent")?;
-        let mut chance = number("chance")?;
-        if ordinary || riposte_debuff || random_attack_debuff {
-            chance = p.chance_in_context(&resolver, state, actor, target, Some(skill), raw)?;
-        }
-        (chance + resolver.effect_modifier(state, actor, target, skill, "debuff_chance", "")?)
-            - resolver.effect_resistance(state, actor, target, skill, "debuff")?
+        let chance = (number("chance")? + resolver.effect_modifier(state, actor, target, skill, "debuff_chance", "")?)
+            - resolver.effect_resistance(state, actor, target, skill, "debuff")?;
+        (chance, chance >= shifted_roll)
     } else {
-        p.base_chance(raw)?
+        let chance = if kill_equipment { p.chance_in_context(&resolver, state, actor, target, skill, raw)? }
+            else { p.base_chance(raw)? };
+        (chance, chance > shifted_roll)
     };
     if !data_driven && self_debuff && chance!=1.0{return Err("无法预测: nonguaranteed negative self named Buff chance".into())}
-    let shifted_roll = crate::effects::adjusted_roll(game, raw, p)?;
-    let accepted = if hostile && !group {
-        // Native4b10a1 shifts the cached roll for critical hostile effects.
-        // Stat kinds2/3/11/14/30 all keep their ordinary duration policy.
-        chance >= shifted_roll
-    } else {
-        chance > shifted_roll
-    };
     let mut first = None;
     if accepted {
         let override_duration=raw.param("duration").map(|_|number("duration")).transpose()?;
@@ -249,6 +294,9 @@ pub(crate) fn apply_in_context(
                 && crate::conditional_buffs::consumes_on_activation(game, &id.text)
                 && b["stat_type"] == "combat_stat_add" && b["stat_sub_type"] == "crit_chance"
                 && b["rule_type"] == "riposte";
+            let clear_list = state.steam_qualification.is_some()
+                && matches!(b["rule_type"].as_str(), Some("always" | "in_rank"))
+                && b.get("clear_buffs_on_rule_active").is_some_and(|ids| ids.is_array());
             let steam_refresh = state.steam_qualification.is_some() && match (
                 b["stat_type"].as_str(), b["rule_type"].as_str(),
             ) {
@@ -295,7 +343,7 @@ pub(crate) fn apply_in_context(
                 && b["description_tooltip_id"] == "buff_tooltip_duelist_touche";
             let presentation_only = |key: &str| match key {
                 "description_tooltip_id" => b[key].is_string(),
-                "suppress_apply_poptext" | "force_positive" | "has_description" => b[key].is_boolean(),
+                "suppress_apply_poptext" | "force_positive" | "force_negative" | "has_description" => b[key].is_boolean(),
                 _ => false,
             };
             let ordinary_rank_override = friendly && [
@@ -304,10 +352,15 @@ pub(crate) fn apply_in_context(
                 && b["stat_sub_type"] == "defense_rating" && b["amount"] == 0
                 && b["rule_type"] == "always";
             if b.keys().any(|k| !allowed.contains(&k.as_str())
+                && !(data_driven && state.steam_qualification.is_some()
+                    && dd_data::mechanics::Activation::SKILL_EFFECT_FIELDS.contains(&k.as_str())
+                    && b[k].as_array().is_some_and(|ids| ids.iter()
+                        .all(|id| id.as_str().is_some_and(|name| !name.is_empty()))))
                 && !(duelist_touche && k == "description_tooltip_id")
                 && !(consume_on_riposte && (k == "consume_on_rule_active" || presentation_only(k)))
                 && !((ordinary_rank_override || data_driven) && presentation_only(k))
                 && !(enemy_group && k == "fx" && b[k].is_string())
+                && !(clear_list && k == "clear_buffs_on_rule_active")
                 && !(steam_refresh && matches!(k.as_str(),
                     "clear_buffs_on_rule_active" | "has_description" | "description_tooltip_id")))
                 || !b["remove_if_not_active"].is_boolean()
@@ -407,7 +460,7 @@ pub(crate) fn apply_in_context(
                 Some(v)=>v.as_i64().ok_or("无法预测: named Buff duration definition type")?,
                 None=>0,
             };
-            let base = override_duration.filter(|n|*n!=0.0)
+            let base = override_duration.filter(|n|*n!=0.0 && stat != 88)
                 .unwrap_or(if definition_duration>0{definition_duration as f32}else{3.0});
             let permanent_kill_buff = kill_equipment && data_driven && base == -1.0
                 && effect_duration_type == Some("quest_end");
@@ -421,12 +474,19 @@ pub(crate) fn apply_in_context(
                 if !ordinary && p.critical && !burning_group && !burning_target && !skill_equipment && !riposte_debuff && !random_attack_debuff {
                     return Err("无法预测: critical duration for a conditional named Buff".into());
                 }
-                // 4c9864 and 4ca310 combine stat-36 specific duration
-                // with the ordinary skill attachment duration cache.
-                let specific = if stat == 36 {
-                    let skill = skill.ok_or("restoration duration skill absent")?;
-                    resolver.effect_modifier(state, actor, target, skill, "hp_heal_dot_duration_percent", "")?
-                        + resolver.effect_modifier(state, target, actor, skill, "hp_heal_dot_duration_received_percent", "")?
+                // Select the two duration slots by DOT kind.
+                let pair = match stat {
+                    4 => Some(("hp_dot_poison_duration_percent", "hp_dot_poison_duration_received_percent")),
+                    5 => Some(("hp_dot_bleed_duration_percent", "hp_dot_bleed_duration_received_percent")),
+                    34 => Some(("stress_dot_duration_percent", "stress_dot_duration_received_percent")),
+                    35 => Some(("shuffle_dot_duration_percent", "shuffle_dot_duration_received_percent")),
+                    36 => Some(("hp_heal_dot_duration_percent", "hp_heal_dot_duration_received_percent")),
+                    _ => None,
+                };
+                let specific = if let Some((given, received)) = pair {
+                    let skill = skill.ok_or("DOT duration skill absent")?;
+                    resolver.effect_modifier(state, actor, target, skill, given, "")?
+                        + resolver.effect_modifier(state, target, actor, skill, received, "")?
                 } else {
                     0.0
                 };
@@ -438,8 +498,8 @@ pub(crate) fn apply_in_context(
             } else {
                 base
             };
-            if steam_refresh && stat == 36 && duration <= 0.0 {
-                continue; // 4ca416 rejects a zero or negative HoT duration.
+            if state.steam_qualification.is_some() && duration.is_finite() && skip_dot(stat, amount, duration) {
+                continue;
             }
             let permanent = permanent_kill_buff || state.input_context.boss_rules() && duration == -1.0;
             if !duration.is_finite() || (!permanent && duration < 1.0)
@@ -454,10 +514,10 @@ pub(crate) fn apply_in_context(
             if state.steam_qualification.is_some() && let Some(fx) = b.get("fx").and_then(|value| value.as_str()) {
                 row.at_mut("fx")?.set(Value::String(fx.into()))?;
             }
-            // Linux98b280 copies a non-sentinel Effect duration event over
-            // the named template (Effect+430 -> Instance+50).
-            let duration_type=effect_duration_type.unwrap_or(b.get("duration_type").map(|v|v.as_str().ok_or("invalid named Buff duration event")).transpose()?.unwrap_or("after_turn"));
-            if !["after_turn","combat_end"].contains(&duration_type)
+            let definition_clock = b.get("duration_type")
+                .map(|v| v.as_str().ok_or("invalid named Buff duration event")).transpose()?;
+            let duration_type = named_clock(effect_duration_type, definition_duration, definition_clock);
+            if !["after_turn","combat_end","none"].contains(&duration_type)
                 && !(data_driven && matches!(duration_type, "before_turn" | "quest_end"))
                 && !(steam_refresh && stat == 36 && duration_type == "before_turn")
                 && !(farm_equipment && duration_type == "quest_end")

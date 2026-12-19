@@ -173,7 +173,7 @@ impl ForcedModeSkill {
             } else if trinkets.includes(&effect.name) {
                 applied.extend(trinkets.settle(state, game, &skill, &effect)?);
             } else {
-                applied.push(crate::effects::apply_in_battle_queue(state, game, &skill, &effect)?);
+                applied.extend(crate::effect_dispatch::dispatch(state, game, &skill, &effect, "Battle", false)?);
             }
         }
         // 5c0ee8 increments the use count without checking UI allowance.
@@ -184,7 +184,7 @@ impl ForcedModeSkill {
             if trinkets.includes(&effect.name) {
                 applied.extend(trinkets.settle(state, game, &skill, &effect)?);
             } else {
-                applied.push(crate::effects::apply_in_battle_queue(state, game, &skill, &effect)?);
+                applied.extend(crate::effect_dispatch::dispatch(state, game, &skill, &effect, "Battle", false)?);
             }
         }
         Ok(applied)
