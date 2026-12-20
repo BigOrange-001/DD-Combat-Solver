@@ -257,6 +257,16 @@ pub fn monster_name(state: &BattleState, game: &GameData, class: &str) -> Result
         return Err("无法预测: absent locale evidence".into());
     }
     let mut answers = BTreeSet::new();
+    // Old party members may retain names from a different language. A
+    // language-independent label needs no choice between those cultures.
+    if state.steam_qualification.is_some() {
+        let mut labels_for_class = labels.cultures.values().map(|culture| culture.get(class));
+        if let Some(Some(Ok(first))) = labels_for_class.next()
+            && labels_for_class.all(|value| matches!(value, Some(Ok(label)) if label == first))
+        {
+            return Ok(first.clone());
+        }
+    }
     for (name, culture) in &labels.cultures {
         if state.input_context.recorded_locale.as_ref().is_some_and(|locale| locale != name) {
             continue;
@@ -279,7 +289,7 @@ pub fn monster_name(state: &BattleState, game: &GameData, class: &str) -> Result
         }
     }
     if answers.len() != 1 {
-        return Err("无法预测: input names do not uniquely determine replacement label".into());
+        return Err(format!("无法预测: input names do not uniquely determine replacement label for {class}"));
     }
     Ok(answers.into_iter().next().unwrap())
 }

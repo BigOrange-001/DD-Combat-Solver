@@ -57,8 +57,9 @@ pub(crate) fn apply_effect(
 ) -> Result<Applied, String> {
     let raw = game.effect_source(&pending.name)?;
     let allowed = ["name", "target", "curio_result_type", "chance", "on_hit", "on_miss",
-        "queue", "steal_buff_stat_type", "steal_buff_source_type"];
-    if text(raw, "target")? != "target"
+        "queue", "steal_buff_stat_type", "steal_buff_source_type", "swap_source_and_target",
+        "has_description", "apply_once", "spawn_target_actor_base_class_id"];
+    if !matches!(text(raw, "target")?, "target" | "performer_group_other" | "target_group" | "target_group_other")
         || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
     {
         return Err("无法预测: native effect Buff transfer shape".into());
@@ -75,6 +76,7 @@ pub(crate) fn apply_effect(
             let stat = match text(raw, "steal_buff_stat_type")? {
                 "hp_dot_poison" => 4,
                 "hp_dot_bleed" => 5,
+            "hp_dot_heal" => 36,
                 other => return Err(format!("无法预测: native stolen Buff stat {other}")),
             };
             transfer(state, game, target, performer, |row| {

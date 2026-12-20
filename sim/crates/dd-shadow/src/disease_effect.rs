@@ -551,6 +551,7 @@ pub(crate) fn apply_record(
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     let selector = dd_data::combat::text(raw, "target")?;
     let self_quirk = steam && performer.key == target.key && selector == "performer";
+    let recovery = self_quirk && (raw.param("cure_disease").is_some() || raw.param("remove_vampire").is_some());
     let enemy_status = performer.key.side == Side::Monsters && selector == "target";
     if (!steam && !passive && disease != "any"
             && !(state.input_context.boss_rules() && !disease.is_empty()))
@@ -562,7 +563,8 @@ pub(crate) fn apply_record(
         || raw
             .params
             .iter()
-            .any(|p| !allowed.contains(&p.name.as_str()))
+        .any(|p| !allowed.contains(&p.name.as_str())
+            && !(recovery && matches!(p.name.as_str(), "cure_disease" | "remove_vampire")))
     {
         return Err("无法预测: disease effect shape/critical branch not aligned".into());
     }
@@ -586,6 +588,12 @@ pub(crate) fn apply_record(
         return Ok(result);
     }
     if steam {
+        if recovery {
+            recovery_effect(state, game, target, p, raw)?;
+            if raw.param("remove_vampire").is_some() && crate::effects::flag(raw, "remove_vampire")? {
+                remove_steam_curse(state, &Resolver::new(game)?, target)?;
+            }
+        }
         return apply_steam_disease(state, game, target, disease, p.critical, forced_passed, result);
     }
     if forced_passed {

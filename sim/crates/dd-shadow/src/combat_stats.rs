@@ -385,7 +385,10 @@ impl<'a> Resolver<'a> {
         };
         let base = self.base_maximum_hp(state, actor)? + received("combat_stat_add", "max_hp")?;
         let maximum_hp = base + received("combat_stat_multiply", "max_hp")? * base;
-        if !maximum_hp.is_finite() || maximum_hp < 1.0 {
+        // A transient non-occupying summon may lower its maximum below
+        // zero before a heal. Preserve the signed capacity in that case.
+        if !maximum_hp.is_finite() || maximum_hp < 1.0
+            && !(state.steam_qualification.is_some() && actor.definition.size == 0) {
             return Err("无法预测: Monster healing maximum HP out of range".into());
         }
         Ok(HealingStats {
@@ -1371,6 +1374,7 @@ impl<'a> Resolver<'a> {
             if modes.iter().any(|mode| {
                 if state.steam_qualification.is_some() {
                     !crate::mode_effect::plain_monster_mode_record(mode)
+                        && !mode.params.iter().all(|p| matches!(p.name.as_str(), "id" | "is_raid_default" | "is_targetable"))
                 } else {
                     mode.params.iter().any(|p| !["id", "is_raid_default"].contains(&p.name.as_str()))
                 }
@@ -1791,6 +1795,7 @@ impl<'a> Resolver<'a> {
         let mut mask = 0;
         for buff in buffs.iter().filter(|buff| buff.stat == "disable_combat_skill_attribute" && buff.amount != 0.0) {
             let bit = match buff.sub.as_str() {
+                "stress" => 1,
                 "heal" => 1 << 2,
                 "guard" => 1 << 6,
                 _ => return Ok(None),
@@ -2926,7 +2931,13 @@ impl<'a> Resolver<'a> {
                 .records_keyed("weapon")
                 .find(|r| dd_data::combat::text(r, "name").ok() == Some(id.as_str()))
                 .ok_or("missing original initiative weapon")?;
-            number(record, "spd", 0)
+            let weapon = number(record, "spd", 0)?;
+            let armour = format!("{}_armour_{}", actor.class, hero.armour_rank);
+            let bonus = doc.records_keyed("armour")
+                .find(|row| dd_data::combat::text(row, "name").ok() == Some(armour.as_str()))
+                .filter(|row| row.param("spd").is_some())
+                .map(|row| number(row, "spd", 0)).transpose()?.unwrap_or(0.0);
+            Ok(weapon + bonus)
         } else {
             let record = doc
                 .records_keyed("stats")

@@ -125,6 +125,18 @@ pub(crate) fn unattributed_kill(state: &BattleState, target: &Actor) -> Result<b
     let value = |field| state.properties.value(&target.document, &format!("{}/{field}", target.actor_path));
     let kind = value("damage_type")?;
     let source = value("damage_source_type")?;
+    if kind == &Value::Uint32(4) && source == &Value::Uint32(5)
+        && value("damage_source_data")? == &Value::Uint32(dd_data::dson013::hash(&target.class))
+    {
+        return Ok(true);
+    }
+    // A heal clamped to a nonpositive maximum can remove a new actor
+    // without any preceding damage event or credited attacker.
+    if target.definition.size == 0 && kind == &Value::Uint32(0)
+        && source == &Value::Uint32(0) && value("damage_source_data")? == &Value::Uint32(0)
+    {
+        return Ok(true);
+    }
     // Reflection, Burn and flat effect damage can write no actor identity.
     Ok(value("damage_source_data")? == &Value::Uint32(0)
         && matches!((kind, source),
@@ -805,7 +817,7 @@ fn clear_after_damage_with_credit_policy(
             let size = u32::from(actor.definition.size);
             if size == 0 {
                 return state.steam_qualification.is_some() && actor.formation_mask == 0
-                    && actor.definition.mechanics.lifecycle.turns == 0;
+                    && (actor.definition.mechanics.lifecycle.turns == 0 || dead.contains(&actor.key));
             }
             if size > 4 || rank + size > 4 {
                 return false;
@@ -995,6 +1007,11 @@ fn clear_after_damage_with_credit_policy(
                             && b.at("source").and_then(Node::value)==Ok(&Value::Uint32(1))
                             && rule==Ok(&Value::Uint32(0))
                             && b.at("duration_type").and_then(Node::value)==Ok(&Value::String("before_turn".into()));
+                        let regeneration = state.steam_qualification.is_some()
+                            && stat == Ok(&Value::Uint32(36))
+                            && b.at("source").and_then(Node::value) == Ok(&Value::Uint32(1))
+                            && rule == Ok(&Value::Uint32(0))
+                            && b.at("duration_type").and_then(Node::value) == Ok(&Value::String("before_turn".into()));
                         let mark = state.steam_qualification.is_some()
                             && stat == Ok(&Value::Uint32(1))
                             && b.at("source").and_then(Node::value) == Ok(&Value::Uint32(1))
@@ -1009,7 +1026,7 @@ fn clear_after_damage_with_credit_policy(
                         let cobra_crit = crate::hp_reaction011::cobra_stealth_crit(state, actor, b) == Ok(true);
                         let farm_light = state.input_context.farm_wave.is_some()
                             && b.at("source").and_then(Node::value) == Ok(&Value::Uint32(crate::farm_wave::LIGHT_SOURCE));
-                        (!stealth && !instant && !ordinary_stat && !stun_recovery && !dot && !mark
+                        (!stealth && !instant && !ordinary_stat && !stun_recovery && !dot && !regeneration && !mark
                             && !guard_link && !ally_aura && !cobra_crit && !farm_light)
                             || b.at("is_false_rule").and_then(Node::value)
                                 != Ok(&Value::Bool(false))

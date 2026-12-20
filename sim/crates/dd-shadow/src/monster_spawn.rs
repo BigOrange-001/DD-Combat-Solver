@@ -92,6 +92,10 @@ fn class_spawn_node(
                         "skill_reaction", "death_damage", "audio_modifier"].contains(&r.key.as_str()))
             && !(steam_stall && matches!(r.key.as_str(), "tag" | "mode" | "riposte_skill"
                 | "shared_health" | "shape_shifter"))
+                && !(steam_stall && (r.key == "crit" && r.params.iter().all(|p| p.name == "is_valid_effects_target")
+                    || r.key == "additional_effect" && crate::monster_life::only_trinket_exclusions(&doc)
+                    || r.key == "skill_reaction" && r.params.iter().all(|p| matches!(p.name.as_str(),
+                        "was_hit_performer_effects" | "was_killed_by_hero_effects"))))
                 && !(crystal && (r.key == "crit"
                     || r.key == "additional_effect" && crate::monster_life::only_trinket_exclusions(&doc)))
         })
@@ -104,6 +108,7 @@ fn class_spawn_node(
     let mut start_mode = None;
     for mode in doc.records_keyed("mode") {
         if mode.params.iter().any(|param| !["id", "is_raid_default", "keep_rounds_in_ranks"].contains(&param.name.as_str())
+            && !(steam_stall && param.name == "is_targetable")
             && !(state.input_context.boss_rules() && param.name == "always_guard_actor_base_class_ids")) {
             return Err(format!("无法预测: Monster birth mode hooks ({class})"));
         }
@@ -303,7 +308,7 @@ fn class_spawn_node(
         }
     }
     let spawns = doc.records_keyed("spawn").collect::<Vec<_>>();
-    if spawns.len() > 1
+    if spawns.len() > 1 && !steam_stall
         || spawns
             .iter()
             .any(|r| r.params.iter().any(|p| p.name != "effects" && p.name != "wave_effects"))
@@ -357,7 +362,8 @@ fn class_spawn_node(
 }
 
 fn runtime_spawn_effect(raw: &dd_data::darkest::Record) -> bool {
-    raw.param("kill_enemy_types").is_some() || raw.param("tag").is_some()
+    ["kill_enemy_types", "tag", "spawn_target_actor_base_class_id", "summon_count",
+        "heal", "buff_source_type", "buff_duration_type"].iter().any(|k| raw.param(k).is_some())
 }
 
 pub(crate) fn apply_spawn_effects(

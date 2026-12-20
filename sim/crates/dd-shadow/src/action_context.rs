@@ -28,6 +28,7 @@ pub struct InputContext {
     pub(crate) monster_base_class_hashes: BTreeMap<String, u32>,
     pub(crate) linked_deaths: BTreeSet<ActorKey>,
     pub(crate) monster_effect_deaths: Vec<ActorKey>,
+    pub(crate) spawn_callback_depth: u8,
     pub(crate) compacted_attack_deaths: BTreeSet<ActorKey>,
     pub(crate) replacement_ranks_dirty: bool,
     pub(crate) settled_result_deaths: BTreeSet<ActorKey>,

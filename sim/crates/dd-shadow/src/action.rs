@@ -400,7 +400,8 @@ fn execute(
                             && ids.values.iter().all(|id|
                                 game.buffs.get(&id.text).is_some_and(|buff|
                                     buff["stat_type"] == "upgrade_discount"
-                                        && (self_only || buff["amount"].as_f64() == Some(0.0)))));
+                                        && (self_only || buff["amount"].as_f64() == Some(0.0)
+                                            || dd_data::combat::text(raw, "target").ok() == Some("performer")))));
                     Ok::<_, String>(instant && !tooltip_only)
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -1562,6 +1563,7 @@ fn execute(
             }
         }
         let mut deferred_healing = Vec::new();
+        let mut queued_heal_seen = false;
         let ally_comment = if route && next.steam_qualification.is_some() {
             crate::trait_turns::hero_attack_comment(&mut next, game, actor,
                 results.iter().any(|result| result.result.hit))?
@@ -1591,12 +1593,19 @@ fn execute(
                 DeferredAttack::Skill(origin, pending) => (origin, pending),
             };
             let effect = game.effect_source(&pending.name)?;
+            // Once a queued heal starts the presentation queue, subsequent
+            // class effects must not jump ahead of that heal.
+            if queued_heal_seen && next.steam_qualification.is_some() {
+                deferred_healing.push((origin, pending));
+                continue;
+            }
             if (effect.param("heal").is_some() || effect.param("heal_percent").is_some())
                 && (if next.steam_qualification.is_some() {
                     dd_data::combat::text(effect, "target")? == "performer"
                         || pending.performer == pending.target && dd_data::combat::text(effect, "target")? == "target"
                 } else { pending.performer == pending.target })
             {
+                queued_heal_seen = true;
                 deferred_healing.push((origin, pending));
             } else {
                 effects.extend(crate::effects::apply_hero_party_effect(&mut next, game, &origin, &pending)?);
@@ -1662,7 +1671,7 @@ fn execute(
         for key in reflected_deaths {
             if !dead.contains(&key) { dead.push(key); }
         }
-        crate::monster_life::append_effect_deaths(&mut next, &mut dead)?;
+        crate::monster_life::append_effect_deaths(&mut next, game, &mut dead)?;
         crate::action_context::finish_limited_use(&mut next,actor.key,skill)?;
         if route && next.steam_qualification.is_some() && crate::lifecycle::has_fallen_heroes(&next)? {
             crate::lifecycle::settle_steam_hero_deaths(&mut next, game, Some(skill))?;

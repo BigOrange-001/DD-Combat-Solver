@@ -1345,7 +1345,8 @@ impl GameData {
         let turns = integer(one(&d, "initiative")?, "number_of_turns_per_round")?;
         let display = one(&d, "display")?;
         let zero_width = self.overlay.steam_28385 && self.overlay.estimate_unmodeled
-            && turns == 0 && integer(display, "size")? == 0
+            && (turns == 0 || turns == 1 && d.records_keyed("spawn").next().is_some())
+            && integer(display, "size")? == 0
             && d.records_keyed("skill").next().is_none()
             && d.records_keyed("riposte_skill").next().is_none();
         let size = if zero_width {
@@ -1406,7 +1407,7 @@ impl GameData {
             .records_keyed("skill")
             .map(|r| self.skill(r, None))
             .collect::<Result<Vec<_>>>()?;
-        if skills.is_empty() && turns > 0 {
+        if skills.is_empty() && turns > 0 && !zero_width {
             return Err("monster has no skills".into());
         }
         let brain_id = text(one(&d, "monster_brain")?, "id")?.to_owned();

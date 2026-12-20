@@ -288,6 +288,19 @@ def active_profiles():
         yield game.parent
 
 
+def capture_profile_language(observation, profile):
+    """A loaded raid may still contain names from the previous language."""
+    if profile is None or observation.get("active_localization"):
+        return
+    try:
+        raw = (profile.parent / "persist.options.json").read_text(encoding="utf-8-sig")
+        language = json.loads(raw)["data"]["values"]["language"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if isinstance(language, str) and language.isascii() and language.isalpha() and language.islower():
+        observation["active_localization"] = language
+
+
 def find_profile(sample):
     _, _, observation = sample
     quest_id = observation["quest_id"]
@@ -750,6 +763,7 @@ def run(memory, game_root, explicit_profile, *, probe, verify_window, hud=None):
                             if explicit_profile is None and root != profile_root:
                                 profile = find_profile(sample)
                                 profile_root = root
+                            capture_profile_language(sample[2], profile)
                             key = route_search_snapshot_key(sample, loot_preview=settings["loot_preview"],
                                                             verify_playback=playback is not None)
                             decision = SearchDecision(key, settings, generation)
