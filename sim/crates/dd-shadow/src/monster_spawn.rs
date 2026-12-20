@@ -90,7 +90,8 @@ fn class_spawn_node(
                 && !(state.input_context.boss_rules()
                     && ["tag", "captor_empty", "companion", "mode", "riposte_skill", "battle_backdrop",
                         "skill_reaction", "death_damage", "audio_modifier"].contains(&r.key.as_str()))
-                && !(steam_stall && matches!(r.key.as_str(), "tag" | "mode" | "riposte_skill"))
+            && !(steam_stall && matches!(r.key.as_str(), "tag" | "mode" | "riposte_skill"
+                | "shared_health" | "shape_shifter"))
                 && !(crystal && (r.key == "crit"
                     || r.key == "additional_effect" && crate::monster_life::only_trinket_exclusions(&doc)))
         })
@@ -151,6 +152,7 @@ fn class_spawn_node(
             "monster_brain",
             "death_class",
             "can_spawn_loot",
+            "shape_shifter",
         ]
         .contains(&n.name.as_str())
     }) {
@@ -162,11 +164,17 @@ fn class_spawn_node(
     data.at_mut("previous_monster_class")?
         .set(Value::Uint32(0))?;
     data.children_mut()?.retain(|node| !matches!(node.name.as_str(),
-        "previous_monster_class_hp" | "monster_class_check_counter"));
+        "previous_monster_class_hp" | "monster_class_check_counter" | "shape_shifter"));
     if definition.mechanics.lifecycle.lifetime.is_some_and(|rounds| rounds > 0) {
         let children = data.children_mut()?;
         let actor = children.iter().position(|node| node.name == "actor").ok_or("Lifetime actor absent")?;
         children.insert(actor + 1, Node::primitive("monster_class_check_counter", Value::Uint32(0)));
+    }
+    if definition.mechanics.boss.shifter.is_some() {
+        let children = data.children_mut()?;
+        let actor = children.iter().position(|node| node.name == "actor").ok_or("shifter actor absent")?;
+        children.insert(actor + 1, Node::object("shape_shifter",
+            vec![Node::primitive("round_counter", Value::Uint32(0))]));
     }
     //599916 passes can_spawn_loot=false to the ordinary summoned instance.
     data.at_mut("can_spawn_loot")?.set(Value::Bool(false))?;
@@ -833,10 +841,36 @@ pub(crate) fn replace_class(
 }
 
 pub(crate) fn initialize_cooldowns(brain: &mut Node, skills: &[dd_data::combat::Skill]) -> Result<(), String> {
-    let cooldowns = skills.iter().filter_map(|skill| {
+    set_starting_cooldowns(brain, skills, true)
+}
+
+fn set_starting_cooldowns(
+    brain: &mut Node, skills: &[dd_data::combat::Skill], clear: bool,
+) -> Result<(), String> {
+    let starting = skills.iter().filter_map(|skill| {
         let cooldown = skill.tactical.boss.starting_cooldown;
         (cooldown != 0).then(|| (dd_data::dson013::hash(&skill.id), cooldown))
-    }).collect::<std::collections::BTreeMap<_, _>>();
+    });
+    update_cooldowns(brain, starting, clear)
+}
+
+fn update_cooldowns(
+    brain: &mut Node, starting: impl Iterator<Item = (u32, u32)>, clear: bool,
+) -> Result<(), String> {
+    let mut cooldowns = std::collections::BTreeMap::new();
+    if !clear {
+        let (Value::Words(keys), Value::Words(values)) = (
+            brain.at("skill_cooldown_keys")?.value()?,
+            brain.at("skill_cooldown_values")?.value()?,
+        ) else {
+            return Err("invalid Monster cooldown columns".into());
+        };
+        if keys.len() != values.len() {
+            return Err("mismatched Monster cooldown columns".into());
+        }
+        cooldowns.extend(keys.iter().copied().zip(values.iter().copied()));
+    }
+    cooldowns.extend(starting);
     brain.at_mut("skill_cooldown_keys")?.set(Value::Words(cooldowns.keys().copied().collect()))?;
     brain.at_mut("skill_cooldown_values")?.set(Value::Words(cooldowns.values().copied().collect()))
 }
@@ -974,16 +1008,31 @@ pub(crate) fn farm_crystal_replacement(
     Ok(row)
 }
 
+#[test]
+fn shape_keeps_previous_cooldowns_and_birth_resets_them() {
+    let mut brain = Node::object("monster_brain", vec![
+        Node::primitive("skill_cooldown_keys", Value::Words(vec![1, 2])),
+        Node::primitive("skill_cooldown_values", Value::Words(vec![3, 4])),
+    ]);
+    let starting = [(2, 6), (3, 5)];
+    update_cooldowns(&mut brain, starting.into_iter(), false).unwrap();
+    assert_eq!(brain.at("skill_cooldown_keys").unwrap().value().unwrap(), &Value::Words(vec![1, 2, 3]));
+    assert_eq!(brain.at("skill_cooldown_values").unwrap().value().unwrap(), &Value::Words(vec![3, 6, 5]));
+    update_cooldowns(&mut brain, starting.into_iter(), true).unwrap();
+    assert_eq!(brain.at("skill_cooldown_keys").unwrap().value().unwrap(), &Value::Words(vec![2, 3]));
+    assert_eq!(brain.at("skill_cooldown_values").unwrap().value().unwrap(), &Value::Words(vec![6, 5]));
+}
+
 pub(crate) fn pre_round_shapes(state: &mut BattleState, game: &GameData) -> Result<(), String> {
     if !state.actors.iter().any(|actor| actor.definition.mechanics.boss.shifter.is_some()) {
-        return Ok(());
+        return crate::shared_health::synchronize(state);
     }
-    if !state.input_context.steam_boss_rules {
+    if !state.input_context.steam_boss_rules && state.steam_qualification.is_none() {
         return Err("无法预测: shape change outside the Steam Boss round".into());
     }
     let mut enemies = crate::reinforcements::enemy_rows(state)?;
-    let mut changed = false;
-    for (actor, row) in &mut enemies {
+    let mut replacements = Vec::new();
+    for (index, (actor, row)) in enemies.iter_mut().enumerate() {
         let Some(shifter) = &actor.definition.mechanics.boss.shifter else { continue; };
         if actor.hero.is_some() || state.hp(actor.key)? <= 0.0 {
             return Err("无法预测: shape change of nonliving or controlled Monster".into());
@@ -994,7 +1043,6 @@ pub(crate) fn pre_round_shapes(state: &mut BattleState, game: &GameData) -> Resu
         };
         let elapsed = counter.checked_add(1).ok_or("native shape-shifter counter overflow")?;
         field.set(Value::Uint32(elapsed))?;
-        changed = true;
         if elapsed < shifter.frequency {
             continue;
         }
@@ -1015,39 +1063,42 @@ pub(crate) fn pre_round_shapes(state: &mut BattleState, game: &GameData) -> Resu
         let class = choices.iter().find(|(bound, _)| *bound > roll).or_else(|| choices.last())
             .ok_or("shape choice missing")?.1;
         field.set(Value::Uint32(0))?;
-        if class == actor.class {
-            continue;
+        if dd_data::dson013::hash(class) != dd_data::dson013::hash(&actor.class) {
+            replacements.push((index, class.to_owned()));
         }
+    }
+    // Finish every rank-filtered selection against the original party first.
+    for (index, class) in replacements {
+        let (actor, row) = &mut enemies[index];
+        let class = class.as_str();
         let definition = crate::prepared_data::monster(game, class)?;
         let old = &actor.definition;
-        if definition.size != old.size || definition.mechanics.boss.shared_health != old.mechanics.boss.shared_health
-            || definition.mechanics.boss.shifter.is_none() || definition.mechanics.lifecycle.turns != old.mechanics.lifecycle.turns
+        if definition.size != old.size || definition.mechanics.lifecycle.turns != old.mechanics.lifecycle.turns
             || definition.corpse.is_some() || row.at("data/death_class").is_ok()
             || !definition.mechanics.boss.modes.is_empty() || !definition.mechanics.lifecycle.spawn.is_empty()
-            || definition.stats.hp != old.stats.hp
+            || definition.mechanics.lifecycle.lifetime != old.mechanics.lifecycle.lifetime
+            || game.monster_document_ref(class)?.records_keyed("death_class").next().is_some()
         {
             return Err("无法预测: alternate native body shape replacement".into());
         }
         let hp = state.hp(actor.key)?;
-        let max = crate::combat_stats::Resolver::new(game)?.hp_reaction_maximum(state, actor)?;
-        if hp > max {
-            return Err("无法预测: shape swap clamps shared HP".into());
-        }
+        actor.class = class.into();
+        actor.definition = definition;
+        let maximum = crate::combat_stats::Resolver::new(game)?.hp_reaction_maximum(state, actor)?;
+        row.at_mut("data/actor/current_hp")?.set(float(hp.min(maximum)))?;
+        set_starting_cooldowns(row.at_mut("data/monster_brain")?, &actor.definition.skills, false)?;
         row.at_mut("data/monster_class")?.set(Value::String(class.into()))?;
         row.at_mut("data/actor/name")?.set(Value::String(crate::native_localization::monster_name(state, game, class)?))?;
         row.at_mut("data/actor/performing_turn")?.set(Value::Uint32(0))?;
         let data = row.at_mut("data")?.children_mut()?;
-        data.retain(|child| child.name != "previous_monster_class_hp");
+        data.retain(|child| child.name != "previous_monster_class_hp"
+            && (child.name != "shape_shifter" || actor.definition.mechanics.boss.shifter.is_some()));
         let brain = data.iter().position(|child| child.name == "monster_brain")
             .ok_or("shape replacement brain absent")?;
         data.insert(brain, Node::primitive("previous_monster_class_hp", float(hp)));
-        actor.class = class.into();
-        actor.definition = definition;
     }
-    if changed {
-        crate::reinforcements::store_enemies(state, enemies)?;
-    }
-    Ok(())
+    crate::reinforcements::store_enemies_at_current_ranks(state, enemies)?;
+    crate::shared_health::synchronize(state)
 }
 
 pub(crate) fn is_hatching_curtain(actor: &crate::battle_state::Actor) -> bool {

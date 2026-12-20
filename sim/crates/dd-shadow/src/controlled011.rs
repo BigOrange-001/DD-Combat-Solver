@@ -381,7 +381,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Action, Strin
                 Value::Uint32(value),
             )?;
         }
-        crate::damage_reflect::accumulate(state, &resolver, &actor, &target, skill, result.damage, before_hp)?;
+        crate::hit_feedback::accumulate(state, &resolver, &actor, &target, skill, result.damage, before_hp)?;
     }
     let declared = crate::effects::plan(
         game,
@@ -437,7 +437,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Action, Strin
     crate::movement::settle_forced_moves(state, game)?;
     let resolve = crate::resolve::prepare_timeline(state, game)?;
     crate::resolve::finish_timeline(state, game, skill, resolve)?;
-    if !crate::damage_reflect::settle(state, game)?.is_empty() {
+    if !crate::hit_feedback::settle(state, game, &mut hit_healing)?.is_empty() {
         return Err("无法预测: controlled Hero attack with reflected Monster death".into());
     }
     crate::turns::finish_actor(state, game, actor.key)?;

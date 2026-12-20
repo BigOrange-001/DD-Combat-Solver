@@ -261,7 +261,7 @@ pub(crate) fn apply_to_hero(
             effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
         }
         if !dead {
-            crate::damage_reflect::accumulate(state, &resolver, &actor, &target, skill, result.result.damage, before)?;
+            crate::hit_feedback::accumulate(state, &resolver, &actor, &target, skill, result.result.damage, before)?;
         }
     }
     Ok(entered)
@@ -314,7 +314,7 @@ pub(crate) fn apply_monster_damage(
             &target.document, &format!("{}/{name}", target.actor_path), Value::Uint32(value),
         )?;
     }
-    crate::damage_reflect::accumulate(state, &resolver, &actor, &target, skill, result.result.damage, before)?;
+    crate::hit_feedback::accumulate(state, &resolver, &actor, &target, skill, result.result.damage, before)?;
     if entered.is_none() {
         effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
     }

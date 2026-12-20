@@ -755,8 +755,7 @@ fn apply_monster_death_damage(state: &mut BattleState, game: &GameData, source: 
         for (field, value) in [("damage_source_data", source.key.guid), ("damage_source_type", 5), ("damage_type", 11)] {
             state.properties.set(&target.document, &format!("{}/{field}", target.actor_path), Value::Uint32(value))?;
         }
-        state.properties.set(&target.document, &format!("{}/current_hp", target.actor_path),
-            Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
+        crate::shared_health::write_hp(state, target, after)?;
     }
     Ok(())
 }
@@ -765,6 +764,8 @@ fn clear_after_damage_with_credit_policy(
     state: &mut BattleState, game: &GameData, dead: &[ActorKey], critical_dead: &[ActorKey],
     no_credit: &[ActorKey],
 ) -> Result<(), String> {
+    let (all, exempt) = crate::shared_health::complete_deaths(state, dead, no_credit)?;
+    let (dead, no_credit) = (all.as_ref(), exempt.as_ref());
     let awaiting_phase = |key: &ActorKey| state.actors.iter().find(|actor| actor.key == *key)
         .is_some_and(|actor| crate::monster_life::awaits_death_skill(state, actor));
     let mut dead: Vec<_> = dead.iter().copied().filter(|key| !awaiting_phase(key)).collect();
@@ -858,6 +859,7 @@ fn clear_after_damage_with_credit_policy(
             ]
             .iter()
             .any(|name| doc.records_keyed(name).next().is_some() && !(released && *name == "captor_full")
+                && !(state.steam_qualification.is_some() && matches!(*name, "shared_health" | "shape_shifter"))
                 && !(state.input_context.steam_boss_rules && match *name {
                     // The controller already returned its Heroes before this
                     // scan; the native death-class check is then shared.

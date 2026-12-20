@@ -64,23 +64,19 @@ pub(crate) fn apply_monster_amount(
     raw: f32,
     semantic: &str,
 ) -> Result<HealResult, String> {
-    let shared_capacity = if let Some(group) = &target.definition.mechanics.boss.shared_health
-        && state.steam_qualification.is_some()
-    {
-        let resolver = Resolver::new(game)?;
-        let mut current = 0.0f32;
-        let mut maximum = 0.0f32;
-        for actor in state.actors.iter().filter(|actor| actor.key.side == Side::Monsters
-            && actor.hero.is_none() && actor.definition.mechanics.boss.shared_health.as_ref() == Some(group))
-        {
-            current += state.hp(actor.key)?;
-            maximum += resolver.hp_reaction_maximum(state, actor)?;
-        }
-        Some(maximum - current)
+    apply_with_game(state, game, target, stats, raw, "Battle", semantic)
+}
+
+pub(crate) fn apply_with_game(
+    state: &mut BattleState, game: &GameData, target: &Actor, stats: HealingStats,
+    raw: f32, stream: &str, semantic: impl std::fmt::Display,
+) -> Result<HealResult, String> {
+    let capacity = if state.steam_qualification.is_some() && crate::shared_health::member(target) {
+        crate::shared_health::remaining_capacity(state, &Resolver::new(game)?, target)?
     } else {
         None
     };
-    apply_inner(state, &game.rules, target, stats, raw, "Battle", semantic, shared_capacity)
+    apply_inner(state, &game.rules, target, stats, raw, stream, semantic, capacity)
 }
 
 fn apply_inner(
@@ -181,11 +177,12 @@ fn apply_inner(
     }
     let divisor = legacy_group.as_ref().map_or(1, Vec::len) as f32;
     let received = (amount * multiplier / divisor).min(shared_capacity.unwrap_or(stats.maximum_hp - before));
-    // Steam 5fc25c..5fc308 sums the live maximum and current HP, caps the
-    // grant and writes it to the one recipient. The native settlement
-    // (778d92) averages the actual f32 HP values afterwards.
+    // Effects later in this skill observe the recipient's local HP. The
+    // party pass follows the whole batch, including any reflected damage.
     let after = if shared_capacity.is_some() {
-        crate::monster_life::share_health(state, target, before + received)?
+        let after = before + received;
+        crate::shared_health::write_hp(state, target, after)?;
+        after
     } else {
         let after = before + received;
         if !after.is_finite() {

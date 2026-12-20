@@ -40,6 +40,8 @@ pub fn heal(
         && dd_data::combat::text(raw, "source_heal_type").ok() == Some("monster_skill");
     let ordinary_monster_self = steam && performer.key == target.key
         && performer.hero.is_none() && target.key.side == Side::Monsters;
+    let shared_monster_heal = steam && crate::shared_health::member(target)
+        && crate::effect_dispatch::actor_scope(dd_data::combat::text(raw, "target")?);
     let hero_monster_heal = steam && performer.key.side == Side::Heroes && performer.hero.is_some()
         && target.key.side == Side::Monsters && target.hero.is_none()
         && dd_data::combat::text(raw, "target")? == "target";
@@ -58,12 +60,12 @@ pub fn heal(
     let pod_heal = state.input_context.boss_rules() && p.name == "Egg Heal Hero"
         && performer.class == "ancestor_pod_D" && target.hero.is_some() && !p.critical;
     let omitted_monster_curio_label = steam && !hero_self && raw.param("curio_result_type").is_none();
-    if !pod_heal && ((!simple_hero_heal && !hero_monster_heal && performer.key != target.key)
+    if !pod_heal && ((!simple_hero_heal && !hero_monster_heal && !shared_monster_heal && performer.key != target.key)
         || (if steam && hero_self { crate::lifecycle::hero_is_dead(state, target)? }
             else { state.hp(target.key)? <= 0.0 })
-        || (p.critical && !hero_self && !ordinary_monster_self && !hero_monster_heal
+        || (p.critical && !hero_self && !ordinary_monster_self && !hero_monster_heal && !shared_monster_heal
             && !state.input_context.boss_rules())
-        || !simple_hero_heal && dd_data::combat::text(raw, "target")? != if performer.key == target.key { "performer" } else { "target" }
+        || !simple_hero_heal && !shared_monster_heal && dd_data::combat::text(raw, "target")? != if performer.key == target.key { "performer" } else { "target" }
         || (!simple_hero_heal && !omitted_monster_curio_label && dd_data::combat::text(raw, "curio_result_type")? != "positive")
         || raw
             .params
@@ -81,7 +83,7 @@ pub fn heal(
         return Err("无法预测: nonordinary self actor effect heal".into());
     }
     let chance = p.base_chance(raw)?;
-    let roll = if simple_hero_heal || ordinary_monster_self || hero_monster_heal {
+    let roll = if simple_hero_heal || ordinary_monster_self || hero_monster_heal || shared_monster_heal {
         crate::effects::adjusted_roll(game, raw, p)?
     } else {
         p.roll
@@ -130,9 +132,9 @@ pub fn heal(
     // maximum into the same heal routine, before applying heal modifiers.
     let raw_amount = if percent_heal { stats.maximum_hp * amount } else { amount };
     if !raw_amount.is_finite() { return Err("无法预测: nonfinite scaled effect heal".into()); }
-    let healed=crate::healing::apply_amount_with_stream(
+    let healed=crate::healing::apply_with_game(
         state,
-        &game.rules,
+        game,
         target,
         stats,
         raw_amount,

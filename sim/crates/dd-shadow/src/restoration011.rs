@@ -87,7 +87,7 @@ pub(crate) fn tick(state:&mut BattleState,game:&GameData,actor:&Actor,amount:f32
         return Err("无法预测: fractional/out-of-range restoration healing not aligned".into());
     }
     let stats=Resolver::new(game)?.restoration_healing(state,actor)?;
-    let outcome=crate::healing::apply(state,&game.rules,actor,stats,amount as i32,"original restoration source12")?;
+    let outcome=crate::healing::apply_with_game(state,game,actor,stats,amount,"Battle","original restoration source12")?;
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
     if !steam && (outcome.recovery_unavailable || outcome.pending_critical_stress) {
         return Err("无法预测: restoration recovery/critical side effects not aligned".into());

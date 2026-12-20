@@ -170,7 +170,7 @@ fn finish_controlled_skill(
 ) -> Result<Vec<crate::turns::DurationChange>, String> {
     crate::action_context::finish_limited_use(state, actor.key, skill)?;
     if skill.tactical.continue_turn && !crate::lifecycle::hero_is_dead(state, actor)? {
-        crate::turns::resume_after_skill(state, actor.key, skill)?;
+        crate::turns::resume_after_skill(state, game, actor.key, skill)?;
         Ok(Vec::new())
     } else {
         if !crate::lifecycle::hero_is_dead(state, actor)? {
@@ -297,8 +297,12 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     let live_support = (state.input_context.boss_rules() || collector_call || targetless_movement
         || crate::reinforcements::corpse_bonus_summon(state, game, &performer, skill)?)
         && skill.target.ranks.is_empty() && choice.target == performer.key;
+    let shared_support = steam_friendly && state.actors.iter().any(|a| {
+        (skill.target.multi || a.key == choice.target || a.key == performer.key)
+            && crate::shared_health::member(a)
+    });
     let group_heal = (steam_friendly || state.input_context.boss_rules()) && skill.target.multi && heals
-        && skill.effects.is_empty();
+        && (skill.effects.is_empty() || shared_support);
     if !controlled && live_support {
         if !skill.target.friendly || skill.target.multi || skill.target.random
             || !choice.additional_targets.is_empty() || range[0] < 0 || range[1] < range[0]
@@ -312,7 +316,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
         if !skill.target.friendly || skill.target.multi && !group_heal || skill.target.random
             || !choice.additional_targets.is_empty() || range[0]<0 || range[1]<range[0]
             || skill.move_forward!=0 || skill.move_back!=0 || skill.per_battle_limit.is_some()
-            || !state.input_context.boss_rules() && !skill.effects.is_empty() {
+            || !state.input_context.boss_rules() && !shared_support && !skill.effects.is_empty() {
             return Err("无法预测: nonordinary Monster friendly healing skill".into());
         }
     } else if !controlled && !state.input_context.boss_rules() && !steam_friendly {
@@ -466,6 +470,7 @@ fn execute_friendly(state: &mut BattleState, game: &GameData, choice: Choice) ->
     }
     crate::movement::settle_forced_moves(state, game)?;
     if state.input_context.boss_rules() && state.hp(performer.key)? <= 0.0
+        && !state.input_context.shared_death_candidates.contains(&performer.key)
         && !crate::monster_life::awaits_death_skill(state, &performer)
     {
         if performer.definition.mechanics.boss.death.carry_min.is_none()
@@ -715,7 +720,6 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     let mut fallen = result_phase.kills;
     let result_fallen = fallen.clone();
     let mut hp_reactions=vec![];
-    let mut damage_heal = std::collections::BTreeMap::<ActorKey, f32>::new();
     let mut effects = result_phase.effects;
     let mut pending_timeline = Vec::new();
     let mut result_entries = result_phase.deferred.into_iter().peekable();
@@ -779,7 +783,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 } else if amount > 0.0 {
                     effects.extend(crate::hp_reaction011::after_damage(state, game, &target, before, true)?);
                 }
-                crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
+                crate::hit_feedback::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
                 break 'damage;
             }
             let enters = before > 0.0 && before - amount <= 0.0;
@@ -847,24 +851,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                         hp_reactions.push((target.clone(), before));
                     }
                 }
-                crate::damage_reflect::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
-                if !skill.tactical.boss.damage_heal.is_empty() {
-                    // Credit each living base-class match
-                    // with the actual HP lost on this hit, before effects resolve.
-                    let lost = before - state.hp(target.key)?;
-                    if lost > 0.0 {
-                        for family in &skill.tactical.boss.damage_heal {
-                            for recipient in state.actors.iter().filter(|actor| {
-                                actor.key.side == Side::Monsters
-                                    && crate::monster_ai::matches_base_class(state, actor, family)
-                            }) {
-                                if state.hp(recipient.key)? > 0.0 {
-                                    *damage_heal.entry(recipient.key).or_default() += lost;
-                                }
-                            }
-                        }
-                    }
-                }
+                crate::hit_feedback::accumulate(state, &resolver, &performer, &target, skill, r.result.damage, before)?;
             }
         }
         if state.steam_qualification.is_some() {
@@ -991,7 +978,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             }
             let received = (r.result.damage
                 * Resolver::new(game)?.damage_received(state, &actor, &target, rp)?)
-            .round();
+                .round().max(0.0);
             if crate::health_damage_block::consume(state, &target, received, 17)? {
                 break 'damage;
             }
@@ -1000,34 +987,14 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
                 break 'damage;
             }
             let before = state.hp(target.key)?;
-            let after = before - received;
-            // This counterattack targets a Monster: the native damage
-            // override records its source even when rounding produces zero.
-            if received >= 0.0 {
-                crate::monster_life::damage(state,target.key,17,r.result.critical)?;
-                state.properties.set(
-                    &target.document,
-                    &format!("{}/current_hp", target.actor_path),
-                    float(after),
-                )?;
-                for (field, n) in [
-                    ("damage_source_data", actor.key.guid),
-                    ("damage_source_type", 6),
-                    ("damage_type", 17),
-                ] {
-                    state.properties.set(
-                        &target.document,
-                        &format!("{}/{field}", target.actor_path),
-                        Value::Uint32(n),
-                    )?;
-                }
-            }
-            crate::damage_reflect::accumulate(state, &resolver, &actor, &target, rp, r.result.damage, before)?;
+            let after = crate::monster_life::attack_damage(
+                state, game, &resolver, &actor, &target, rp, &r.result, 17,
+                before, received, true, &mut effects,
+            )?;
             if after <= 0.0 && !crate::monster_life::awaits_death_skill(state, &target) {
                 // The counterattack damage kind is 17. Only the primary
                 // damage callback populates the temporary Burn amount.
                 if before > 0.0 {
-                    effects.extend(crate::monster_life::begin_damage_death(state, game, Some(actor.key), &target)?);
                     crate::dots::request_monster_death_wildfire(state, game, &resolver, &target, 0)?;
                 }
                 if state.steam_qualification.is_some() {
@@ -1294,22 +1261,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     crate::action_context::record_actor_dot_attack_result(
         state, performer.key, results.targets.iter().map(|result| result.target),
     )?;
-    if !damage_heal.is_empty() {
-        // Steam phase 35 (76a237..76a2de) rounds and drains healing
-        // before phase 36 handles the accumulated reflected damage.
-        for recipient in state.actors.clone().iter() {
-            if let Some(amount) = damage_heal.remove(&recipient.key) {
-                let amount = amount.round();
-                if amount > 0.0 && state.hp(recipient.key)? > 0.0 {
-                    let stats = resolver.damage_healing(state, recipient)?;
-                    healing.push(crate::healing::apply_monster_amount(
-                        state, game, recipient, stats, amount, "attack damage healing",
-                    )?);
-                }
-            }
-        }
-    }
-    for key in crate::damage_reflect::settle(state, game)? {
+    for key in crate::hit_feedback::settle(state, game, &mut healing)? {
         if !dead.contains(&key) { dead.push(key); }
     }
     crate::monster_life::append_effect_deaths(state, &mut dead)?;
@@ -1347,6 +1299,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
             results, ripostes, healing, effects, durations: vec![] });
     }
     let self_killed = if !controlled_hero && state.input_context.boss_rules() && state.hp(performer.key)? <= 0.0
+        && !state.input_context.shared_death_candidates.contains(&performer.key)
         && !crate::monster_life::awaits_death_skill(state, &performer)
         && !dead.contains(&performer.key)
     {

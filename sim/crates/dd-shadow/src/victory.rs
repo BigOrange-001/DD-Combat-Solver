@@ -85,6 +85,33 @@ pub(crate) fn try_finish_with_uncredited(
     if state.input_context.farm_wave.is_none() && crate::raid_modifier011::ongoing_wave(state) {
         return Err("无法预测: original wave refills or advances after the last enemy".into());
     }
+    // One attack can kill an ordinary target and also finish a separate
+    // group through reflection. Drain those candidates before closing battle.
+    let mut roots = std::borrow::Cow::Borrowed(dead);
+    let mut no_credit = std::borrow::Cow::Borrowed(uncredited);
+    if !state.input_context.shared_death_candidates.is_empty() {
+        crate::shared_health::synchronize(state)?;
+        if !all_enemies_dead(state)? {
+            return Ok(false);
+        }
+        // A pending class replacement keeps the battle alive. Leave the
+        // deferred list intact for the regular after-turn death scan.
+        if state.input_context.boss_rules() {
+            for actor in state.actors.iter().filter(|a| a.key.side == Side::Monsters && a.hero.is_none()) {
+                if state.hp(actor.key)? <= 0.0 && crate::monster_spawn::pending_death_class(state, game, actor)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for key in crate::shared_health::take_deferred(state, game, dead)? {
+            roots.to_mut().push(key);
+            if !no_credit.contains(&key) {
+                no_credit.to_mut().push(key);
+            }
+        }
+    }
+    let (all, exempt) = crate::shared_health::complete_deaths(state, &roots, &no_credit)?;
+    let (dead, uncredited) = (all.as_ref(), exempt.as_ref());
     if state.input_context.boss_rules() {
         for actor in state.actors.iter().filter(|actor| dead.contains(&actor.key)) {
             if crate::monster_spawn::pending_death_class(state, game, actor)? {
@@ -247,7 +274,8 @@ fn finish_battle(
         ]
         .iter()
         .any(|name| doc.records_keyed(name).next().is_some()
-            && !(state.input_context.steam_boss_rules && ["shared_health", "shape_shifter"].contains(name))
+                && !((state.input_context.steam_boss_rules || state.steam_qualification.is_some())
+                    && matches!(*name, "shared_health" | "shape_shifter"))
             && !(*name == "controller" && unoccupied_controller)
             && !(*name == "companion" && empty_companion)
             && !(*name == "captor_full" && released_attached_captors.contains(&actor.key))

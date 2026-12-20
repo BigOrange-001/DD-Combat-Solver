@@ -316,6 +316,9 @@ fn hp_ticks(
         }
         let resolver = Resolver::new(game)?;
         let received = (resolver.dot_damage_factor(state, actor)? * raw_amount).round();
+        let steam_monster = state.steam_qualification.is_some()
+            && actor.hero.is_none() && actor.key.side == Side::Monsters;
+        let received = if steam_monster { received.max(0.0) } else { received };
         if !received.is_finite() || received < 0.0 {
             return Err("无法预测: negative or nonfinite DOT damage after modifiers".into());
         }
@@ -336,7 +339,8 @@ fn hp_ticks(
             && before > 0.0 && received >= before;
         let at_door = state.steam_qualification.is_some() && state.route_loot.is_some()
             && actor.hero.is_some() && before == 0.0 && !crate::lifecycle::hero_is_dead(state, actor)?;
-        let shared_health = state.input_context.steam_boss_rules && actor.definition.mechanics.boss.shared_health.is_some();
+        let shared_health = crate::shared_health::member(actor)
+            && (state.input_context.boss_rules() || state.steam_qualification.is_some());
         if !at_door && !awaits_phase && (before <= 0.0
             || (received >= before && !ordinary_corpse_death && !ordinary_dot_death && !hero_enters && !shared_health))
         {
@@ -345,7 +349,9 @@ fn hp_ticks(
             }
             return Err("无法预测: DOT death-door/death processing not implemented".into());
         }
-        if actor.hero.is_none() && actor.key.side==Side::Monsters && received==0.0 && crate::monster_life::available(state){
+        if !steam_monster && actor.hero.is_none() && actor.key.side == Side::Monsters
+            && received == 0.0 && crate::monster_life::available(state)
+        {
             return Err("无法预测: rounded-zero Monster DOT source private fields not aligned".into());
         }
         let mut after = if at_door {
@@ -360,20 +366,16 @@ fn hp_ticks(
         } else {
             before - received
         };
-        if received > 0.0 {
+        // The Steam Monster receiver records damage kind and source even
+        // when a positive DOT was reduced to zero by the recipient.
+        if received > 0.0 || steam_monster {
             crate::monster_life::damage(state,actor.key,damage_type,false)?;
-            if shared_health {
-                let unshared_after = after;
-                after = crate::monster_life::share_health(state, actor, after)?;
-                if unshared_after <= 0.0 && after > 0.0 && source_type == 6 {
-                    let mut properties = state.properties.clone();
-                    crate::lifecycle::record_hero_kill(state, &mut properties, source_data)?;
-                    state.properties = properties;
-                }
-            }
             let entered = if hero_enters {
                 let pending = crate::death_door::plan_entry(state, game, actor)?;
                 Some(crate::death_door::commit_entry(state, game, &pending)?)
+            } else if shared_health {
+                crate::shared_health::write_hp(state, actor, after)?;
+                None
             } else {
                 state.properties.set(
                     &actor.document,
@@ -393,16 +395,19 @@ fn hp_ticks(
                     Value::Uint32(value),
                 )?;
             }
-            if actor.hero.is_none() && actor.key.side == Side::Monsters && before > 0.0 && after <= 0.0
-                && !crate::monster_life::awaits_death_skill(state, actor)
-            {
-                // A DOT can have no Hero source and still run the victim's
-                // reactions targeting other monsters.
+            let local_death = actor.hero.is_none() && actor.key.side == Side::Monsters
+                && before > 0.0 && after <= 0.0 && !crate::monster_life::awaits_death_skill(state, actor);
+            if local_death {
                 let killer = (source_type == 6).then(|| {
                     state.actors.iter().find(|entry| entry.key.guid == source_data && entry.hero.is_some())
                         .map_or(crate::battle_state::ActorKey { side: Side::Heroes, guid: source_data }, |entry| entry.key)
                 });
-                crate::monster_life::begin_damage_death(state, game, killer, actor)?;
+                crate::monster_life::local_death_reactions(state, game, killer, actor)?;
+            }
+            after = crate::shared_health::settle_damage(state, actor, after,
+                (local_death && source_type == 6).then_some(source_data))?;
+            if local_death && after <= 0.0 {
+                crate::monster_life::start_damage_death(state, game, actor)?;
                 let wildfire = match burn {
                     Some((stacks, retained)) => {
                         // 47c70b spreads once using the retained amount.
@@ -436,6 +441,8 @@ fn hp_ticks(
             source_data,
         });
     }
+    // A restoration-only tick still reaches the party pass before the next decision.
+    crate::shared_health::synchronize(state)?;
     Ok(ticks)
 }
 fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Actor) -> Result<(), String> {
@@ -443,8 +450,9 @@ fn require_dot_health_callback(state: &BattleState, game: &GameData, actor: &Act
         let raw = game.monster_document_ref(&actor.class)?;
         if ["shared_health", "shape_shifter", "controller", "companion", "captor_empty", "captor_full", "hp_reaction"]
             .iter().any(|name| raw.records_keyed(name).next().is_some()
-                && !(state.input_context.steam_boss_rules && match *name {
-                    "shared_health" | "shape_shifter" => true,
+            && !(state.steam_qualification.is_some() && matches!(*name, "shared_health" | "shape_shifter"))
+            && !(state.input_context.steam_boss_rules && match *name {
+                "shared_health" | "shape_shifter" => true,
                     // The controller's death releases Heroes during cleanup.
                     "controller" => actor.definition.mechanics.boss.controller_stress.is_some(),
                     // Phase 38 companion upkeep and an empty captor's skill
@@ -500,7 +508,8 @@ pub(crate) fn finish_burn_turn(
         return Ok(true);
     }
     let damage = (stacks as f32 * resolver.dot_damage_factor(state, actor)?).round();
-    if damage <= 0.0 { return Ok(true); }
+    if damage <= 0.0 && actor.hero.is_some() { return Ok(true); }
+    let damage = damage.max(0.0);
     require_dot_health_callback(state, game, actor)?;
     let mut entered = None;
     if actor.hero.is_some() && before == 0.0 {
@@ -510,8 +519,7 @@ pub(crate) fn finish_burn_turn(
         entered = Some(crate::death_door::commit_entry(state, game, &plan)?);
     } else {
         let after = before - damage;
-        state.properties.set(&actor.document, &format!("{}/current_hp", actor.actor_path),
-            Value::Float32 { bits: after.to_bits(), value: f64::from(after) })?;
+        crate::shared_health::write_hp(state, actor, after)?;
     }
     crate::monster_life::damage(state, actor.key, 19, false)?;
     for (field, value) in [("damage_type", 19), ("damage_source_data", 0), ("damage_source_type", 0)] {
@@ -523,15 +531,20 @@ pub(crate) fn finish_burn_turn(
     if let Some(entered) = entered {
         crate::death_door::apply_dot_pressure(state, game, &entered)?;
     }
+    let local_death = actor.hero.is_none() && state.hp(actor.key)? <= 0.0
+        && !crate::monster_life::awaits_death_skill(state, actor);
+    if local_death {
+        crate::monster_life::local_death_reactions(state, game, None, actor)?;
+    }
+    crate::shared_health::synchronize(state)?;
     let dead = if actor.hero.is_some() {
         crate::lifecycle::hero_is_dead(state, actor)?
     } else {
-        let hp = crate::monster_life::share_health(state, actor, state.hp(actor.key)?)?;
-        hp <= 0.0 && !crate::monster_life::awaits_death_skill(state, actor)
+        state.hp(actor.key)? <= 0.0 && !crate::monster_life::awaits_death_skill(state, actor)
     };
     if dead {
-        if actor.hero.is_none() {
-            crate::monster_life::begin_damage_death(state, game, None, actor)?;
+        if local_death {
+            crate::monster_life::start_damage_death(state, game, actor)?;
         }
         // The native spread sees the current formation, before dead actors
         // are removed or corpses change neighboring ranks.

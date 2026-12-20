@@ -322,7 +322,8 @@ pub(crate) fn pending_death_counts_for_rerank(state:&BattleState,game:&GameData,
         // living phase carrier. It only tests a replacement after death.
         return Ok(true);
     }
-    if !state.input_context.monster_damage_written.contains_key(&target.key) {
+    if !state.input_context.monster_damage_written.contains_key(&target.key)
+        && !(steam && crate::shared_health::member(target) && available(state)) {
         return Err("无法预测: pending rerank death was not produced by aligned damage".into());
     }
     let b=&target.definition.mechanics.boss;
@@ -336,8 +337,9 @@ pub(crate) fn pending_death_counts_for_rerank(state:&BattleState,game:&GameData,
     } else {
         false
     };
-    if b.death.transform_instead||b.empty.is_some()||b.full.is_some()||b.shared_health.is_some()
-        ||b.shifter.is_some()||b.companion.is_some()||b.controller_stress.is_some()
+    if b.death.transform_instead||b.empty.is_some()||b.full.is_some()
+        ||!steam && (b.shared_health.is_some()||b.shifter.is_some())
+        ||b.companion.is_some()||b.controller_stress.is_some()
         ||b.death_damage.is_some()||!plain_mode {
         return Err(format!("无法预测: pending rerank death has special liveness/captor contracts ({})", target.class));
     }
@@ -574,40 +576,51 @@ pub(crate) fn linked_death_option(
     }
 }
 
-pub(crate) fn share_health(
-    state: &mut BattleState,
-    target: &Actor,
-    target_hp: f32,
+/// Both ordinary hits and Ripostes use the same damage result callback.
+/// The local HP loss drives reflection. Only the subsequent party value
+/// determines whether the next defender can still counter.
+pub(crate) fn attack_damage(
+    state: &mut BattleState, game: &GameData, resolver: &crate::combat_stats::Resolver<'_>,
+    attacker: &Actor, target: &Actor, skill: &dd_data::combat::Skill,
+    result: &crate::combat_rolls::AttackResult, kind: u32, before: f32, received: f32,
+    track_death: bool, effects: &mut Vec<crate::effects::Applied>,
 ) -> Result<f32, String> {
-    let Some(group) = target.definition.mechanics.boss.shared_health.as_ref() else {
-        return Ok(target_hp);
-    };
-    if target.key.side != Side::Monsters || target.hero.is_some()
-        || state.steam_qualification.is_none() && !state.input_context.boss_rules()
-    {
-        return Err("无法预测: shared health outside the Monster party".into());
-    }
-    let members: Vec<_> = state.actors.iter().filter(|actor| {
-        actor.key.side == Side::Monsters && actor.hero.is_none()
-            && actor.definition.mechanics.boss.shared_health.as_ref() == Some(group)
-    }).collect();
-    let mut total = 0.0f32;
-    for actor in &members {
-        let hp = if actor.key == target.key { target_hp } else { state.hp(actor.key)? };
-        if !hp.is_finite() {
-            return Err("无法预测: invalid shared-health group member".into());
+    let local = before - received;
+    if received > 0.0 || target.hero.is_none() && received == 0.0 {
+        damage(state, target.key, kind, result.critical)?;
+        for (field, value) in [
+            ("damage_source_data", attacker.key.guid),
+            ("damage_source_type", 6),
+            ("damage_type", kind),
+        ] {
+            state.properties.set(&target.document, &format!("{}/{field}", target.actor_path),
+                Value::Uint32(value))?;
         }
-        total += hp;
     }
-    let hp = total / members.len() as f32;
-    if !hp.is_finite() {
-        return Err("无法预测: invalid shared-health group result".into());
+    crate::shared_health::write_hp(state, target, local)?;
+    let lethal = track_death && before > 0.0 && local <= 0.0 && target.hero.is_none()
+        && !awaits_death_skill(state, target);
+    if lethal {
+        effects.extend(local_death_reactions(state, game, Some(attacker.key), target)?);
     }
-    for actor in members {
-        state.properties.set(&actor.document, &format!("{}/current_hp", actor.actor_path),
-            Value::Float32 { bits: hp.to_bits(), value: f64::from(hp) })?;
+    crate::hit_feedback::accumulate(state, resolver, attacker, target, skill, result.damage, before)?;
+    let after = if result.damage > 0.0 {
+        crate::shared_health::settle_damage(state, target, local,
+            (before > 0.0 && received > 0.0).then_some(attacker.key.guid))?
+    } else {
+        local
+    };
+    if lethal && after <= 0.0 {
+        start_damage_death(state, game, target)?;
+    } else if track_death && before <= 0.0 && after <= 0.0
+        && crate::shared_health::member(target) && !awaits_death_skill(state, target)
+    {
+        // A later hit in the same area attack can visit an indirectly
+        // killed body before the reverse party scan. Preserve loot order
+        // without granting a second kill for the earlier HP redistribution.
+        crate::loot::start_monster_death(state, game, target);
     }
-    Ok(hp)
+    Ok(after)
 }
 
 pub(crate) fn set_scripted_death_override(state: &mut BattleState, key: ActorKey) {
@@ -648,6 +661,23 @@ pub(crate) fn start_death_without_damage(
 pub(crate) fn begin_damage_death(
     state: &mut BattleState, game: &dd_data::combat::GameData, killer: Option<ActorKey>, victim: &Actor,
 ) -> Result<Vec<crate::effects::Applied>, String> {
+    let effects = local_death_reactions(state, game, killer, victim)?;
+    start_damage_death(state, game, victim)?;
+    Ok(effects)
+}
+
+pub(crate) fn start_damage_death(
+    state: &mut BattleState, game: &GameData, victim: &Actor,
+) -> Result<(), String> {
+    dispatch_monster_death(state, game, victim)?;
+    crate::loot::start_monster_death(state, game, victim);
+    Ok(())
+}
+
+/// These reactions belong to the damage receiver even if sharing saves it.
+pub(crate) fn local_death_reactions(
+    state: &mut BattleState, game: &GameData, killer: Option<ActorKey>, victim: &Actor,
+) -> Result<Vec<crate::effects::Applied>, String> {
     let mut effects = Vec::new();
     if state.steam_qualification.is_some() && !victim.definition.mechanics.boss.reactions.killed_others.is_empty() {
         // The native loop is effect-major and visits the opposing party in
@@ -664,8 +694,6 @@ pub(crate) fn begin_damage_death(
     if let Some(killer) = killer {
         effects.extend(hero_kill_heal(state, game, killer, victim)?);
     }
-    dispatch_monster_death(state, game, victim)?;
-    crate::loot::start_monster_death(state, game, victim);
     Ok(effects)
 }
 

@@ -6,9 +6,10 @@ pub(super) fn parse_with_notes(g: &GameData, d: &Document, notes: &mut Vec<Strin
         known(r, &["id"])?;
         spec.tags.push(text(r, "id")?.into());
     }
-    if let Some(r) = d.records_keyed("shared_health").next() {
+    for r in d.records_keyed("shared_health") {
         known(r, &["id"])?;
-        spec.shared_health = Some(text(r, "id")?.into());
+        let id = text(r, "id")?;
+        spec.shared_health = (crate::dson013::hash(id) != 0).then(|| id.to_owned());
     }
     if let Some(r) = d.records_keyed("shape_shifter").next() {
         known(
@@ -126,7 +127,9 @@ fn more(g: &GameData, d: &Document, s: &mut BossSpec, notes: &mut Vec<String>) -
         "tutorial",
         "mash_modifier",
     ] {
-        if d.records_keyed(key).count() > 1 && !(g.overlay.steam_28385 && key == "skill_reaction") {
+        if d.records_keyed(key).count() > 1
+            && !(g.overlay.steam_28385 && matches!(key, "skill_reaction" | "shared_health"))
+        {
             return Err(format!("ambiguous boss record {key}"));
         }
     }

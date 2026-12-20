@@ -496,7 +496,8 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
         let passive_zero_rank = steam && actor.hero.is_none() && actor.definition.size == 0
             && actor.formation_mask == 0 && mechanics.lifecycle.turns == 0;
         if dead || (actor.definition.size != 1 && !ordinary_large && !passive_zero_rank
-            && !(boss && actor.key.side == Side::Monsters && (2..=4).contains(&actor.definition.size))) {
+            && !((boss || steam && (mechanics.boss.shifter.is_some() || crate::shared_health::member(actor)))
+                && actor.key.side == Side::Monsters && (2..=4).contains(&actor.definition.size))) {
             return Err("无法预测: end-of-round death/corpse/large-actor hooks".into());
         }
         if actor.hero.is_some() && state.hp(actor.key)? == 0.0 {

@@ -101,27 +101,20 @@ pub struct Reactions {
 }
 impl BossSpec {
     pub fn validate(&self) -> Result<()> {
-        if self.shared_health.is_some() != self.shifter.is_some() {
-            return Err("incomplete shared-health/shifter lifecycle".into());
-        }
-        if self
-            .shared_health
-            .as_ref()
-            .is_some_and(|id| id != "formless")
-            || self.tags.iter().any(|tag| tag != "boss")
-        {
-            return Err("unknown boss lifecycle identity/tag".into());
+        // Group membership, form changes and tags are independent class properties.
+        if self.shared_health.as_ref().is_some_and(|id| id.is_empty() || id.contains('\0') || id.len() > 511)
+            || self.tags.iter().any(|tag| tag.is_empty() || tag.contains('\0')) {
+            return Err("invalid shared health ID or monster tag".into());
         }
         if let Some(s) = &self.shifter {
             if s.forms.is_empty() || s.forms.len() > 64 || !(1..=10000).contains(&s.frequency) {
                 return Err("invalid shape-shifter lifecycle".into());
             }
             let mut weight = 0.;
-            let mut ids = std::collections::BTreeSet::new();
             for f in &s.forms {
                 f.choice.validate()?;
-                if !ids.insert(&f.choice.class)
-                    || f.ranks.is_empty()
+                // Repeated classes can have separate weights and rank masks.
+                if f.ranks.is_empty()
                     || f.ranks.iter().any(|r| !(1..=4).contains(r))
                 {
                     return Err("invalid shape-shifter choices/ranks".into());
@@ -323,4 +316,29 @@ pub struct DeathContract {
     pub carry_min: Option<f64>,
     pub previous_hp: bool,
     pub change_effects: Vec<crate::combat::Effect>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_group_and_rank_filtered_shape_choices_are_independent() {
+        let mut spec = BossSpec {
+            tags: vec!["custom".into()],
+            shared_health: Some("mod_hive".into()),
+            ..BossSpec::default()
+        };
+        spec.validate().unwrap();
+        let form = |rank| Form {
+            choice: Choice { class: "hive_guard".into(), weight: 1.0, limit: None },
+            ranks: vec![rank],
+        };
+        spec.shifter = Some(Shifter { forms: vec![form(1), form(2)], frequency: 2 });
+        spec.validate().unwrap();
+        spec.shared_health = None;
+        spec.validate().unwrap();
+        spec.shifter.as_mut().unwrap().forms.push(form(5));
+        assert!(spec.validate().is_err());
+    }
 }
