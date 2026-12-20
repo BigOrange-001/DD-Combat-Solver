@@ -807,7 +807,9 @@ pub(crate) fn zero_initiative_round(state:&mut BattleState,game:&GameData,key:Ac
     if key.side!=Side::Monsters || actor.hero.is_some() || actor.definition.mechanics.lifecycle.turns!=0 {
         return Err("无法预测: nonordinary zero-initiative round callback".into());
     }
-    if !state.properties.children(&actor.document,&format!("{}/actor_dot",actor.actor_path))?.is_empty(){
+    // No skill result is emitted by the zero-initiative round callback.
+    if state.steam_qualification.is_none()
+        && !state.properties.children(&actor.document,&format!("{}/actor_dot",actor.actor_path))?.is_empty(){
         return Err("无法预测: zero-initiative Actor DOT entries not aligned".into());
     }
     crate::controlled_burn::before_turn(state, &actor)?;

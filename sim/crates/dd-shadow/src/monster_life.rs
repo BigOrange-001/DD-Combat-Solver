@@ -304,6 +304,10 @@ pub(crate) fn corpse_class(state:&mut BattleState,key:ActorKey)->Result<(),Strin
 /// original eligibility check that the rerank loop uses.
 pub(crate) fn pending_death_counts_for_rerank(state:&BattleState,game:&GameData,target:&Actor)->Result<bool,String>{
     let steam = state.steam_qualification.is_some() && state.route_loot.is_some();
+    if steam && target.key.side == Side::Monsters && target.definition.size == 0
+        && state.hp(target.key)? <= 0.0 && !target.definition.mechanics.lifecycle.spawn.is_empty() {
+        return Ok(false);
+    }
     if target.key.side!=Side::Monsters || state.hp(target.key)? > 0.0
         || !(target.definition.size == 1 || steam && (2..=4).contains(&target.definition.size)) {
         return Err("无法预测: pending rerank Monster outside supported rank layout".into());
@@ -770,12 +774,20 @@ fn hero_kill_heal(
     }))
 }
 
-pub(crate) fn append_effect_deaths(state: &mut BattleState, dead: &mut Vec<ActorKey>) -> Result<(), String> {
+pub(crate) fn append_effect_deaths(state: &mut BattleState, game: &dd_data::combat::GameData, dead: &mut Vec<ActorKey>) -> Result<(), String> {
+    let mut cleared = Vec::new();
     for key in std::mem::take(&mut state.input_context.monster_effect_deaths) {
         let Some(actor) = state.actors.iter().find(|actor| actor.key == key) else { continue; };
-        if !actor.is_corpse() && !dead.contains(&key) && is_dead_for_death_reaction(state, actor)? {
-            dead.push(key);
+        if !dead.contains(&key) && is_dead_for_death_reaction(state, actor)? {
+            if actor.is_corpse() {
+                if !cleared.contains(&key) { cleared.push(key); }
+            } else {
+                dead.push(key);
+            }
         }
+    }
+    if !cleared.is_empty() {
+        crate::lifecycle::remove_cleared_corpses(state, game, &cleared)?;
     }
     Ok(())
 }

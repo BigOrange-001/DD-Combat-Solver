@@ -44,7 +44,7 @@ fn duration_event(
     event: &str,
     own_only: bool,
 ) -> Result<Vec<DurationChange>, String> {
-    if !["before_turn", "after_turn"].contains(&event) {
+    if !["before_turn", "after_turn", "after_round"].contains(&event) {
         return Err("无法预测: unimplemented native duration event".into());
     }
     let mut next = None;
@@ -69,7 +69,7 @@ fn duration_event(
                 _ => uint(state, &actor.document, &format!("{}/buff_group/{}/{field}", actor.actor_path, buff.name)),
             };
             let source = buff_uint("source")?;
-            let eligible = own_only || (actor.key == turn_actor && source != 13 && source != 25)
+            let eligible = event == "after_round" || own_only || (actor.key == turn_actor && source != 13 && source != 25)
                 || (source == 13 && buff_uint("guarded_guid")? == turn_actor.guid);
             if !eligible || !matches!(buff.at("duration_type")?.value()?, Value::String(s) if s == event) {
                 continue;
@@ -435,6 +435,18 @@ pub(crate) fn finish_actor_with_captor_callbacks(
     if state.context.phase == 0 {
         return Ok(Vec::new());
     }
+    // ActorDot stage effects can kill additional monsters after the skill's
+    // death scan. Settle them before the queue is read for turn expiry.
+    if steam && !state.input_context.monster_effect_deaths.is_empty() {
+        let mut dead = Vec::new();
+        crate::monster_life::append_effect_deaths(state, game, &mut dead)?;
+        if !dead.is_empty() {
+            if crate::victory::try_finish(state, game, &dead)? {
+                return Ok(Vec::new());
+            }
+            crate::lifecycle::clear_corpses(state, game, &dead)?;
+        }
+    }
     if steam && state.route_loot.is_some() && crate::lifecycle::has_fallen_heroes(state)? {
         // After the release, burn and ActorDot callbacks, the native battle death
         // scan includes returned captives and resolves any ordinary deaths.
@@ -718,7 +730,7 @@ pub fn ready_ordinary_monster(
             .properties
             .float(&actor.document, &format!("{}/stunned", actor.actor_path))?
             != 0.0
-        || !state
+        || state.steam_qualification.is_none() && !state
             .properties
             .children(&actor.document, &format!("{}/actor_dot", actor.actor_path))?
             .is_empty()

@@ -881,8 +881,11 @@ fn apply_health_damage(
                 Some((performer, skill)), stream,
             )?;
         } else {
+            let self_attack = state.steam_qualification.is_some() && target.key == performer.key
+                && (damage_type, source_type) == (4, 5)
+                && field("damage_source_data")? == Some(performer.class.as_str());
             if (state.steam_qualification.is_none() && target.key != performer.key)
-                || (damage_type, source_type, source_id) != (14, 10, 0)
+                || !self_attack && (damage_type, source_type, source_id) != (14, 10, 0)
             {
                 return Err("无法预测: alternate Monster direct HP damage".into());
             }
@@ -1538,7 +1541,7 @@ fn apply_operation(
     if (state.steam_qualification.is_some() || state.input_context.stop_at_settlement)
         && r.param("clear_debuff").is_some() && r.params.iter().all(|param| matches!(param.name.as_str(),
             "name" | "target" | "chance" | "curio_result_type" | "clear_debuff" | "on_hit" | "on_miss"
-            | "queue" | "apply_once" | "can_apply_on_death" | "can_apply_on_corpse"))
+            | "queue" | "apply_once" | "can_apply_on_death" | "can_apply_on_corpse" | "has_description"))
     {
         let threshold = p.base_chance(r)?;
         let roll = adjusted_roll(game, r, p)?;
@@ -1738,7 +1741,9 @@ fn apply_operation(
     {
         return crate::support_effect::apply_record(state, game, skill, p, &performer, &target, settle_torch_barks, r);
     }
-    if p.name=="Mark Self" && r.param("tag").is_some() {
+    if r.param("tag").is_some() && (p.name=="Mark Self"
+        || state.steam_qualification.is_some() && performer.key==target.key
+        && target.hero.is_some() && r.param("combat_stat_buff").is_some()) {
         return crate::support_effect::skill_mark_self(state,game,skill,p,&performer,&target);
     }
     if (state.steam_qualification.is_some() || p.name=="Clear Marked Target") && r.param("untag").is_some() {
@@ -1795,7 +1800,9 @@ fn apply_operation(
     }
     let steam_monster_status = state.steam_qualification.is_some()
         && target.key.side == Side::Monsters && target.hero.is_none()
-        && (r.param("tag").is_some() || r.param("kill_enemy_types").is_some() || r.param("riposte").is_some());
+        && (r.param("tag").is_some() || r.param("kill_enemy_types").is_some() || r.param("riposte").is_some()
+            || target.key == performer.key && state.hp(target.key)? > 0.0
+                && (r.param("dotPoison").is_some() || r.param("dotBleed").is_some()));
     let monster_status = steam_monster_status || performer.key.side == Side::Heroes
         && target.key.side == Side::Monsters
         && (r.param("tag").is_some() || r.param("dotBleed").is_some() || r.param("dotPoison").is_some() || r.param("stun").is_some()

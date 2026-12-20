@@ -577,12 +577,18 @@ pub fn start_next_round(state: &mut BattleState, game: &GameData) -> Result<(), 
                 {
                     continue;
                 }
+                if steam && duration == &Value::String("after_round".into()) {
+                    continue;
+                }
                 return Err("无法预测: round-duration Buff event not aligned".into());
             }
         }
     }
     let mut next = state.clone();
     crate::trinket_events::round_end(&mut next, game)?;
+    if steam && let Some(key) = next.actors.first().map(|actor| actor.key) {
+        crate::turns::durations(&mut next, key, "after_round")?;
+    }
     next.context.round = round;
     next.context.cursor = 0;
     crate::controlled_burn::advance_round(&mut next)?;

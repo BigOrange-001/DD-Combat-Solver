@@ -350,7 +350,7 @@ pub(crate) fn skill_mark_self(
         "duration","on_hit","on_miss","queue"];
     let text=|key:&str|dd_data::combat::text(raw,key);
     let number=|key:&str|crate::native_number::darkest(text(key)?);
-    if p.name!="Mark Self" || performer.key!=target.key || target.key.side!=Side::Heroes
+    if performer.key!=target.key || target.key.side!=Side::Heroes
         || raw.params.iter().any(|v|!allowed.contains(&v.name.as_str()))
         || text("target")?!="performer" || text("curio_result_type")?!="positive"
         || number("tag")?!=1.0 || number("combat_stat_buff")?!=1.0
@@ -358,7 +358,9 @@ pub(crate) fn skill_mark_self(
         return Err("无法预测: skill Mark Self outside exact ordinary Hero operation".into())
     }
     let duration=number("duration")?;
-    if duration!=2.0{return Err("无法预测: skill Mark Self duration differs".into())}
+    if duration.fract()!=0.0 || duration<1.0 || duration>=i32::MAX as f32 {
+        return Err("无法预测: invalid self mark duration".into())
+    }
     let threshold=number("chance")?;
     let resolver=crate::combat_stats::Resolver::new(game)?;
     let roll = p.roll + if p.critical { game.rules.effect_crit_roll_mod as f32 } else { 0.0 };

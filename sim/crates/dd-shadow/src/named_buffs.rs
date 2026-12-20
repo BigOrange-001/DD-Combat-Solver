@@ -228,7 +228,8 @@ pub(crate) fn apply_in_context(
         || raw
             .params
             .iter()
-            .any(|p| !allowed.contains(&p.name.as_str()) && !(ordinary && p.name == "buff_source_type") &&
+            .any(|p| !allowed.contains(&p.name.as_str()) && !(ordinary && matches!(p.name.as_str(),
+                "buff_source_type" | "spawn_target_actor_base_class_id")) &&
                 !(burn && matches!(p.name.as_str(), "dotBurn" | "dot_irresistible" | "can_apply_on_death"))
                 && !(trinket_group && p.name == "is_trigger_effect"))
     {
@@ -283,7 +284,7 @@ pub(crate) fn apply_in_context(
             let b = game
                 .buffs
                 .get(&id.text)
-                .and_then(|b| b.as_object())
+                .filter(|b| b.is_object())
                 .ok_or("无法预测: ambiguous named Buff definition")?;
             let burning_group = trinket_group && b["rule_type"] == "is_actor_status"
                 && b["rule_data"]["string"] == "burning";
@@ -351,7 +352,9 @@ pub(crate) fn apply_in_context(
             ].contains(&id.text.as_str()) && b["stat_type"] == "combat_stat_add"
                 && b["stat_sub_type"] == "defense_rating" && b["amount"] == 0
                 && b["rule_type"] == "always";
-            if b.keys().any(|k| !allowed.contains(&k.as_str())
+            // Index the JSON value, not its map. A missing optional field in a
+            // workshop definition must never unwind the whole candidate search.
+            if b.as_object().ok_or("invalid Buff definition")?.keys().any(|k| !allowed.contains(&k.as_str())
                 && !(data_driven && state.steam_qualification.is_some()
                     && dd_data::mechanics::Activation::SKILL_EFFECT_FIELDS.contains(&k.as_str())
                     && b[k].as_array().is_some_and(|ids| ids.iter()
@@ -363,9 +366,8 @@ pub(crate) fn apply_in_context(
                 && !(clear_list && k == "clear_buffs_on_rule_active")
                 && !(steam_refresh && matches!(k.as_str(),
                     "clear_buffs_on_rule_active" | "has_description" | "description_tooltip_id")))
-                || !b["remove_if_not_active"].is_boolean()
-                || !steam_refresh && b["remove_if_not_active"] != false
-                || (!data_driven && b["is_false_rule"] != false) || !b["is_false_rule"].is_boolean()
+                || b.get("remove_if_not_active").is_some_and(|v| !v.is_boolean() || !steam_refresh && v != false)
+                || b.get("is_false_rule").is_some_and(|v| !v.is_boolean() || !data_driven && v != false)
             {
                 return Err(format!("无法预测: named Buff conditional removal/inversion {}/{}", skill_id, id.text));
             }
@@ -424,7 +426,7 @@ pub(crate) fn apply_in_context(
             let data = b["rule_data"]
                 .as_object()
                 .ok_or("missing named Buff rule data")?;
-            let rule_number = data["float"].as_f64().ok_or("invalid named Buff numeric rule data")?;
+            let rule_number = b["rule_data"]["float"].as_f64().ok_or("invalid named Buff numeric rule data")?;
             let valid_number = match rule {
                 4 => rule_number == 0.45,
                 16 => rule_number.fract() == 0.0 && (0.0..=3.0).contains(&rule_number),
@@ -433,7 +435,7 @@ pub(crate) fn apply_in_context(
             if data.len() != 2 || !rule_number.is_finite() || !data_driven && !valid_number {
                 return Err("无法预测: named Buff numeric rule data".into());
             }
-            let text = data["string"]
+            let text = b["rule_data"]["string"]
                 .as_str()
                 .ok_or("missing named Buff rule text")?;
             let amount = b["amount"].as_f64().ok_or("missing named Buff amount")? as f32;

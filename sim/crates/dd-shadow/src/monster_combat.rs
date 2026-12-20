@@ -1264,7 +1264,7 @@ pub fn execute(state: &mut BattleState, game: &GameData) -> Result<Turn, String>
     for key in crate::hit_feedback::settle(state, game, &mut healing)? {
         if !dead.contains(&key) { dead.push(key); }
     }
-    crate::monster_life::append_effect_deaths(state, &mut dead)?;
+    crate::monster_life::append_effect_deaths(state, game, &mut dead)?;
     let hero_death_pending = !fallen.is_empty() || steam_deaths && crate::lifecycle::has_fallen_heroes(state)?;
     let captor_callbacks_done = steam_deaths && hero_death_pending && dead.is_empty()
         && state.actors.iter().any(|actor| actor.definition.mechanics.family == "pyre_full");

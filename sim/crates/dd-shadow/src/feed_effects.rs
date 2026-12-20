@@ -149,6 +149,11 @@ pub fn heal(
             && crate::effects::flag(raw, "queue")?;
         crate::death_door::recover_with_stream(state, game, target, stream, queued_critical)?;
     }
+    if steam && target.hero.is_none() && healed.hp_before > 0.0 && healed.hp_after <= 0.0
+        && !crate::monster_life::awaits_death_skill(state, target)
+    {
+        state.input_context.monster_effect_deaths.push(target.key);
+    }
     if steam && hero_self {
         crate::hp_reaction011::after_heal(state, game, target, &healed)?;
         crate::hp_reaction011::cleanup_actor(state, game, target)?;

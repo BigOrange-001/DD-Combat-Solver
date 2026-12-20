@@ -190,7 +190,8 @@ pub(crate) fn apply_record(
         if raw.param("buff_duration_type").is_some() {
             let clock = dd_data::combat::text(raw, "buff_duration_type")?;
             let clock = crate::named_buffs::named_clock(Some(clock), 0, None);
-            if !matches!(clock, "combat_end" | "after_turn" | "before_turn" | "quest_end") {
+            if !matches!(clock, "combat_end" | "after_turn" | "before_turn" | "quest_end")
+                && !(steam_target && clock == "after_round") {
                 return Err("无法预测: mark duration event".into());
             }
             row.at_mut("duration_type")?.set(crate::native_schema::Value::String(clock.into()))?;

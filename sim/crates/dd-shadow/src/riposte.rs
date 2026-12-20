@@ -375,6 +375,7 @@ pub fn apply(
         "on_miss",
         "apply_once",
         "riposte_validate",
+        "combat_stat_buff",
         "riposte_effect",
         "queue",
         "has_description",
@@ -442,6 +443,16 @@ pub fn apply(
             return Err("无法预测: Riposte duration outside native range".into());
         }
         let mut rows = buff_rows(r, stat_duration as i32)?;
+    // A combat-stat payload constructs its ordinary stat entries separately
+    // from the counterattack status. They also affect the next normal turn.
+    if steam && r.param("combat_stat_buff").is_some() && number("combat_stat_buff")? > 0.0 {
+        for row in rows.iter_mut().skip(1) {
+            row.at_mut("source")?.set(Value::Uint32(1))?;
+            row.at_mut("rule")?.set(Value::Uint32(0))?;
+            row.at_mut("duration")?.set(Value::Int32((base_duration * (1.0 +
+                resolver.attachment_duration_modifier(state, performer, target, Some(skill), 0)?)).round() as i32))?;
+        }
+    }
         rows[0].at_mut("duration")?.set(Value::Int32(status_duration as i32))?;
         let attached = crate::buffs::append_rows(state, target, rows)?;
         crate::conditional_buffs::refresh(state, target, None)?;

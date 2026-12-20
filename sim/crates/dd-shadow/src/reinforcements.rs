@@ -266,7 +266,9 @@ pub(crate) fn skill_summon(
         .is_some_and(|actor| ectoplasm_summon(state, actor, skill));
     let steam_hero = state.steam_qualification.is_some()
         && pending.performer.side == Side::Heroes;
-    let general_summon = steam_hero || state.input_context.boss_rules()
+    let spawn_chain = state.steam_qualification.is_some()
+        && state.actors.iter().any(|a| a.key == pending.performer && a.definition.size == 0);
+    let general_summon = steam_hero || spawn_chain || state.input_context.boss_rules()
         && (effect.param("summon_limits").is_some()
             || (summon_count > 1 && effect.param("summon_ranks").is_none())
             || effect.param("summon_ranks").is_some_and(|rank| rank.values.iter().any(|value| value.text.len() > 1)));
@@ -275,7 +277,7 @@ pub(crate) fn skill_summon(
         || (summon_count != 1 && !repeated_front && !tentacle_wave && !general_summon && !cocoon_refill)
         || effect.params.iter().any(|param| !allowed.contains(&param.name.as_str())
             && !((collector.is_some() || general_summon) && param.name == "summon_limits")
-            && !(steam_hero && param.name == "queue")
+            && !((steam_hero || spawn_chain) && matches!(param.name.as_str(), "queue" | "has_description"))
             && !(cocoon_refill && ["set_monster_class_reset_scale", "queue"].contains(&param.name.as_str())))
     {
         return Err("无法预测: special skill summon flags or initiative".into());
@@ -553,6 +555,7 @@ pub(crate) fn summon_many(
         || [Some(weights), limits, ranks, initiatives].into_iter().flatten()
             .any(|list| list.len() != 1 && list.len() != classes.len())
         || raw.param("summon_rank_is_previous_monster_class").is_some()
+            && crate::effects::flag(raw, "summon_rank_is_previous_monster_class")?
     {
         return Err("无法预测: unmatched summon table columns".into());
     }
@@ -683,7 +686,15 @@ pub(crate) fn summon_many(
             crate::initiative::sort_after_summon(state)?;
         }
         if state.steam_qualification.is_some() {
-            crate::monster_spawn::apply_spawn_effects(state, game, key, skill)?;
+            // Guard callback nesting even if an effect replaces its own
+            // provider and the number of actors never increases.
+            if state.input_context.spawn_callback_depth >= 8 {
+                return Err("无法预测: excessive spawn callback nesting".into());
+            }
+            state.input_context.spawn_callback_depth += 1;
+            let result = crate::monster_spawn::apply_spawn_effects(state, game, key, skill);
+            state.input_context.spawn_callback_depth -= 1;
+            result?;
         }
     }
     Ok(())

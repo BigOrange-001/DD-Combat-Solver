@@ -57,6 +57,11 @@ pub(super) fn merge_effect(base: &mut Record, next: &Record) -> bool {
         if let Some(old) = base.params.iter_mut().find(|o| o.name == p.name) {
             match p.name.as_str() {
                 "buff_ids" => old.values.extend_from_slice(&p.values),
+                // The enable switch is scalar. Inline stat lists still require
+                // their own append semantics and remain ambiguous below.
+                "combat_stat_buff" if old.values.len() == 1 && p.values.len() == 1
+                    && [&old.values[0], &p.values[0]].iter()
+                        .all(|v| matches!(v.text.as_str(), "0" | "1")) => *old = p.clone(),
                 "summon_monsters" | "summon_ranks" | "combat_stat_buff" | "clear_buffs" => return false,
                 _ if p.values.len() == 1 && old.values.len() == 1 => *old = p.clone(),
                 _ => return false,
@@ -163,6 +168,19 @@ pub(super) fn skills(doc: &mut Document, heroes: bool, modded: bool) -> crate::c
 mod tests {
     use super::*;
     use crate::darkest::parse_str;
+
+    #[test]
+    fn repeated_stat_enable_is_scalar_but_a_list_is_not() {
+        let mut doc = parse_str(concat!(
+            "effect: .name q .target performer .combat_stat_buff 1 .duration 2\n",
+            "effect: .name q .target performer .combat_stat_buff 1 .duration 3\n",
+            "effect: .name q .target performer .combat_stat_buff 1 2\n",
+        ));
+        let mut row = doc.records.remove(0);
+        assert!(merge_effect(&mut row, &doc.records[0]));
+        assert_eq!(crate::combat::text(&row, "duration").unwrap(), "3");
+        assert!(!merge_effect(&mut row, &doc.records[1]));
+    }
 
     #[test]
     fn bounded_lists_append_across_headers_with_repetition() {

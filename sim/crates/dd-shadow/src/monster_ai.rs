@@ -970,7 +970,8 @@ pub(crate) fn select_or_pass(state: &mut BattleState, game: &GameData) -> Result
     {
         return Err("无法预测: Monster Daze timer input absent".into());
     }
-    if !state
+    // Steam ActorDot is advanced by finish_turn after a recorded skill use.
+    if state.steam_qualification.is_none() && !state
         .properties
         .children(&actor.document, &format!("{}/actor_dot", actor.actor_path))?
         .is_empty()
