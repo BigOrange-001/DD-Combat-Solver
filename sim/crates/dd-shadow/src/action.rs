@@ -989,14 +989,13 @@ fn execute(
                 effects.extend(crate::resolve::finish_timeline_with(&mut next, game, None, resolves)?);
             }
             crate::action_context::finish_limited_use(&mut next,actor.key,skill)?;
-            if skill.tactical.continue_turn {
+            if skill.tactical.continue_turn && crate::initiative::retains_turn(&next, actor.key) {
                 reopen_after_extra_action(&mut next, game, actor.key, skill)?;
                 complete_decision = true;
                 return Ok(());
             }
-            healing.extend(crate::trinket_events::turn_end(&mut next, game, actor, &selected_targets)?);
             if route { checkpoints.save_boundary(&next, &mut route_boundary); }
-            duration_changes = crate::turns::finish_actor(&mut next, game, actor.key)?;
+            duration_changes = crate::turns::finish_with_targets(&mut next, game, actor.key, &selected_targets, &mut healing)?;
             if return_to_scheduler || next.input_context.stop_at_settlement {
                 complete_decision = true;
                 return Ok(());
@@ -1708,12 +1707,12 @@ fn execute(
         crate::lifecycle::clear_corpses_with_critical(&mut next, game, &dead, &critical_dead)?;
         crate::lifecycle::remove_cleared_corpses(&mut next, game, &cleared)?;
         if skill.tactical.continue_turn && next.steam_qualification.is_some()
+            && crate::initiative::retains_turn(&next, actor.key)
             && !crate::lifecycle::hero_is_dead(&next, actor)? {
             reopen_after_extra_action(&mut next, game, actor.key, skill)?;
             complete_decision = true;
             return Ok(());
         }
-        healing.extend(crate::trinket_events::turn_end(&mut next, game, actor, &selected_targets)?);
         if route { checkpoints.save_boundary(&next, &mut route_boundary); }
         if next.input_context.steam_boss_rules {
             next.input_context.attack_damage_families = results.iter()
@@ -1724,7 +1723,7 @@ fn execute(
                 .map(|actor| actor.definition.mechanics.family.clone())
                 .collect();
         }
-        duration_changes = crate::turns::finish_actor(&mut next, game, actor.key)?;
+        duration_changes = crate::turns::finish_with_targets(&mut next, game, actor.key, &selected_targets, &mut healing)?;
         if return_to_scheduler || next.input_context.stop_at_settlement {
             complete_decision = true;
             return Ok(());

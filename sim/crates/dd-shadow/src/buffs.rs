@@ -264,7 +264,7 @@ fn apply_monster_auras(state: &mut BattleState, actors: &[Actor], spawned: Optio
                 };
                 if buff.rule_type != "always" || buff.is_false_rule || buff.duration.is_some()
                     || buff.duration_type.is_some() || buff.activation.remove_if_not_active
-        || buff.activation.consume_on_rule_active || buff.activation.skill_effect_ids().next().is_some()
+                    || buff.activation.consume_on_rule_active || buff.activation.additional_effect_ids().next().is_some()
                     || !buff.activation.clear_buffs_on_rule_active.is_empty()
                 {
                     return Err("无法预测: Monster class aura activation".into());

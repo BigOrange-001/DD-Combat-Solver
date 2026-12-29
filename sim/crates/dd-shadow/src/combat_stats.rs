@@ -171,7 +171,7 @@ struct BuffData {
     stat: String,
     sub: String,
     riposte_source: bool,
-    attack_effects: Option<Arc<[(&'static str, Vec<String>)]>>,
+    additional_effects: Option<Arc<[(&'static str, Vec<String>)]>>,
     amount: f32,
     rule: String,
     invert: bool,
@@ -180,27 +180,27 @@ struct BuffData {
 }
 // Buff trigger categories. The slots between 5 and 7 are
 // not part of this dispatcher (6 belongs to the on-kill callback).
-const SKILL_EFFECT_FIELDS: [&str; 7] = dd_data::mechanics::Activation::SKILL_EFFECT_FIELDS;
+use dd_data::mechanics::Activation;
 
 impl Buff {
     fn original(raw: &Json) -> Result<Self, String> {
         if !raw.is_object() {
             return Err("无法预测: ambiguous original Buff definition".into());
         }
-        let mut attack_effects = Vec::new();
-        for key in SKILL_EFFECT_FIELDS {
+        let mut additional_effects = Vec::new();
+        for key in Activation::additional_effect_fields() {
             let Some(value) = raw.get(key) else { continue };
-            let ids = value.as_array().ok_or("invalid skill Buff effect list")?
-                .iter().map(|id| id.as_str().map(str::to_owned).ok_or("invalid skill Buff effect ID"))
+            let ids = value.as_array().ok_or("invalid Buff effect list")?
+                .iter().map(|id| id.as_str().filter(|id| !id.is_empty()).map(str::to_owned).ok_or("invalid Buff effect ID"))
                 .collect::<Result<Vec<_>, _>>()?;
-            if !ids.is_empty() { attack_effects.push((key, ids)); }
+            if !ids.is_empty() { additional_effects.push((key, ids)); }
         }
         Ok(Self(Arc::new(BuffData {
             id: json_string(raw, "id")?.into(),
             stat: json_string(raw, "stat_type")?.into(),
             sub: json_string(raw, "stat_sub_type")?.into(),
             riposte_source: false,
-            attack_effects: (!attack_effects.is_empty()).then(|| Arc::from(attack_effects)),
+            additional_effects: (!additional_effects.is_empty()).then(|| Arc::from(additional_effects)),
             amount: json_float(raw, "amount")?,
             rule: json_string(raw, "rule_type")?.into(),
             invert: raw
@@ -266,6 +266,7 @@ thread_local! {
     static LAST_RESOLVER: std::cell::RefCell<Option<(std::sync::Weak<GameData>, std::sync::Weak<ResolverData>)>> = const { std::cell::RefCell::new(None) };
 }
 struct ResolverData {
+    has_turn_effects: bool,
     darkness: std::sync::OnceLock<Result<dd_data::lighting::Darkness, String>>,
     quirks: BTreeMap<String, Json>,
     quirk_buffs: BTreeMap<String, Result<Vec<Buff>, String>>,
@@ -344,7 +345,7 @@ impl<'a> Resolver<'a> {
         self.monster_effect_healing_context(state, actor, None, true, "companion")
     }
 
-    fn monster_effect_healing_context(
+    pub(crate) fn monster_effect_healing_context(
         &self, state: &BattleState, actor: &Actor, context: Option<(&Actor, &Skill)>, can_crit: bool, source: &str,
     ) -> Result<HealingStats, String> {
         if actor.key.side != Side::Monsters
@@ -703,99 +704,106 @@ impl<'a> Resolver<'a> {
             if stat == "tag_blocked" && buff.amount == 0.0 {
                 continue;
             }
-            let torch = f32::from_bits(state.context.torch_bits);
-            let active = match buff.rule.as_str() {
-                "always" => true,
-                "never" | "always_false" => false,
-                "is_vampire" => self.hero_vampire(state, owner)?,
-                "no_trinkets" => self.no_trinkets(state, owner)?,
-                "has_item_id" | "has_item_type" if state.steam_qualification.is_some() && owner.hero.is_some() =>
-                    Self::has_inventory_item(state, buff),
-                "quest_uses_remaining_above" if owner.hero.is_some() =>
-                    self.quest_uses_at_threshold(state, owner, buff)?,
-                "monster_type_count_min" => {
-                    self.monster_type_minimum(state, owner, buff, stat == "stress_dmg_received_percent")?
-                }
-                "monsterType" | "monsterSize" if state.steam_qualification.is_some() => {
-                    let Some(target) = target else { continue; };
-                    if owner.hero.is_none() || target.hero.is_some() { continue; }
-                    if buff.rule == "monsterType" {
-                        target.definition.mechanics.enemy_types.contains(&buff.text)
-                    } else {
-                        target.definition.size as f32 == buff.threshold
-                    }
-                }
-                "in_dungeon" => state.context.dungeon == buff.text,
-                "in_room" | "in_corridor" => area_rule(state, &buff.rule)?,
-                "walking_backwards" if state.steam_qualification.is_some() => walking_backwards(state)?,
-                "in_activity" if owner.key.side == Side::Heroes =>
-                    state.town_activity011.rule(owner.key.guid)?,
-                "in_camp" if owner.key.side == Side::Heroes && !buff.invert => camp_rule(state)?,
-                "stress_above" if owner.hero.is_some() =>
-                    float(state, owner, "m_Stress")? >= buff.threshold,
-                "stress_below" if owner.hero.is_some() =>
-                    float(state, owner, "m_Stress")? <= buff.threshold,
-                "virtued" if owner.hero.is_some() =>
-                    !string(state, owner, "virtue_type_id")?.is_empty(),
-                "afflicted" if owner.hero.is_some() =>
-                    !string(state, owner, "affliction_type_id")?.is_empty(),
-                "lightabove" => torch > buff.threshold,
-                "lightbelow" => torch < buff.threshold,
-                "hpbelow" | "hpabove" if sub != "max_hp" => {
-                    let ratio = state.hp(owner.key)? / self.hp_reaction_maximum(state, owner)?;
-                    if buff.rule == "hpbelow" { ratio <= buff.threshold } else { ratio >= buff.threshold }
-                }
-                // Steam 479dc8 rejects a missing skill before rule inversion.
-                "skill" => continue,
-                // The original checks the target pointer before applying rule inversion.
-                "actor_base_class" | "actorStatus" | "target_in_rank" | "target_hpbelow" | "target_hpabove"
-                    | "target_is_burning" | "target_is_stealthed" | "target_is_guarded" | "target_is_vampire"
-                    | "target_is_guarding" | "is_target_corpse" if state.steam_qualification.is_some() => {
-                    let Some(other) = target else { continue };
-                    match buff.rule.as_str() {
-                        "actor_base_class" => crate::monster_ai::matches_base_class(state, other, &buff.text),
-                        "actorStatus" => self.status(state, other, &buff.text)?,
-                        "target_in_rank" => other.formation_mask.trailing_zeros() as f32 == buff.threshold,
-                        "target_is_burning" => self.status(state, other, "burning")?,
-                        "target_is_stealthed" => self.status(state, other, "stealthed")?,
-                        "target_is_guarded" => crate::guarding::is_guarded(state, other)?,
-                        "target_is_guarding" => crate::guarding::is_guarding(state, other.key)?,
-                        "target_is_vampire" => other.hero.is_some() && self.hero_vampire(state, other)?,
-                        "is_target_corpse" => other.is_corpse(),
-                        _ => {
-                            if sub == "max_hp" { return Err("recursive target maximum HP condition".into()); }
-                            let ratio = state.hp(other.key)? / self.hp_reaction_maximum(state, other)?;
-                            if buff.rule == "target_hpbelow" { ratio <= buff.threshold } else { ratio >= buff.threshold }
-                        }
-                    }
-                }
-                "is_stealthed" if state.steam_qualification.is_some() =>
-                    crate::conditional_buffs::stealthed(state, owner)?,
-                "is_actor_status" if state.steam_qualification.is_some() => self.status(state, owner, &buff.text)?,
-                "has_buff" if state.steam_qualification.is_some() => self.has_registered_buff(state, owner, &buff.text)?,
-                "in_rank" if owner.formation_mask != 0 => owner.formation_mask.trailing_zeros() as f32 == buff.threshold,
-                "in_mode" => uint(state, owner, "actor/current_mode_id")? == dd_data::dson013::hash(&buff.text),
-                "firstroundonly" => state.context.round == 1,
-                "riposte" => self.riposte_actor == Some(owner.key),
-                "at_deaths_door" if owner.hero.is_some() => state.hp(owner.key)? == 0.0,
-                "ondeathsdoorenter" if state.steam_qualification.is_some() && owner.hero.is_some() =>
-                    state.input_context.deaths_door_entry_actor == Some(owner.key),
-                "activated_first" | "activated_last" if state.steam_qualification.is_some() && owner.hero.is_some() =>
-                    self.initiative_edge(state, owner, buff.rule == "activated_last"),
-                "is_guarded" if state.steam_qualification.is_some() => crate::guarding::is_guarded(state, owner)?,
-                "is_guarding" if state.steam_qualification.is_some() => crate::guarding::is_guarding(state, owner.key)?,
-                "torch_setting" if state.steam_qualification.is_some() =>
-                    matches!(state.properties.value("persist.raid.json", "/base_root/raid_instance/torch_setting")?,
-                             Value::String(name) if name == &buff.text),
-                "any_is_burning" if state.steam_qualification.is_some() =>
-                    crate::buffs::any_burning(state)?,
-                _ => return Err(format!("无法预测: contextless {stat} modifier {} rule {}", buff.id, buff.rule)),
-            };
-            if active ^ buff.invert {
+            if self.active_without_skill(state, owner, target, buff, stat, sub)? {
                 amount += buff.amount;
             }
         }
         Ok(amount)
+    }
+
+    fn active_without_skill(
+        &self, state: &BattleState, owner: &Actor, target: Option<&Actor>,
+        buff: &Buff, stat: &str, sub: &str,
+    ) -> Result<bool, String> {
+        let torch = f32::from_bits(state.context.torch_bits);
+        let active = match buff.rule.as_str() {
+            "always" => true,
+            "never" | "always_false" => false,
+            "is_vampire" => self.hero_vampire(state, owner)?,
+            "no_trinkets" => self.no_trinkets(state, owner)?,
+            "has_item_id" | "has_item_type" if state.steam_qualification.is_some() && owner.hero.is_some() =>
+                Self::has_inventory_item(state, buff),
+            "quest_uses_remaining_above" if owner.hero.is_some() =>
+                self.quest_uses_at_threshold(state, owner, buff)?,
+            "monster_type_count_min" => {
+                self.monster_type_minimum(state, owner, buff, stat == "stress_dmg_received_percent")?
+            }
+            "monsterType" | "monsterSize" if state.steam_qualification.is_some() => {
+                let Some(target) = target else { return Ok(false); };
+                if owner.hero.is_none() || target.hero.is_some() { return Ok(false); }
+                if buff.rule == "monsterType" {
+                    target.definition.mechanics.enemy_types.contains(&buff.text)
+                } else {
+                    target.definition.size as f32 == buff.threshold
+                }
+            }
+            "in_dungeon" => state.context.dungeon == buff.text,
+            "in_room" | "in_corridor" => area_rule(state, &buff.rule)?,
+            "walking_backwards" if state.steam_qualification.is_some() => walking_backwards(state)?,
+            "in_activity" if owner.key.side == Side::Heroes =>
+                state.town_activity011.rule(owner.key.guid)?,
+            "in_camp" if owner.key.side == Side::Heroes && !buff.invert => camp_rule(state)?,
+            "stress_above" if owner.hero.is_some() =>
+                float(state, owner, "m_Stress")? >= buff.threshold,
+            "stress_below" if owner.hero.is_some() =>
+                float(state, owner, "m_Stress")? <= buff.threshold,
+            "virtued" if owner.hero.is_some() =>
+                !string(state, owner, "virtue_type_id")?.is_empty(),
+            "afflicted" if owner.hero.is_some() =>
+                !string(state, owner, "affliction_type_id")?.is_empty(),
+            "lightabove" => torch > buff.threshold,
+            "lightbelow" => torch < buff.threshold,
+            "hpbelow" | "hpabove" if sub != "max_hp" => {
+                let ratio = state.hp(owner.key)? / self.hp_reaction_maximum(state, owner)?;
+                if buff.rule == "hpbelow" { ratio <= buff.threshold } else { ratio >= buff.threshold }
+            }
+            // Steam 479dc8 rejects a missing skill before rule inversion.
+            "skill" => return Ok(false),
+            // The original checks the target pointer before applying rule inversion.
+            "actor_base_class" | "actorStatus" | "target_in_rank" | "target_hpbelow" | "target_hpabove"
+                | "target_is_burning" | "target_is_stealthed" | "target_is_guarded" | "target_is_vampire"
+                | "target_is_guarding" | "is_target_corpse" if state.steam_qualification.is_some() => {
+                let Some(other) = target else { return Ok(false) };
+                match buff.rule.as_str() {
+                    "actor_base_class" => crate::monster_ai::matches_base_class(state, other, &buff.text),
+                    "actorStatus" => self.status(state, other, &buff.text)?,
+                    "target_in_rank" => other.formation_mask.trailing_zeros() as f32 == buff.threshold,
+                    "target_is_burning" => self.status(state, other, "burning")?,
+                    "target_is_stealthed" => self.status(state, other, "stealthed")?,
+                    "target_is_guarded" => crate::guarding::is_guarded(state, other)?,
+                    "target_is_guarding" => crate::guarding::is_guarding(state, other.key)?,
+                    "target_is_vampire" => other.hero.is_some() && self.hero_vampire(state, other)?,
+                    "is_target_corpse" => other.is_corpse(),
+                    _ => {
+                        if sub == "max_hp" { return Err("recursive target maximum HP condition".into()); }
+                        let ratio = state.hp(other.key)? / self.hp_reaction_maximum(state, other)?;
+                        if buff.rule == "target_hpbelow" { ratio <= buff.threshold } else { ratio >= buff.threshold }
+                    }
+                }
+            }
+            "is_stealthed" if state.steam_qualification.is_some() =>
+                crate::conditional_buffs::stealthed(state, owner)?,
+            "is_actor_status" if state.steam_qualification.is_some() => self.status(state, owner, &buff.text)?,
+            "has_buff" if state.steam_qualification.is_some() => self.has_registered_buff(state, owner, &buff.text)?,
+            "in_rank" if owner.formation_mask != 0 => owner.formation_mask.trailing_zeros() as f32 == buff.threshold,
+            "in_mode" => uint(state, owner, "actor/current_mode_id")? == dd_data::dson013::hash(&buff.text),
+            "firstroundonly" => state.context.round == 1,
+            "riposte" => self.riposte_actor == Some(owner.key),
+            "at_deaths_door" if owner.hero.is_some() => state.hp(owner.key)? == 0.0,
+            "ondeathsdoorenter" if state.steam_qualification.is_some() && owner.hero.is_some() =>
+                state.input_context.deaths_door_entry_actor == Some(owner.key),
+            "activated_first" | "activated_last" if state.steam_qualification.is_some() && owner.hero.is_some() =>
+                self.initiative_edge(state, owner, buff.rule == "activated_last"),
+            "is_guarded" if state.steam_qualification.is_some() => crate::guarding::is_guarded(state, owner)?,
+            "is_guarding" if state.steam_qualification.is_some() => crate::guarding::is_guarding(state, owner.key)?,
+            "torch_setting" if state.steam_qualification.is_some() =>
+                matches!(state.properties.value("persist.raid.json", "/base_root/raid_instance/torch_setting")?,
+                         Value::String(name) if name == &buff.text),
+            "any_is_burning" if state.steam_qualification.is_some() =>
+                crate::buffs::any_burning(state)?,
+            _ => return Err(format!("无法预测: contextless {stat} modifier {} rule {}", buff.id, buff.rule)),
+        };
+        Ok(active ^ buff.invert)
     }
     /// Native46ae00 uses identical difficulty/light flags for source7
     /// (effect), source9 (Monster critical), and source18 (Death's Door),
@@ -982,6 +990,25 @@ impl<'a> Resolver<'a> {
         }
         Ok(ignores)
     }
+    /// A turn callback has a real target (the owner) but no skill. Collect
+    /// first, as an earlier effect can remove or add a Buff during dispatch.
+    pub(crate) fn turn_buff_effects(
+        &self, state: &BattleState, actor: &Actor, field: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut effects = Vec::new();
+        if !self.data.has_turn_effects || state.steam_qualification.is_none() {
+            return Ok(effects);
+        }
+        for row in self.buffs(state, actor)?.iter() {
+            let Some(lists) = &row.additional_effects else { continue };
+            let Some((_, ids)) = lists.iter().find(|(key, _)| *key == field) else { continue };
+            if self.active_without_skill(state, actor, Some(actor), row, field, "")? {
+                effects.extend(ids.iter().cloned());
+            }
+        }
+        Ok(effects)
+    }
+
     pub(crate) fn attack_buff_effects(
         &self, state: &BattleState, performer: ActorKey, recipient: ActorKey, skill: &Skill,
         critical: bool, riposte: bool,
@@ -992,9 +1019,12 @@ impl<'a> Resolver<'a> {
         let actor = state.actors.iter().find(|actor| actor.key == performer)
             .ok_or("attack effect performer absent")?;
         let buffs = self.buffs(state, actor)?;
-        let sources = buffs.iter().filter_map(|row| row.attack_effects.as_ref().map(|ids| (row, ids)));
+        let sources = buffs.iter().filter_map(|row| row.additional_effects.as_ref().map(|ids| (row, ids)));
         let mut effects = Vec::new();
         for (row, lists) in sources {
+            if !lists.iter().any(|(key, _)| Activation::SKILL_EFFECT_FIELDS.contains(key)) {
+                continue;
+            }
             let target = state.actors.iter().find(|actor| actor.key == recipient)
                 .ok_or("无法预测: attack Buff effect has no live target identity")?;
             // 479640 traverses the performer Buff vector in order and
@@ -1908,6 +1938,9 @@ impl<'a> Resolver<'a> {
                 darkness: Default::default(),
                 enums: serde_json::from_str(include_str!("../schema/combat-enums-28063.json"))
                     .map_err(|e| e.to_string())?,
+                has_turn_effects: game.buffs.values().any(|raw| {
+                    raw.get(Activation::TURN_START).is_some() || raw.get(Activation::TURN_END).is_some()
+                }),
                 quirk_buffs: prepare(&quirks, false),
                 trinket_buffs: prepare(&trinkets.0, true),
                 set_trinkets: trinkets.0.iter()
@@ -2365,10 +2398,10 @@ impl<'a> Resolver<'a> {
                 _ => float(state, actor, &path(name)),
             };
             let definition_id = text("id")?;
-            let attack_effects = match self.data.buffs.get(definition_id) {
-                Some(Ok(entry)) => entry.attack_effects.clone(),
+            let additional_effects = match self.data.buffs.get(definition_id) {
+                Some(Ok(entry)) => entry.additional_effects.clone(),
                 Some(Err(reason)) if self.game.buffs.get(definition_id)
-                    .is_some_and(|value| SKILL_EFFECT_FIELDS.iter().any(|key| value.get(*key).is_some())) => {
+                    .is_some_and(|value| Activation::additional_effect_fields().any(|key| value.get(key).is_some())) => {
                     return Err(reason.clone());
                 }
                 _ => None,
@@ -2378,7 +2411,7 @@ impl<'a> Resolver<'a> {
                 stat: self.enum_name("stat_type", number("stat_type")?)?.into(),
                 sub: text("stat_sub_type")?.into(),
                 riposte_source: number("source")? == 14,
-                attack_effects,
+                additional_effects,
                 amount: amount("amount")?,
                 rule: self.enum_name("rule_type", number("rule")?)?.into(),
                 invert: match column("is_false_rule") {

@@ -75,19 +75,33 @@ pub(crate) fn apply_in_context(
     state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
     p: &Pending, actor: &Actor, target: &Actor, raw: &dd_data::darkest::Record,
 ) -> Result<Applied, String> {
-    let ordinary = state.steam_qualification.is_some() && skill.is_some() && {
+    apply_named(state, game, skill, p, actor, target, raw, false)
+}
+
+pub(crate) fn apply_turn_buff(
+    state: &mut BattleState, game: &GameData, actor: &Actor, target: &Actor,
+    p: &Pending, raw: &dd_data::darkest::Record,
+) -> Result<Applied, String> {
+    apply_named(state, game, None, p, actor, target, raw, true)
+}
+
+fn apply_named(
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>,
+    p: &Pending, actor: &Actor, target: &Actor, raw: &dd_data::darkest::Record, turn_event: bool,
+) -> Result<Applied, String> {
+    let ordinary = state.steam_qualification.is_some() && (skill.is_some() || turn_event) && {
         let scope = dd_data::combat::text(raw, "target")?;
         matches!(scope, "performer" | "target" | "performer_group" | "performer_group_other"
             | "target_group" | "target_group_other" | "target_enemy_group" | "target_enemy_rank")
             || dd_data::combat::steam_adjacent_target(scope) || dd_data::combat::steam_random_effect_target(scope)
     };
-    let skill_id = skill.map_or("equipment kill event", |skill| skill.id.as_str());
+    let skill_id = skill.map_or(if turn_event { "turn event" } else { "equipment kill event" }, |skill| skill.id.as_str());
     let friendly_skill = skill.is_some_and(|skill| skill.target.friendly);
-    let farm_equipment = skill.is_none() && crate::trinket_events::farm_equipment_named_buff(raw)?;
-    let kill_equipment = skill.is_none() && actor.key.side == target.key.side
+    let farm_equipment = !turn_event && skill.is_none() && crate::trinket_events::farm_equipment_named_buff(raw)?;
+    let kill_equipment = !turn_event && skill.is_none() && actor.key.side == target.key.side
         && (farm_equipment || crate::trinket_events::kill_named_buff(raw)?
             && (actor.key == target.key) == (dd_data::combat::text(raw, "target")? == "performer"));
-    if skill.is_none() && !kill_equipment {
+    if skill.is_none() && !kill_equipment && !turn_event {
         return Err("无法预测: unsupported standalone named Buff effect".into());
     }
     let data_driven = ordinary || state.steam_qualification.is_some() && kill_equipment && !farm_equipment;
@@ -109,7 +123,7 @@ pub(crate) fn apply_in_context(
     ];
     let presentation=raw.param("curio_result_type").map(|_|dd_data::combat::text(raw,"curio_result_type")).transpose()?;
     let burn = state.steam_qualification.is_some() && raw.param("dotBurn").is_some();
-    let skill_equipment = state.steam_qualification.is_some() && actor.key == target.key
+    let skill_equipment = !turn_event && state.steam_qualification.is_some() && actor.key == target.key
         && crate::trinket_events::skill_named_buff(raw, friendly_skill)?;
     let trinket_group = state.steam_qualification.is_some()
         && dd_data::combat::text(raw, "target").ok() == Some("target_group")
@@ -228,8 +242,9 @@ pub(crate) fn apply_in_context(
         || raw
             .params
             .iter()
-            .any(|p| !allowed.contains(&p.name.as_str()) && !(ordinary && matches!(p.name.as_str(),
-                "buff_source_type" | "spawn_target_actor_base_class_id")) &&
+            .any(|p| !allowed.contains(&p.name.as_str()) && !(turn_event && p.name == "individual_target_actor_rolls")
+                && !(ordinary && matches!(p.name.as_str(),
+                    "buff_source_type" | "spawn_target_actor_base_class_id")) &&
                 !(burn && matches!(p.name.as_str(), "dotBurn" | "dot_irresistible" | "can_apply_on_death"))
                 && !(trinket_group && p.name == "is_trigger_effect"))
     {
@@ -356,7 +371,7 @@ pub(crate) fn apply_in_context(
             // workshop definition must never unwind the whole candidate search.
             if b.as_object().ok_or("invalid Buff definition")?.keys().any(|k| !allowed.contains(&k.as_str())
                 && !(data_driven && state.steam_qualification.is_some()
-                    && dd_data::mechanics::Activation::SKILL_EFFECT_FIELDS.contains(&k.as_str())
+                    && dd_data::mechanics::Activation::additional_effect_fields().any(|field| field == k.as_str())
                     && b[k].as_array().is_some_and(|ids| ids.iter()
                         .all(|id| id.as_str().is_some_and(|name| !name.is_empty()))))
                 && !(duelist_touche && k == "description_tooltip_id")
@@ -486,9 +501,15 @@ pub(crate) fn apply_in_context(
                     _ => None,
                 };
                 let specific = if let Some((given, received)) = pair {
-                    let skill = skill.ok_or("DOT duration skill absent")?;
-                    resolver.effect_modifier(state, actor, target, skill, given, "")?
-                        + resolver.effect_modifier(state, target, actor, skill, received, "")?
+                    if let Some(skill) = skill {
+                        resolver.effect_modifier(state, actor, target, skill, given, "")?
+                            + resolver.effect_modifier(state, target, actor, skill, received, "")?
+                    } else if turn_event {
+                        resolver.stat_without_skill(state, actor, Some(target), given, "")?
+                            + resolver.stat_without_skill(state, target, Some(actor), received, "")?
+                    } else {
+                        return Err("DOT duration skill absent".into());
+                    }
                 } else {
                     0.0
                 };

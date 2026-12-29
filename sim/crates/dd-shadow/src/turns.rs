@@ -351,11 +351,9 @@ pub fn skip_stunned(
     )?;
     crate::buffs::append_rows(state, &actor, rows)?;
     state.context.phase = 34;
-    // A stunned hero still completes its turn and triggers equipped effects.
-    crate::trinket_events::turn_end(state, game, &actor, &[actor.key])?;
     // The ordinary phase34..45 tail still fires after_turn and its save;
     // it never goes through the unstunned performing_turn increment.
-    finish_actor(state, game, actor.key).map(Some)
+    finish_with_targets(state, game, actor.key, &[actor.key], &mut Vec::new()).map(Some)
 }
 pub fn finish_healing(
     state: &mut BattleState,
@@ -371,14 +369,15 @@ pub fn finish_actor(
     game: &dd_data::combat::GameData,
     key: ActorKey,
 ) -> Result<Vec<DurationChange>, String> {
-    finish_actor_with_captor_callbacks(state, game, key, false)
+    finish_with_targets(state, game, key, &[], &mut Vec::new())
 }
 
-pub(crate) fn finish_actor_with_captor_callbacks(
+pub(crate) fn finish_with_targets(
     state: &mut BattleState,
     game: &dd_data::combat::GameData,
     key: ActorKey,
-    captor_callbacks_done: bool,
+    targets: &[ActorKey],
+    healing: &mut Vec<crate::healing::HealResult>,
 ) -> Result<Vec<DurationChange>, String> {
     if !state.input_context.pending_reflection.is_empty() {
         return Err("无法预测: pending reflection missed the native after-turn phase".into());
@@ -403,7 +402,7 @@ pub(crate) fn finish_actor_with_captor_callbacks(
         return Err("无法预测: bonus-turn completion not aligned".into());
     }
     let steam = state.steam_qualification.is_some();
-    if steam && !captor_callbacks_done {
+    if steam {
         // Native phase 37 (captor upkeep) and phase 38 (release and
         // companion recovery) drain before the phase 39 burn callback.
         crate::captor011::upkeep(state, game)?;
@@ -417,15 +416,17 @@ pub(crate) fn finish_actor_with_captor_callbacks(
     let actor = state.actors.iter().find(|a| Some(a.key) == acting).cloned();
     if let Some(actor) = &actor {
         // 76a686 skips burn damage on a bonus initiative.
-        if state.queue[state.context.cursor as usize].is_bonus == 0
-            && !crate::dots::finish_burn_turn(state, game, actor)?
+        use crate::dots::BurnOutcome;
+        let burn = if state.queue[state.context.cursor as usize].is_bonus == 0 {
+            crate::dots::finish_burn_turn(state, game, actor, healing)?
+        } else { BurnOutcome::Continue };
+        if burn == BurnOutcome::BattleEnded { return Ok(Vec::new()); }
+        if burn == BurnOutcome::Continue
+            && let Some(current) = state.actors.iter()
+                .find(|current| current.key == actor.key && current.class == actor.class).cloned()
         {
-            return Ok(Vec::new());
-        }
-        if let Some(current) = state.actors.iter()
-            .find(|current| current.key == actor.key && current.class == actor.class).cloned()
-        {
-            crate::actor_dot::finish_turn(state, game, &current)?;
+            let targets = if current.key == key { targets } else { &[] };
+            crate::effects::turn::end(state, game, &current, targets, healing)?;
         }
     }
     if state.context.phase == 0 {
