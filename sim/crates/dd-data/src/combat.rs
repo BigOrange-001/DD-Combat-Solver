@@ -1262,7 +1262,7 @@ impl GameData {
                 | EffectKind::ProtectedBuffs(bs)
                 | EffectKind::InstantBuffs(bs) => {
                     for b in bs {
-                refs.extend(b.activation.skill_effect_ids().cloned());
+                        refs.extend(b.activation.additional_effect_ids().cloned());
                     }
                 }
                 EffectKind::Composite(es) => {
@@ -2052,7 +2052,7 @@ impl GameData {
                 | EffectKind::InstantBuffs(bs)
                 | EffectKind::Riposte { buffs: bs, .. } => {
                     for b in bs {
-                pending.extend(b.activation.skill_effect_ids().cloned());
+                        pending.extend(b.activation.additional_effect_ids().cloned());
                     }
                 }
                 EffectKind::Composite(es) => {
@@ -2078,7 +2078,7 @@ impl GameData {
                     .iter()
                     .flat_map(|c| c.buffs.iter().map(|b| &b.definition)),
             )
-        .flat_map(|b| b.activation.skill_effect_ids().cloned())
+            .flat_map(|b| b.activation.additional_effect_ids().cloned())
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
             return Ok(());
@@ -2137,7 +2137,7 @@ impl GameData {
             chance: r.param("chance").map(|_| number(r, "chance")).transpose()?.unwrap_or(1.0),
             duration: r.param("duration").and_then(|_| integer(r, "duration").ok())
                 .and_then(|value| u32::try_from(value).ok()).unwrap_or(0),
-            on_hit: flag(r, "on_hit", true)?, on_miss: flag(r, "on_miss", false)?,
+            on_hit: flag(r, "on_hit", !self.overlay.steam_28385)?, on_miss: flag(r, "on_miss", false)?,
             apply_once: flag(r, "apply_once", false)?, resist_debuff: flag(r, "debuff", false)?,
             can_apply_on_death: flag(r, "can_apply_on_death", false)?, conditions: Vec::new(),
         })
@@ -2315,15 +2315,18 @@ impl GameData {
             }
             self.effect_legacy(r, name)
         })()?;
-        fn execution_for_source(effect: &mut Effect, execution: &EffectExecution) {
+        fn execution_for_source(effect: &mut Effect, execution: &EffectExecution, omitted_hit: bool) {
             effect.execution = execution.clone();
+            // Special operations and composite children can come from an
+            // older parser. All share the physical record's result flags.
+            if omitted_hit { effect.on_hit = false; }
             if let EffectKind::Composite(children) = &mut effect.kind {
                 for child in children {
-                    execution_for_source(child, execution);
+                    execution_for_source(child, execution, omitted_hit);
                 }
             }
         }
-        execution_for_source(&mut effect, &execution);
+        execution_for_source(&mut effect, &execution, self.overlay.steam_28385 && r.param("on_hit").is_none());
         Ok(effect)
     }
 
@@ -2568,10 +2571,13 @@ impl GameData {
         {
             return Err(format!("{name}: invalid Horror value or duration"));
         }
+        // Steam initializes both result flags to false. Missing flags stay
+        // clear, including when the same record is used by a non-skill event.
+        let on_hit = flag(r, "on_hit", !self.overlay.steam_28385)?;
         if !conditions.is_empty()
             && (target != EffectTarget::Performer
                 || !matches!(kind, EffectKind::Buffs(_))
-                || !flag(r, "on_hit", true)?
+                || !on_hit
                 || flag(r, "on_miss", false)?)
         {
             return Err(format!("{name}: unsupported conditional effect shape"));
@@ -2583,7 +2589,7 @@ impl GameData {
             chance: number(r, "chance")?,
             duration,
             target,
-            on_hit: flag(r, "on_hit", true)?,
+            on_hit,
             on_miss: flag(r, "on_miss", false)?,
             apply_once: flag(r, "apply_once", false)?,
             resist_debuff: flag(r, "debuff", false)?

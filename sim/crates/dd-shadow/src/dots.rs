@@ -55,6 +55,9 @@ pub fn before_turn(state: &mut BattleState, game: &GameData) -> Result<Vec<Tick>
             return Err("无法预测: next actor controlled turn not implemented".into());
         }
     }
+    if state.steam_qualification.is_some() && state.context.phase == 17 {
+        crate::effects::turn::start(state, game, &actor)?;
+    }
     if monster_bonus {
         // Native phase 18 jumps directly to phase 24 for a bonus initiative.
         // HP/stress ticks and before-turn durations belong to normal turns.
@@ -487,17 +490,25 @@ fn dot_death_switch_skips_bleed_and_blight_only() {
     assert!(!dot_tests_death(19, 0.0, true));
 }
 
-/// Burn ticks separately at the turn-end callback. It uses the stack count
-/// before decay for damage and has no dealing actor for Death's Door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BurnOutcome {
+    Continue,
+    CarrierDied,
+    BattleEnded,
+}
+
+/// Burn uses the stack count before decay for damage. A lethal tick has
+/// to finish the carrier's callbacks before removing it from the formation.
 pub(crate) fn finish_burn_turn(
     state: &mut BattleState, game: &GameData, actor: &Actor,
-) -> Result<bool, String> {
-    let Some((row, stacks)) = crate::buffs::burn_row(state, actor)? else { return Ok(true); };
+    healing: &mut Vec<crate::healing::HealResult>,
+) -> Result<BurnOutcome, String> {
+    let Some((row, stacks)) = crate::buffs::burn_row(state, actor)? else { return Ok(BurnOutcome::Continue); };
     let before = state.hp(actor.key)?;
     if before < 0.0 || actor.hero.is_none() && actor.key.side == Side::Monsters && before == 0.0
         || actor.hero.is_some() && crate::lifecycle::hero_is_dead(state, actor)?
     {
-        return Ok(true);
+        return Ok(BurnOutcome::Continue);
     }
     if state.steam_qualification.is_none() || state.route_loot.is_none() {
         return Err("无法预测: burn turn-end callback outside Steam route".into());
@@ -505,10 +516,10 @@ pub(crate) fn finish_burn_turn(
     let resolver = Resolver::new(game)?;
     let retained = decay_burn(state, game, actor, &row, stacks)?;
     if crate::captor011::redirect_captor_burn(state, game, actor, stacks)? {
-        return Ok(true);
+        return Ok(BurnOutcome::Continue);
     }
     let damage = (stacks as f32 * resolver.dot_damage_factor(state, actor)?).round();
-    if damage <= 0.0 && actor.hero.is_some() { return Ok(true); }
+    if damage <= 0.0 && actor.hero.is_some() { return Ok(BurnOutcome::Continue); }
     let damage = damage.max(0.0);
     require_dot_health_callback(state, game, actor)?;
     let mut entered = None;
@@ -553,18 +564,19 @@ pub(crate) fn finish_burn_turn(
         }
         // At 76a698 the carrier still exists through the ActorDot part of
         // this phase, even if the preceding Burn callback marked it dead.
-        crate::actor_dot::finish_turn(state, game, actor)?;
+        crate::effects::turn::end(state, game, actor, &[], healing)?;
         if actor.hero.is_some() {
             crate::lifecycle::finish_hero_death(state, game, None, actor.key)?;
         } else if !crate::monster_spawn::pending_death_class(state, game, actor)?
             && crate::victory::try_finish(state, game, &[actor.key])?
         {
-            return Ok(false);
+            return Ok(BurnOutcome::BattleEnded);
         } else {
             crate::lifecycle::clear_corpses(state, game, &[actor.key])?;
         }
+        return Ok(BurnOutcome::CarrierDied);
     }
-    Ok(true)
+    Ok(BurnOutcome::Continue)
 }
 
 fn decay_burn(

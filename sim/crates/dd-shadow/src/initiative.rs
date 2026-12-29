@@ -777,9 +777,9 @@ fn roll_queue(
         let mut raw = match next.queue.iter().find(|q| q.actor == Some(actor.key)) {
             Some(previous) => previous.raw.clone(),
             None if opening_rolls.is_some() => vec![0; 24],
-            // Steam constructs a new slot for living Monsters whose old
-            // slots were cleared by a class change, as it does for summons.
-            None if steam && actor.hero.is_none()
+            // Steam recreates every surviving actor's slots, even when a
+            // class change or a negative initiative effect erased the old ones.
+            None if steam
                 || crate::reinforcements::collector_head(next, actor)
                 || crate::reinforcements::steam_ectoplasm(next, actor) || boss => vec![0; 24],
             None => return Err("无法预测: initiative actor absent from imported queue".into()),
@@ -842,33 +842,87 @@ fn install_round_queue(next: &mut BattleState, round: u32, queue: Vec<QueueSlot>
 }
 
 
-pub(crate) fn remove_turns(
-    state: &mut BattleState,
-    actor: crate::battle_state::ActorKey,
-    count: u32,
+/// Only a surviving physical slot can reopen selection after an extra action.
+pub(crate) fn retains_turn(state: &BattleState, key: crate::battle_state::ActorKey) -> bool {
+    state.steam_qualification.is_none()
+        || state.queue.get(state.context.cursor as usize).is_some_and(|slot| slot.actor == Some(key))
+}
+
+/// Replace a removed future turn with the last eligible slot of the same
+/// physical kind. Leave the priority intact in the newly vacated slot.
+fn clear_matching_turns(
+    queue: &mut [QueueSlot], cursor: usize, actor: crate::battle_state::ActorKey, count: u32,
+    mut can_replace: impl FnMut(crate::battle_state::ActorKey) -> Result<bool, String>,
 ) -> Result<(), String> {
-    if count == 0 {
-        return Err("invalid initiative reduction".into());
-    }
-    let cursor = state.context.cursor as usize;
     let mut removed = 0;
-    for (index, slot) in state.queue.iter_mut().enumerate() {
-        if slot.actor != Some(actor) {
-            continue;
-        }
-        slot.actor = None;
-        slot.raw[..8].fill(0);
+    for index in 0..queue.len() {
+        if queue[index].actor != Some(actor) { continue; }
+        let mut clear = index;
         if index > cursor {
-            removed += 1;
-            if removed == count {
-                break;
+            for later in (index + 1..queue.len()).rev() {
+                if let Some(key) = queue[later].actor && can_replace(key)? {
+                    queue[index] = queue[later].clone();
+                    clear = later;
+                    break;
+                }
             }
         }
+        queue[clear].actor = None;
+        queue[clear].raw[..8].fill(0);
+        // Past and current slots never spend the quota. Do not revisit a
+        // replacement, even if it is another turn of the same actor.
+        if index > cursor {
+            removed += 1;
+            if removed == count { break; }
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn remove_turns(
+    state: &mut BattleState, actor: crate::battle_state::ActorKey, count: u32,
+) -> Result<(), String> {
+    if count == 0 { return Err("invalid initiative reduction".into()); }
+    let cursor = state.context.cursor as usize;
     if state.steam_qualification.is_some() {
+        let hero = state.actors.iter().find(|a| a.key == actor)
+            .ok_or("无法预测: initiative reduction actor absent")?.hero.is_some();
+        let mut queue = state.queue.clone();
+        clear_matching_turns(&mut queue, cursor, actor, count, |key| {
+            let candidate = state.actors.iter().find(|a| a.key == key)
+                .ok_or("无法预测: initiative replacement actor absent")?;
+            if candidate.is_corpse() || candidate.hero.is_some() != hero { return Ok(false); }
+            let dead = if hero {
+                crate::lifecycle::hero_is_dead(state, candidate)?
+            } else {
+                crate::monster_life::guard_is_dead(state, candidate)?
+            };
+            Ok(!dead)
+        })?;
+        state.queue = queue;
         return sort_remaining_initiative(state, false);
     }
+    clear_matching_turns(&mut state.queue, cursor, actor, count, |_| Ok(false))?;
     save_queue_side(state, actor.side)
+}
+
+#[test]
+fn negative_initiative_counts_future_slots_and_preserves_replacement_metadata() {
+    use crate::battle_state::ActorKey;
+    let a = ActorKey { side: Side::Heroes, guid: 1 };
+    let b = ActorKey { side: Side::Heroes, guid: 2 };
+    let m = ActorKey { side: Side::Monsters, guid: 3 };
+    let mut slots = vec![bonus_slot(a, 8., 0), bonus_slot(a, 7., 0), bonus_slot(a, 6., 0),
+        bonus_slot(a, 5., 0), bonus_slot(b, 4., 17), bonus_slot(m, 3., 0)];
+    clear_matching_turns(&mut slots, 1, a, 1, |key| Ok(key.side == Side::Heroes)).unwrap();
+    assert_eq!(slots.iter().map(|s| s.actor).collect::<Vec<_>>(),
+        [None, None, Some(b), Some(a), None, Some(m)]);
+    assert_eq!(slots[2].priority_bits, 4f32.to_bits());
+    assert_eq!(slots[2].skill_override, 17);
+    assert_eq!(slots[4].priority_bits, 4f32.to_bits());
+    // A second queued effect is legal when the current pointer is already null.
+    clear_matching_turns(&mut slots, 1, a, 9, |key| Ok(key.side == Side::Heroes)).unwrap();
+    assert_eq!(slots.iter().filter_map(|s| s.actor).collect::<Vec<_>>(), [b, m]);
 }
 
 fn accept_override(

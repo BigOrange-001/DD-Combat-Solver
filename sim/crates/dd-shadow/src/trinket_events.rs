@@ -1704,22 +1704,24 @@ fn chance(raw: &Record, roll: f32) -> Result<bool, String> {
     Ok(crate::native_number::darkest(dd_data::combat::text(raw, "chance")?)? > roll)
 }
 
-pub(crate) fn turn_end(
-    state: &mut BattleState, game: &GameData, hero: &Actor, targets: &[ActorKey],
-) -> Result<Vec<crate::healing::HealResult>, String> {
+#[derive(Default)]
+pub(crate) struct TurnEnd<'a> {
+    items: Vec<Equipped>,
+    pending: Vec<(ActorKey, &'a Record, f32)>,
+}
+
+pub(crate) fn queue_turn_end<'a>(
+    state: &mut BattleState, game: &'a GameData, hero: &Actor, targets: &[ActorKey],
+) -> Result<TurnEnd<'a>, String> {
     if state.steam_qualification.is_none() || hero.hero.is_none() || targets.is_empty() {
-        return Ok(vec![]);
+        return Ok(TurnEnd::default());
     }
-    let Some(hero) = state.actors.iter().find(|actor| actor.key == hero.key).cloned() else {
-        return Ok(vec![]);
-    };
-    let hero = &hero;
     if crate::lifecycle::hero_is_dead(state, hero)? {
-        return Ok(vec![]);
+        return Ok(TurnEnd::default());
     }
     let items = equipped(state, game, hero)?;
     if !items.iter().any(|item| item.count.is_some()) {
-        return Ok(vec![]);
+        return Ok(TurnEnd::default());
     }
     let mut pending = vec![];
     for item in &items {
@@ -1734,7 +1736,14 @@ pub(crate) fn turn_end(
             }
         }
     }
-    let mut heals = vec![];
+    Ok(TurnEnd { items, pending })
+}
+
+pub(crate) fn settle_turn_end(
+    state: &mut BattleState, game: &GameData, hero: &Actor, turn: TurnEnd<'_>,
+    heals: &mut Vec<crate::healing::HealResult>,
+) -> Result<(), String> {
+    let TurnEnd { items, pending } = turn;
     let mut expended = BTreeSet::new();
     for (target, raw, roll) in pending {
         if !state.actors.iter().any(|actor| actor.key == target) {
@@ -1752,9 +1761,6 @@ pub(crate) fn turn_end(
                 crate::death_door::recover(state, game, hero)?;
             }
             crate::hp_reaction011::after_heal(state, game, hero, &heal)?;
-            if let Some(roll) = heal.critical_stress_roll {
-                crate::effects::self_stress_heal_without_skill(state, game, hero.key, "crit_heal_stress_heal", roll)?;
-            }
             crate::hp_reaction011::cleanup_actor(state, game, hero)?;
             heals.push(heal);
         }
@@ -1763,7 +1769,7 @@ pub(crate) fn turn_end(
             return Err("无法预测: exhausted turn-end equipment lifecycle".into());
         }
     }
-    Ok(heals)
+    Ok(())
 }
 
 pub(crate) fn victory(state: &mut BattleState, game: &GameData, heroes: &[Actor]) -> Result<(), String> {

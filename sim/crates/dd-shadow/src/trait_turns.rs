@@ -2531,14 +2531,16 @@ fn steam_actout_movement_deathblow_and_burn() {
     let start = burn.hp(hero.key).unwrap();
     apply_actout_effect(&mut burn, game, &hero, "RW Attack Friendly Burn").unwrap();
     assert_eq!(crate::buffs::burn_row(&burn, &hero).unwrap().unwrap().1, 4);
-    assert!(crate::dots::finish_burn_turn(&mut burn, game, &hero).unwrap());
+    assert_eq!(crate::dots::finish_burn_turn(&mut burn, game, &hero, &mut Vec::new()).unwrap(),
+        crate::dots::BurnOutcome::Continue);
     assert_eq!(burn.hp(hero.key).unwrap(), start - 4.0);
     assert_eq!(crate::buffs::burn_row(&burn, &hero).unwrap().unwrap().1, 2);
     burn.properties.set(&hero.document, &format!("{}/current_hp", hero.actor_path),
         Value::Float32 { bits: 0, value: 0.0 }).unwrap();
     burn.properties.set(&hero.document, &format!("{}/visited_deaths_door", hero.path), Value::Bool(true)).unwrap();
     with_rng(&mut burn, "Battle", 1);
-    assert!(crate::dots::finish_burn_turn(&mut burn, game, &hero).unwrap());
+    assert_eq!(crate::dots::finish_burn_turn(&mut burn, game, &hero, &mut Vec::new()).unwrap(),
+        crate::dots::BurnOutcome::CarrierDied);
     assert!(!burn.party.heroes.contains(&hero.key.guid));
     let burning_allies = burn.actors.iter().filter(|actor| actor.key.side == Side::Heroes)
         .filter(|actor| crate::buffs::burn_row(&burn, actor).unwrap().is_some()).count();

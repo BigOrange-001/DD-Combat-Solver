@@ -236,9 +236,9 @@ impl Buff {
         // anonymous, inline Buff instances store the empty string (hash 0).
         if self
             .activation
-            .skill_effect_ids()
+            .additional_effect_ids()
             .any(|id| id.is_empty())
-            || self.activation.skill_effect_ids().count() > 64
+            || self.activation.additional_effect_ids().count() > 64
         {
             return Err("invalid activation references".into());
         }
@@ -288,6 +288,10 @@ pub struct Activation {
     pub riposte_additional_effect_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub riposte_crit_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turn_start_additional_effect_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turn_end_additional_effect_ids: Vec<String>,
     pub clear_buffs_on_rule_active: Vec<String>,
     pub consume_on_rule_active: bool,
     pub remove_on_battle_complete: bool,
@@ -317,6 +321,21 @@ impl Activation {
         .into_iter()
         .flatten()
     }
+
+    pub const TURN_START: &'static str = "turn_start_additional_effect_ids";
+    pub const TURN_END: &'static str = "turn_end_additional_effect_ids";
+
+    /// Definition dependencies include the turn callbacks. They are never
+    /// appended to a skill's hit, miss or riposte list.
+    pub fn additional_effect_fields() -> impl Iterator<Item = &'static str> {
+        Self::SKILL_EFFECT_FIELDS.into_iter().chain([Self::TURN_START, Self::TURN_END])
+    }
+
+    pub fn additional_effect_ids(&self) -> impl Iterator<Item = &String> {
+        self.skill_effect_ids()
+            .chain(&self.turn_start_additional_effect_ids)
+            .chain(&self.turn_end_additional_effect_ids)
+    }
 }
 impl Default for Activation {
     fn default() -> Self {
@@ -329,6 +348,8 @@ impl Default for Activation {
             attack_crit_additional_effect_ids: vec![],
             riposte_additional_effect_ids: vec![],
             riposte_crit_additional_effect_ids: vec![],
+            turn_start_additional_effect_ids: vec![],
+            turn_end_additional_effect_ids: vec![],
             clear_buffs_on_rule_active: vec![],
             consume_on_rule_active: false,
             remove_on_battle_complete: true,
@@ -912,13 +933,6 @@ fn read_buff_domain(
         "force_positive",
         "force_negative",
         "remove_if_not_active",
-        "attack_additional_effect_ids",
-        "friendly_additional_effect_ids",
-        "melee_attack_additional_effect_ids",
-        "ranged_attack_additional_effect_ids",
-        "attack_crit_additional_effect_ids",
-        "riposte_additional_effect_ids",
-        "riposte_crit_additional_effect_ids",
         "clear_buffs_on_rule_active",
         "consume_on_rule_active",
         "remove_on_battle_complete",
@@ -927,23 +941,18 @@ fn read_buff_domain(
         "has_description",
         "suppress_apply_poptext",
     ];
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+    if let Some(key) = object.keys().find(|key| {
+        !allowed.contains(&key.as_str()) && !Activation::additional_effect_fields().any(|field| field == key.as_str())
+    }) {
         return Err(format!("{id}: unknown Buff field {key}"));
     }
     let mut activation = serde_json::Map::new();
     for key in [
         "remove_if_not_active",
-        "attack_additional_effect_ids",
-        "friendly_additional_effect_ids",
-        "melee_attack_additional_effect_ids",
-        "ranged_attack_additional_effect_ids",
-        "attack_crit_additional_effect_ids",
-        "riposte_additional_effect_ids",
-        "riposte_crit_additional_effect_ids",
         "clear_buffs_on_rule_active",
         "consume_on_rule_active",
         "remove_on_battle_complete",
-    ] {
+    ].into_iter().chain(Activation::additional_effect_fields()) {
         if let Some(value) = object.remove(key) {
             activation.insert(key.to_string(), value);
         }
@@ -993,6 +1002,29 @@ fn read_buff_domain(
     }
     Ok(b)
 }
+#[test]
+fn turn_references_are_dependencies_but_never_skill_effects() {
+    let mut raw = serde_json::json!({
+        "id": "carrier", "stat_type": "stun_chance", "stat_sub_type": "",
+        "amount": 0.0, "rule_type": "always", "duration": 1, "duration_type": "after_turn",
+        "attack_additional_effect_ids": ["on_attack"],
+        "turn_start_additional_effect_ids": ["prepare"],
+        "turn_end_additional_effect_ids": ["heal", "deduct", "heal"]
+    });
+    let parse = |row| read_buff(&BTreeMap::from([("carrier".to_string(), row)]), "carrier");
+    let activation = parse(raw.clone()).unwrap().activation;
+    assert!(activation.skill_effect_ids().map(String::as_str).eq(["on_attack"]));
+    assert!(activation.additional_effect_ids().map(String::as_str)
+        .eq(["on_attack", "prepare", "heal", "deduct", "heal"]));
+    raw["turn_end_additional_effect_ids"] = serde_json::json!([""]);
+    assert!(parse(raw.clone()).is_err());
+    raw["turn_end_additional_effect_ids"] = serde_json::json!("heal");
+    assert!(parse(raw).is_err());
+    let legacy: Activation = serde_json::from_str("{}").unwrap();
+    assert!(legacy.additional_effect_ids().next().is_none());
+    assert!(serde_json::to_value(legacy).unwrap().get(Activation::TURN_END).is_none());
+}
+
 pub fn validate_stress(r: &Rules) -> Result<()> {
     let s = &r.stress;
     for p in [

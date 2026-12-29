@@ -12,6 +12,8 @@ use dd_data::{
 use dd_rng_exact::trace::Call;
 use serde::Serialize;
 
+pub(crate) mod turn;
+
 #[derive(Debug, Clone)]
 pub struct Pending {
     /// Later members of an individually rolled native target group draw on application.
@@ -65,9 +67,7 @@ fn number(r: &Record, name: &str) -> Result<f32, String> {
 }
 pub(crate) fn flag(r: &Record, name: &str) -> Result<bool, String> {
     // Omitted scheduling flags use the original false defaults.
-    let optional_capture_miss = name == "on_miss" && r.param("capture").is_some()
-        && dd_data::combat::text(r, "name").ok() == Some("Burn Hero 1");
-    if (optional_capture_miss || ["queue","apply_once","can_apply_on_death","can_apply_on_corpse"].contains(&name))
+    if ["on_hit","on_miss","queue","apply_once","can_apply_on_death","can_apply_on_corpse"].contains(&name)
         && r.param(name).is_none()
     {
         return Ok(false);
@@ -85,29 +85,85 @@ pub(crate) fn adjusted_roll(game: &GameData, raw: &Record, pending: &Pending) ->
     Ok(pending.roll + if shifted { game.rules.effect_crit_roll_mod as f32 } else { 0.0 })
 }
 
-fn simple_cure(_skill: &Skill, raw: &Record) -> bool {
+#[test]
+fn omitted_result_flags_do_not_enable_an_ordinary_skill_effect() {
+    let rows = dd_data::darkest::parse_str(concat!(
+        "effect: .name quiet .target performer .chance 100% .heal 1\n",
+        "effect: .name hit .target performer .on_hit true .heal 1\n",
+        "effect: .name miss .target performer .on_miss true .heal 1\n",
+    ));
+    let flags = rows.records_keyed("effect").map(|raw| {
+        (flag(raw, "on_hit").unwrap(), flag(raw, "on_miss").unwrap())
+    }).collect::<Vec<_>>();
+    assert_eq!(flags, [(false, false), (true, false), (false, true)]);
+}
+
+fn apply_initiative(
+    state: &mut BattleState, game: &GameData, target: &Actor, p: &Pending, raw: &Record,
+) -> Result<Applied, String> {
+    let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
+        "apply_once", "has_description", "curio_result_type", "duration", "buff_source_type",
+        "bonus_action_next_turn", "crit_doesnt_apply_to_roll", "requires_kill_target",
+        "individual_target_actor_rolls"];
+    let change = number(raw, "initiative_change")?;
+    if !change.is_finite() || change.fract() != 0.0 || change == 0.0
+        || change <= i32::MIN as f32 || change >= i32::MAX as f32
+        || (change > 0.0 && state.steam_qualification.is_none())
+        || raw.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
+    {
+        return Err("无法预测: unsupported initiative change".into());
+    }
+    let threshold = p.base_chance(raw)?;
+    let roll = adjusted_roll(game, raw, p)?;
+    let accepted = threshold > roll;
+    if accepted {
+        if change < 0.0 {
+            // Also valid for the current actor and for a second callback
+            // whose predecessor already cleared the acting slot.
+            crate::initiative::remove_turns(state, target.key, (-change) as u32)?;
+        } else if raw.param("bonus_action_next_turn").is_some() && flag(raw, "bonus_action_next_turn")? {
+            crate::initiative::insert_next_turns(state, target, change as u32)?;
+        } else {
+            crate::initiative::add_effect_turns(state, game, target, change as u32)?;
+        }
+    }
+    Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll, threshold, accepted,
+        stress_before: None, stress_after: None, buff: None })
+}
+
+fn simple_cure(raw: &Record) -> bool {
     ["cure", "cure_bleed", "cure_poison", "cure_burn", "clearDotStress"].iter().any(|key| raw.param(key).is_some())
         && raw.params.iter().all(|p| ["name","target","curio_result_type","chance","cure",
             "cure_bleed","cure_poison","cure_burn","clearDotStress","on_hit","on_miss","queue","apply_once",
-            "crit_doesnt_apply_to_roll"].contains(&p.name.as_str()))
+            "crit_doesnt_apply_to_roll","has_description","individual_target_actor_rolls"].contains(&p.name.as_str()))
+}
+
+fn cure_modifier(
+    resolver: &Resolver<'_>, state: &BattleState, owner: &Actor, other: &Actor,
+    skill: Option<&Skill>, stat: &str,
+) -> Result<f32, String> {
+    match skill {
+        Some(skill) => resolver.effect_modifier(state, owner, other, skill, stat, ""),
+        None => resolver.stat_without_skill(state, owner, Some(other), stat, ""),
+    }
 }
 
 fn apply_simple_cure(
-    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>, p: &Pending,
     performer: &Actor, target: &Actor, effect: &Record,
 ) -> Result<Applied, String> {
     let enabled = |key| -> Result<bool, String> {
         Ok(effect.param(key).is_some() && number(effect, key)? != 0.0)
     };
     let both = enabled("cure")?;
-    let base = effect.param("chance").map(|_| number(effect, "chance")).transpose()?.unwrap_or(1.0);
+    let base = p.base_chance(effect)?;
     let (mut threshold, mut accepted) = cure_damage_dots(state, game, skill, p, performer, target, base,
         both || enabled("cure_poison")?, both || enabled("cure_bleed")?)?;
     let roll = adjusted_roll(game, effect, p)?;
     if enabled("cure_burn")? {
         let resolver = Resolver::new(game)?;
-        let burn = (base + resolver.effect_modifier(state, performer, target, skill, "cure_burn_chance", "")?)
-            + resolver.effect_modifier(state, target, performer, skill, "cure_burn_received_chance", "")?;
+        let burn = (base + cure_modifier(&resolver, state, performer, target, skill, "cure_burn_chance")?)
+            + cure_modifier(&resolver, state, target, performer, skill, "cure_burn_received_chance")?;
         threshold = burn;
         if burn > roll {
             crate::buffs::clear_burn(state, game, target)?;
@@ -129,11 +185,11 @@ pub(crate) fn cure_poison_and_bleed(
     state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
     performer: &Actor, target: &Actor, base: f32,
 ) -> Result<(f32, bool), String> {
-    cure_damage_dots(state, game, skill, p, performer, target, base, true, true)
+    cure_damage_dots(state, game, Some(skill), p, performer, target, base, true, true)
 }
 
 fn cure_damage_dots(
-    state: &mut BattleState, game: &GameData, skill: &Skill, p: &Pending,
+    state: &mut BattleState, game: &GameData, skill: Option<&Skill>, p: &Pending,
     performer: &Actor, target: &Actor, base: f32, poison: bool, bleed: bool,
 ) -> Result<(f32, bool), String> {
     let resolver = Resolver::new(game)?;
@@ -141,8 +197,8 @@ fn cure_damage_dots(
     // row from either the saved or runtime Buff group consumes no new draw.
     let chance = |enabled: bool, given, received| -> Result<Option<f32>, String> {
         if !enabled { return Ok(None); }
-        Ok(Some((base + resolver.effect_modifier(state, performer, target, skill, given, "")?)
-            + resolver.effect_modifier(state, target, performer, skill, received, "")?))
+        Ok(Some((base + cure_modifier(&resolver, state, performer, target, skill, given)?)
+            + cure_modifier(&resolver, state, target, performer, skill, received)?))
     };
     let poison = chance(poison, "cure_poison_chance", "cure_poison_received_chance")?;
     let bleed = chance(bleed, "cure_bleed_chance", "cure_bleed_received_chance")?;
@@ -315,7 +371,8 @@ pub fn plan(
                     || r.param("dotStress").is_some()
                     || r.param("dotHpHeal").is_some()
                     || r.param("clear_debuff").is_some()
-                    || simple_cure(skill, r)
+                    || game.overlay.steam_28385 && r.param("initiative_change").is_some()
+                    || simple_cure(r)
                     || r.param("stealth").is_some()
                     || r.param("riposte").is_some()
                     || r.param("unstealth").is_some()
@@ -342,7 +399,8 @@ pub fn plan(
         // one TargetData this performer effect has exactly one dispatch.
         let summon_once = performer_effect && performer.side == Side::Monsters && r.param("summon_monsters").is_some();
         let single_performer_once=performer_effect && !skill.target.multi
-            && (r.param("buff_ids").is_some() || instant || simple_cure(skill, r)
+            && (r.param("buff_ids").is_some() || instant || simple_cure(r)
+                || game.overlay.steam_28385 && r.param("initiative_change").is_some()
                 || r.param("dotBurn").is_some()
                 || r.param("torch_increase").is_some() || r.param("torch_decrease").is_some()
                 || (r.param("combat_stat_buff").is_some()
@@ -1353,25 +1411,9 @@ fn apply_operation(
         return crate::mode_effect::apply(state, game, p, &performer, &target, skill);
     }
     if r.param("initiative_change").is_some() && r.param("bonus_action_next_turn").is_some()
-        && flag(r, "bonus_action_next_turn")? && number(r, "initiative_change")? > 0.0 {
-        let allowed = ["name", "target", "chance", "initiative_change", "bonus_action_next_turn",
-            "on_hit", "on_miss", "queue", "requires_kill_target", "apply_once", "has_description",
-            "curio_result_type", "buff_source_type", "crit_doesnt_apply_to_roll"];
-        let change = number(r, "initiative_change")?;
-        if state.steam_qualification.is_none() || !change.is_finite() || change.fract() != 0.0
-            || change >= i32::MAX as f32
-            || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
-        {
-            return Err("无法预测: unsupported immediate initiative effect".into());
-        }
-        let threshold = p.base_chance(r)?;
-        let roll = adjusted_roll(game, r, p)?;
-        let accepted = threshold > roll;
-        if accepted {
-            crate::initiative::insert_next_turns(state, &target, change as u32)?;
-        }
-        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
-            threshold, accepted, stress_before: None, stress_after: None, buff: None });
+        && flag(r, "bonus_action_next_turn")? && number(r, "initiative_change")? > 0.0
+    {
+        return apply_initiative(state, game, &target, p, r);
     }
     if r.param("capture").is_some() && state.input_context.boss_rules() {
         if r.param("capture_remove_from_party").is_some()
@@ -1535,8 +1577,8 @@ fn apply_operation(
     {
         return crate::feed_effects::heal(state, game, skill, p, &performer, &target, r, stream);
     }
-    if simple_cure(skill, r) {
-        return apply_simple_cure(state, game, skill, p, &performer, &target, r);
+    if simple_cure(r) {
+        return apply_simple_cure(state, game, Some(skill), p, &performer, &target, r);
     }
     if (state.steam_qualification.is_some() || state.input_context.stop_at_settlement)
         && r.param("clear_debuff").is_some() && r.params.iter().all(|param| matches!(param.name.as_str(),
@@ -1655,57 +1697,12 @@ fn apply_operation(
     if state.steam_qualification.is_some() && r.param("buff_type").is_some() && r.param("buff_amount").is_some() {
         return crate::stat_effect::steam_typed_buff(state, game, skill, p, &performer, &target, r);
     }
-    if state.steam_qualification.is_some()
-        && r.param("initiative_change").is_some() && number(r, "initiative_change")? > 0.0
+    if r.param("initiative_change").is_some() && (state.steam_qualification.is_some()
+        || state.input_context.boss_rules() && performer.key == target.key && performer.hero.is_none()
+            && dd_data::combat::text(r, "target")? == "performer" && flag(r, "queue")?
+            && number(r, "initiative_change")? < 0.0)
     {
-        let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
-            "apply_once", "has_description", "curio_result_type", "duration", "buff_source_type",
-            "bonus_action_next_turn", "crit_doesnt_apply_to_roll", "requires_kill_target"];
-        let change = number(r, "initiative_change")?;
-        if !change.is_finite() || change.fract() != 0.0 || change > u32::MAX as f32
-            || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
-        {
-            return Err("无法预测: alternate positive initiative change".into());
-        }
-        let threshold = p.base_chance(r)?;
-        let roll = adjusted_roll(game, r, p)?;
-        let accepted = threshold > roll;
-        if accepted {
-            crate::initiative::add_effect_turns(state, game, &target, change as u32)?;
-        }
-        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: roll,
-            threshold, accepted, stress_before: None, stress_after: None, buff: None });
-    }
-    if (state.input_context.boss_rules() || state.steam_qualification.is_some())
-        && r.param("initiative_change").is_some() && number(r, "initiative_change")? < 0.0
-    {
-        let allowed = ["name", "target", "chance", "initiative_change", "on_hit", "on_miss", "queue",
-            "apply_once", "has_description", "bonus_action_next_turn", "crit_doesnt_apply_to_roll"];
-        let change = number(r, "initiative_change")?;
-        let scope = dd_data::combat::text(r, "target")?;
-        let monster_self = state.input_context.boss_rules()
-            && performer.key == target.key && performer.hero.is_none()
-            && scope == "performer" && flag(r, "queue")?;
-        let hero_ally = state.steam_qualification.is_some()
-            && performer.hero.is_some() && target.hero.is_some()
-            && performer.key.side == target.key.side && performer.key != target.key
-            && matches!(scope, "performer_group_other" | "performer_group" | "target")
-            && state.current_actor()?.key != target.key;
-        let steam_target = state.steam_qualification.is_some() && state.current_actor()?.key != target.key;
-        if !(monster_self || hero_ally || steam_target) || !change.is_finite() || change > -1.0
-            || change <= i32::MIN as f32 || change.fract() != 0.0
-            || r.params.iter().any(|param| !allowed.contains(&param.name.as_str()))
-        {
-            return Err("无法预测: alternate queued initiative change".into());
-        }
-        let threshold = p.base_chance(r)?;
-        let roll = adjusted_roll(game, r, p)?;
-        let accepted = threshold > roll;
-        if accepted {
-            crate::initiative::remove_turns(state, target.key, (-change) as u32)?;
-        }
-        return Ok(Applied { name: p.name.clone(), target: p.target, cached_roll: p.roll,
-            threshold, accepted, stress_before: None, stress_after: None, buff: None });
+        return apply_initiative(state, game, &target, p, r);
     }
     if r.param("summon_monsters").is_some() && (state.input_context.boss_rules()
         || state.steam_qualification.is_some() && performer.key.side == Side::Heroes

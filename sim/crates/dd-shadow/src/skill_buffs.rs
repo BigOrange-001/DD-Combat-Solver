@@ -351,6 +351,9 @@ fn named_instant_templates(game: &GameData, effect: &Record) -> Result<Vec<Node>
         let remove_inactive = bool_field("remove_if_not_active", false)?;
         let rule_data = &buff["rule_data"];
         if buff.keys().any(|key| !keys.contains(&key.as_str())
+            && !(game.overlay.steam_28385
+                && dd_data::mechanics::Activation::additional_effect_fields().any(|field| field == key.as_str())
+                && buff[key].as_array().is_some_and(|ids| ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty()))))
             && !(game.overlay.steam_28385 && key == "clear_buffs_on_rule_active"
                 && matches!(rule, 0 | 16) && buff.get(key).is_some_and(|ids| ids.is_array())))
             || rule_data.as_object().is_none_or(|fields| fields.len() != 2)

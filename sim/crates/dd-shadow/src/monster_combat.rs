@@ -169,14 +169,12 @@ fn finish_controlled_skill(
     targets: Vec<ActorKey>, healing: &mut Vec<crate::healing::HealResult>,
 ) -> Result<Vec<crate::turns::DurationChange>, String> {
     crate::action_context::finish_limited_use(state, actor.key, skill)?;
-    if skill.tactical.continue_turn && !crate::lifecycle::hero_is_dead(state, actor)? {
+    if skill.tactical.continue_turn && crate::initiative::retains_turn(state, actor.key)
+        && !crate::lifecycle::hero_is_dead(state, actor)? {
         crate::turns::resume_after_skill(state, game, actor.key, skill)?;
         Ok(Vec::new())
     } else {
-        if !crate::lifecycle::hero_is_dead(state, actor)? {
-            healing.extend(crate::trinket_events::turn_end(state, game, actor, &targets)?);
-        }
-        crate::turns::finish_actor(state, game, actor.key)
+        crate::turns::finish_with_targets(state, game, actor.key, &targets, healing)
     }
 }
 
